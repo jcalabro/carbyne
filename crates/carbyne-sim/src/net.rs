@@ -123,6 +123,9 @@ pub struct NetCompletion {
     pub flags: CompletionFlags,
 }
 
+/// Result of a completed readiness wait (`Interest::READABLE`).
+pub const POLL_READABLE: u32 = 1;
+
 /// Pending DMA write into a parked receiver's pinned `IoBuf` when bytes arrive asynchronously.
 #[derive(Debug, Clone, Copy)]
 pub struct NetRxFill {
@@ -133,6 +136,8 @@ pub struct NetRxFill {
     pub max_len: u32,
     pub is_udp: bool,
     pub with_peer: bool,
+    /// A readiness wait: completes without consuming bytes.
+    pub poll: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -154,6 +159,7 @@ struct PendingWaiter {
     req_len: u32,
     multishot: bool,
     with_peer: bool,
+    poll: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -838,6 +844,9 @@ impl<'a> SimNet<'a> {
                     node_id, shard_id, op_key, sock, len, with_peer, dma_out, &mut out,
                 );
             }
+            OpDescriptor::PollAdd { handle, .. } => {
+                self.submit_poll(node_id, shard_id, op_key, handle, &mut out);
+            }
             OpDescriptor::Shutdown { sock, how } => {
                 self.submit_shutdown(
                     node_id, shard_id, at_ns, op_key, sock, how, faults, &mut out,
@@ -1151,6 +1160,7 @@ impl<'a> SimNet<'a> {
                         max_len: w.req_len,
                         is_udp: false,
                         with_peer: false,
+                        poll: w.poll,
                     });
                 }
             }
@@ -1179,6 +1189,7 @@ impl<'a> SimNet<'a> {
                                 max_len: w.req_len,
                                 is_udp: false,
                                 with_peer: false,
+                                poll: w.poll,
                             });
                         }
                     }
@@ -1260,6 +1271,7 @@ impl<'a> SimNet<'a> {
                         max_len: w.req_len,
                         is_udp: true,
                         with_peer: w.with_peer,
+                        poll: w.poll,
                     });
                 }
             }
@@ -1596,6 +1608,7 @@ impl<'a> SimNet<'a> {
                 req_len: 0,
                 multishot,
                 with_peer: false,
+                poll: false,
             });
         }
     }
@@ -1734,6 +1747,7 @@ impl<'a> SimNet<'a> {
                 req_len: 0,
                 multishot: false,
                 with_peer: false,
+                poll: false,
             });
 
             s.generation
@@ -2164,6 +2178,7 @@ impl<'a> SimNet<'a> {
                     max_len: len,
                     is_udp: false,
                     with_peer: false,
+                    poll: false,
                 },
                 dma_out,
                 faults,
@@ -2189,8 +2204,60 @@ impl<'a> SimNet<'a> {
                 req_len: len,
                 multishot: false,
                 with_peer: false,
+                poll: false,
             });
         }
+    }
+
+    /// Readiness wait on an established TCP socket: completes once a `recv` would not park.
+    fn submit_poll(
+        &mut self,
+        node_id: u16,
+        shard_id: u16,
+        op_key: SlotKey,
+        sock: RawIoHandle,
+        out: &mut NetStepOutput,
+    ) {
+        let state = self
+            .lookup_sock_index(node_id, sock)
+            .ok()
+            .and_then(|s_idx| self.sockets.get_mut(s_idx))
+            .filter(|s| s.kind == SockKind::TcpEstablished);
+        let Some(s) = state else {
+            out.push_comp(NetCompletion {
+                node_id,
+                shard_id,
+                op_key,
+                delay_ns: 1,
+                result: Err(OsError::from_sim(ErrorKind::BadHandle)),
+                flags: CompletionFlags::NONE,
+            });
+
+            return;
+        };
+
+        if s.shutdown_rd || s.rx_len > 0 || s.peer_eof || s.rst_err.is_some() {
+            out.push_comp(NetCompletion {
+                node_id,
+                shard_id,
+                op_key,
+                delay_ns: 1,
+                result: Ok(POLL_READABLE),
+                flags: CompletionFlags::NONE,
+            });
+
+            return;
+        }
+
+        s.wait_recv = Some(PendingWaiter {
+            node_id,
+            shard_id,
+            op_key,
+            req_len: 0,
+            multishot: false,
+            with_peer: false,
+            poll: true,
+        });
     }
 
     #[allow(
@@ -2507,6 +2574,7 @@ impl<'a> SimNet<'a> {
                 req_len: len,
                 multishot: false,
                 with_peer,
+                poll: false,
             });
         }
     }
@@ -2588,6 +2656,7 @@ impl<'a> SimNet<'a> {
                     max_len: w.req_len,
                     is_udp: false,
                     with_peer: false,
+                    poll: w.poll,
                 });
             } else {
                 out.push_comp(NetCompletion {

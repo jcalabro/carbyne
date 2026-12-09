@@ -9,7 +9,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
-use crate::{ShardCtx, TaskId, WaitReason};
+use crate::{ShardCtx, TaskId, TimerClass, WaitReason};
 use carbyne_alloc::{AllocError, Arena};
 use carbyne_collections::{SlotKey, SlotMap};
 use carbyne_sys::OsError;
@@ -419,6 +419,13 @@ impl<'a, T: 'a> LocalMutexLock<'a, T> {
 
                     if let Some(tok) = self.timer_token {
                         self.ctx.update_timer_waiter(tok, cur_tk, cx.waker());
+                    } else {
+                        self.timer_token = self.ctx.arm_deadline(
+                            dl.instant(),
+                            cur_tk,
+                            cx.waker(),
+                            TimerClass::Task,
+                        );
                     }
                 }
 
@@ -496,9 +503,9 @@ impl<'a, T: 'a> LocalMutexLock<'a, T> {
         };
 
         if let Some(dl) = self.deadline {
-            self.timer_token = self
-                .ctx
-                .register_timer(dl.instant(), cur_tk, Some(cx.waker()));
+            self.timer_token =
+                self.ctx
+                    .arm_deadline(dl.instant(), cur_tk, cx.waker(), TimerClass::Task);
         }
 
         self.ctx

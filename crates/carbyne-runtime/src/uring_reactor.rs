@@ -52,6 +52,27 @@ impl UringReactorConfig {
         }
     }
 
+    /// Sizes the shard for `max_tasks` tasks with `max_inflight_io` operations in flight, and
+    /// the ring to match (the kernel caps a submission queue at 32768 entries).
+    #[must_use]
+    pub const fn with_capacity(mut self, max_tasks: u32, max_inflight_io: u32) -> Self {
+        let pow2 = max_inflight_io.next_power_of_two();
+        let sq = if pow2 < 8 {
+            8
+        } else if pow2 > 32_768 {
+            32_768
+        } else {
+            pow2
+        };
+
+        self.shard.max_tasks = max_tasks;
+        self.shard.max_inflight_io = max_inflight_io;
+        self.uring.sq_entries = sq;
+        self.uring.cq_entries = sq.saturating_mul(2);
+        self.uring.max_inflight_ops = max_inflight_io;
+        self
+    }
+
     #[must_use]
     #[inline]
     pub const fn with_cap_mask(mut self, mask: KernelCapMask) -> Self {

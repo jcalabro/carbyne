@@ -8,7 +8,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
-use crate::{ShardCtx, WaitReason};
+use crate::{ShardCtx, TimerClass, WaitReason};
 use carbyne_alloc::{AllocError, Arena};
 use carbyne_collections::{SlotKey, SlotMap};
 use carbyne_sys::OsError;
@@ -565,6 +565,13 @@ impl<'a> SemaphoreAcquire<'a> {
                     if let Some(tok) = self.timer_token {
                         self.ctx
                             .update_timer_waiter(tok, self.ctx.current_task_key(), cx.waker());
+                    } else {
+                        self.timer_token = self.ctx.arm_deadline(
+                            dl.instant(),
+                            self.ctx.current_task_key(),
+                            cx.waker(),
+                            TimerClass::Task,
+                        );
                     }
                 }
 
@@ -645,10 +652,11 @@ impl<'a> SemaphoreAcquire<'a> {
         }
 
         if let Some(dl) = self.deadline {
-            self.timer_token = self.ctx.register_timer(
+            self.timer_token = self.ctx.arm_deadline(
                 dl.instant(),
                 self.ctx.current_task_key(),
-                Some(cx.waker()),
+                cx.waker(),
+                TimerClass::Task,
             );
         }
 

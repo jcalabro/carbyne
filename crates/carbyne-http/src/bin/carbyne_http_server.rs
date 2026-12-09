@@ -87,6 +87,10 @@ mod os_server {
     const FLAG_TASKS_4K: u16 = 20;
     const FLAG_IO_BUF_KIB: u16 = 21;
     const FLAG_MAX_INFLIGHT_IO: u16 = 22;
+    const FLAG_LARGE_BUFS: u16 = 23;
+    const FLAG_LARGE_BUF_KIB: u16 = 24;
+    const FLAG_IDLE_HOLD_PCT: u16 = 25;
+    const FLAG_MAX_TIMERS: u16 = 26;
 
     /// Per-shard allowance for what this binary carves besides `ServerPools`.
     const APP_MISC_BYTES: usize = 1024 * 1024;
@@ -154,63 +158,84 @@ mod os_server {
             None,
             "max-conns",
             "N",
-            "Per-shard connection target sizing every server pool (default 128, 64 TLS, 32 --ws)",
+            "Per-shard connection target; every size below derives from it (default 10000)",
         ),
         FlagSpec::option(
             FLAG_H2_SESSIONS,
             None,
             "h2-sessions",
             "N",
-            "Per-shard HTTP/2 session slots (default: --max-conns)",
+            "Per-shard HTTP/2 session slots (default: max-conns / 4)",
         ),
         FlagSpec::option(
             FLAG_TLS_HANDSHAKES,
             None,
             "tls-handshakes",
             "N",
-            "Per-shard concurrent TLS handshake slots (default: --max-conns)",
+            "Per-shard concurrent TLS handshake slots (default: max-conns / 16)",
         ),
         FlagSpec::option(
             FLAG_TLS_RX_SCRATCH,
             None,
             "tls-rx-scratch",
             "N",
-            "Per-shard TLS receive scratch slots (default: --max-conns)",
+            "Per-shard TLS receive scratch slots (default: max-conns / 8)",
         ),
         FlagSpec::option(
             FLAG_IO_BUFS,
             None,
             "io-bufs",
             "N",
-            "Per-shard 32 KiB I/O buffers (default 256)",
+            "Per-shard I/O buffers, for requests in progress (default: max-conns / 4)",
         ),
         FlagSpec::option(
             FLAG_IO_BUF_KIB,
             None,
             "io-buf-kib",
             "KIB",
-            "Size of each I/O buffer in KiB, a multiple of 4 (default 32)",
+            "Size of each I/O buffer in KiB, a multiple of 4 (default 24)",
         ),
         FlagSpec::option(
-            FLAG_MAX_INFLIGHT_IO,
+            FLAG_LARGE_BUFS,
             None,
-            "max-inflight-io",
+            "large-bufs",
             "N",
-            "Per-shard in-flight I/O operation limit (default 512)",
+            "Per-shard large buffers for bodies over one I/O buffer (default 16)",
         ),
         FlagSpec::option(
-            FLAG_SHARD_MIB,
+            FLAG_LARGE_BUF_KIB,
             None,
-            "shard-mib",
-            "MIB",
-            "Per-shard arena size in MiB (default: measured runtime + server pools + 1 MiB)",
+            "large-buf-kib",
+            "KIB",
+            "Size of each large buffer, the largest buffered body (default 1024)",
+        ),
+        FlagSpec::option(
+            FLAG_IDLE_HOLD_PCT,
+            None,
+            "idle-hold-pct",
+            "PCT",
+            "Idle connections keep buffers while this share of them is free (default 50)",
         ),
         FlagSpec::option(
             FLAG_MAX_TASKS,
             None,
             "max-tasks",
             "N",
-            "Per-shard task limit (default 256)",
+            "Per-shard task limit (default: max-conns + 64)",
+        ),
+        FlagSpec::option(
+            FLAG_MAX_INFLIGHT_IO,
+            None,
+            "max-inflight-io",
+            "N",
+            "Per-shard in-flight I/O limit (default: max-tasks * 5 / 4)",
+        ),
+        FlagSpec::option(
+            FLAG_MAX_TIMERS,
+            None,
+            "max-timers",
+            "N",
+            "Per-shard concurrent sleeps; I/O deadlines are separate (default 256)",
         ),
         FlagSpec::option(
             FLAG_TASKS_256B,
@@ -224,14 +249,21 @@ mod os_server {
             None,
             "tasks-1k",
             "N",
-            "Per-shard 1 KiB task frames (default 160)",
+            "Per-shard 1 KiB task frames (default: max-tasks cleartext, 64 TLS)",
         ),
         FlagSpec::option(
             FLAG_TASKS_4K,
             None,
             "tasks-4k",
             "N",
-            "Per-shard 4 KiB task frames (default 160)",
+            "Per-shard 4 KiB task frames (default: max-tasks TLS or --ws, 64 cleartext)",
+        ),
+        FlagSpec::option(
+            FLAG_SHARD_MIB,
+            None,
+            "shard-mib",
+            "MIB",
+            "Per-shard arena size in MiB (default: measured runtime + server pools + 1 MiB)",
         ),
         FlagSpec::option(
             FLAG_MEM_LEDGER,
@@ -339,80 +371,167 @@ mod os_server {
         show_help: bool,
     }
 
-    /// Per-shard memory sizing. Every value is a flag so it can follow measured peaks.
-    #[derive(Clone, Copy)]
+    /// Per-shard sizing flags. Whatever is not given is derived in [`Sizing::plan`].
+    #[derive(Clone, Copy, Default)]
     struct Sizing {
         max_conns: Option<u32>,
         h2_sessions: Option<u32>,
         tls_handshakes: Option<u32>,
         tls_rx_scratch: Option<u32>,
-        io_bufs: u16,
-        io_buf_kib: u32,
-        max_inflight_io: u32,
+        io_bufs: Option<u32>,
+        io_buf_kib: Option<u32>,
+        large_bufs: Option<u32>,
+        large_buf_kib: Option<u32>,
+        idle_hold_pct: Option<u32>,
+        max_tasks: Option<u32>,
+        max_inflight_io: Option<u32>,
+        max_timers: Option<u32>,
+        tasks_256b: Option<u32>,
+        tasks_1k: Option<u32>,
+        tasks_4k: Option<u32>,
         shard_mib: Option<u32>,
+    }
+
+    /// Resolved sizes for one shard.
+    #[derive(Clone, Copy)]
+    struct ShardPlan {
+        /// Connection target the plan was derived from.
+        conns: u32,
+        pools: ServerPools,
+        io_pool: IoPoolConfig,
+        idle_hold_pct: u8,
         max_tasks: u32,
+        max_inflight_io: u32,
+        max_timers: u32,
         task_slabs: InlineSlabConfig,
     }
 
-    impl Sizing {
-        const DEFAULT: Self = Self {
-            max_conns: None,
-            h2_sessions: None,
-            tls_handshakes: None,
-            tls_rx_scratch: None,
-            io_bufs: 256,
-            io_buf_kib: 32,
-            max_inflight_io: 512,
-            shard_mib: None,
-            max_tasks: 256,
-            task_slabs: InlineSlabConfig::new(64, 160, 160),
-        };
+    /// Holds the largest request head (8 KiB request line + 16 KiB headers) and the largest
+    /// HTTP/2 frame (16 KiB + 9) without borrowing a large buffer.
+    const DEFAULT_IO_BUF_KIB: u32 = 24;
 
-        fn apply(&mut self, flag: u16, n: u32) {
-            match flag {
-                FLAG_MAX_CONNS => self.max_conns = Some(n),
-                FLAG_H2_SESSIONS => self.h2_sessions = Some(n),
-                FLAG_TLS_HANDSHAKES => self.tls_handshakes = Some(n),
-                FLAG_TLS_RX_SCRATCH => self.tls_rx_scratch = Some(n),
-                FLAG_IO_BUFS => self.io_bufs = u16::try_from(n).unwrap_or(u16::MAX),
-                FLAG_IO_BUF_KIB => self.io_buf_kib = n,
-                FLAG_MAX_INFLIGHT_IO => self.max_inflight_io = n,
-                FLAG_SHARD_MIB => self.shard_mib = Some(n),
-                FLAG_MAX_TASKS => self.max_tasks = n,
-                FLAG_TASKS_256B => self.task_slabs.small_256b_cap = n,
-                FLAG_TASKS_1K => self.task_slabs.medium_1k_cap = n,
-                FLAG_TASKS_4K => self.task_slabs.large_4k_cap = n,
-                _ => {}
+    /// Tasks a shard runs besides connections: accept loop, signal watcher, ledger writer.
+    const SERVICE_TASKS: u32 = 64;
+
+    impl Sizing {
+        /// `false` when `n` is not a valid value for `flag`.
+        const fn apply(&mut self, flag: u16, n: u32) -> bool {
+            // Zero is a size only where it means "none".
+            if n == 0
+                && !matches!(
+                    flag,
+                    FLAG_H2_SESSIONS | FLAG_LARGE_BUFS | FLAG_IDLE_HOLD_PCT
+                )
+            {
+                return false;
             }
+
+            let slot = match flag {
+                FLAG_MAX_CONNS => &mut self.max_conns,
+                FLAG_H2_SESSIONS => &mut self.h2_sessions,
+                FLAG_TLS_HANDSHAKES => &mut self.tls_handshakes,
+                FLAG_TLS_RX_SCRATCH => &mut self.tls_rx_scratch,
+                FLAG_IO_BUFS => &mut self.io_bufs,
+                FLAG_IO_BUF_KIB => &mut self.io_buf_kib,
+                FLAG_LARGE_BUFS => &mut self.large_bufs,
+                FLAG_LARGE_BUF_KIB => &mut self.large_buf_kib,
+                FLAG_IDLE_HOLD_PCT => &mut self.idle_hold_pct,
+                FLAG_MAX_TASKS => &mut self.max_tasks,
+                FLAG_MAX_INFLIGHT_IO => &mut self.max_inflight_io,
+                FLAG_MAX_TIMERS => &mut self.max_timers,
+                FLAG_TASKS_256B => &mut self.tasks_256b,
+                FLAG_TASKS_1K => &mut self.tasks_1k,
+                FLAG_TASKS_4K => &mut self.tasks_4k,
+                FLAG_SHARD_MIB => &mut self.shard_mib,
+                _ => return false,
+            };
+
+            *slot = Some(n);
+            true
         }
 
-        /// WebSocket mode: `(sessions, handshakes, rx_scratch)`; one message buffer per session.
+        /// Sizes a shard for `--max-conns` concurrent connections, most of them idle at any
+        /// instant. The ratios come from ledger measurements of this server under load:
+        ///
+        /// - A connection is one task: a 1 KiB frame in cleartext, 4 KiB with TLS.
+        /// - A parked task has one operation in flight; a cancelled one lingers until the
+        ///   kernel confirms it, hence the extra quarter.
+        /// - I/O buffers follow requests in progress, since idle connections give theirs back.
+        /// - A TLS handshake slot (123 KiB) is held for one handshake and receive scratch
+        ///   (18 KiB) for one split record, so both are a fraction of the session count.
+        fn plan(&self, tls: bool, ws: bool) -> ShardPlan {
+            let default_conns = if ws { 32 } else { 10_000 };
+            let conns = self.max_conns.unwrap_or(default_conns).max(1);
+            let max_tasks = self
+                .max_tasks
+                .unwrap_or_else(|| conns.saturating_add(SERVICE_TASKS));
+            let max_inflight_io = self
+                .max_inflight_io
+                .unwrap_or_else(|| max_tasks.saturating_add(max_tasks / 4));
+
+            let big_frames = tls || ws;
+            let task_slabs = InlineSlabConfig::new(
+                self.tasks_256b.unwrap_or(SERVICE_TASKS),
+                self.tasks_1k.unwrap_or(if big_frames && !ws {
+                    SERVICE_TASKS
+                } else {
+                    max_tasks
+                }),
+                self.tasks_4k
+                    .unwrap_or(if big_frames { max_tasks } else { SERVICE_TASKS }),
+            );
+
+            let io_bufs = self.io_bufs.unwrap_or_else(|| (conns / 4).max(256));
+            let io_pool = IoPoolConfig::page_4k(
+                u16::try_from(io_bufs).unwrap_or(u16::MAX),
+                self.io_buf_kib
+                    .unwrap_or(DEFAULT_IO_BUF_KIB)
+                    .saturating_mul(1024),
+            );
+
+            let tls_conns = if tls { conns } else { 0 };
+            let pools = ServerPools {
+                h2_sessions: self
+                    .h2_sessions
+                    .unwrap_or_else(|| (conns / 4).max(64).min(conns)),
+                tls_sessions: tls_conns,
+                tls_handshakes: self
+                    .tls_handshakes
+                    .unwrap_or_else(|| (tls_conns / 16).max(16).min(tls_conns)),
+                tls_rx_scratch: self
+                    .tls_rx_scratch
+                    .unwrap_or_else(|| (tls_conns / 8).max(16).min(tls_conns)),
+                large_bufs: u16::try_from(self.large_bufs.unwrap_or(16)).unwrap_or(u16::MAX),
+                large_buf_bytes: self.large_buf_kib.unwrap_or(1024).saturating_mul(1024),
+            };
+
+            ShardPlan {
+                conns,
+                pools,
+                io_pool,
+                idle_hold_pct: u8::try_from(self.idle_hold_pct.unwrap_or(50)).unwrap_or(u8::MAX),
+                max_tasks,
+                max_inflight_io,
+                max_timers: self.max_timers.unwrap_or(256),
+                task_slabs,
+            }
+        }
+    }
+
+    impl ShardPlan {
+        const fn server_config(&self) -> ServerConfig {
+            let mut cfg = ServerConfig::STANDARD;
+            cfg.idle_hold_min_free_pct = self.idle_hold_pct;
+            cfg
+        }
+
+        /// WebSocket mode carves its own pools: `(sessions, handshakes, rx_scratch)`.
         fn ws_pools(&self) -> (u32, u32, u32) {
             (
-                self.max_conns.unwrap_or(32),
-                self.tls_handshakes.unwrap_or(16),
-                self.tls_rx_scratch.unwrap_or(16),
+                self.conns,
+                self.pools.tls_handshakes.max(16),
+                self.pools.tls_rx_scratch.max(16),
             )
-        }
-
-        fn pools(&self, tls: bool) -> ServerPools {
-            let conns = self.max_conns.unwrap_or(if tls { 64 } else { 128 });
-            let mut pools = ServerPools::for_connections(conns, tls);
-            if let Some(n) = self.h2_sessions {
-                pools.h2_sessions = n;
-            }
-
-            if tls {
-                if let Some(n) = self.tls_handshakes {
-                    pools.tls_handshakes = n;
-                }
-
-                if let Some(n) = self.tls_rx_scratch {
-                    pools.tls_rx_scratch = n;
-                }
-            }
-
-            pools
         }
     }
 
@@ -427,7 +546,7 @@ mod os_server {
             ca_out: None,
             allow_cidr: None,
             mem_ledger: None,
-            sizing: Sizing::DEFAULT,
+            sizing: Sizing::default(),
             show_help: false,
         };
 
@@ -476,13 +595,12 @@ mod os_server {
                     }
                     FLAG_CA_OUT => opts.ca_out = value,
                     FLAG_MEM_LEDGER => opts.mem_ledger = value,
-                    FLAG_MAX_CONNS..=FLAG_MAX_INFLIGHT_IO => {
-                        let Some(n) = value.and_then(parse_u32).filter(|&n| n >= 1) else {
+                    FLAG_MAX_CONNS..=FLAG_MAX_TIMERS => {
+                        let parsed = value.and_then(parse_u32);
+                        if !parsed.is_some_and(|n| opts.sizing.apply(id, n)) {
                             let _ = carbyne_sys::write_stderr_all(b"invalid sizing flag value\n");
                             return Err(2);
-                        };
-
-                        opts.sizing.apply(id, n);
+                        }
                     }
                     FLAG_ALLOW_CIDR => {
                         let Some(s) = value.and_then(parse_utf8) else {
@@ -918,22 +1036,18 @@ mod os_server {
             Seed::from_u64(0x4854_5450_2026),
             TimerPrecision::Precise,
         );
-        let sizing = opts.sizing;
-        cfg.io_pool = Some(IoPoolConfig::page_4k(
-            sizing.io_bufs,
-            sizing.io_buf_kib.saturating_mul(1024),
-        ));
-        #[cfg(target_os = "linux")]
-        {
-            cfg.reactor.uring.sq_entries = sizing.max_inflight_io.next_power_of_two();
-        }
-        cfg.reactor.shard.max_inflight_io = sizing.max_inflight_io;
-        cfg.reactor.shard.max_tasks = sizing.max_tasks;
-        cfg.reactor.shard.inline_slabs = sizing.task_slabs;
-
         let use_tls = opts.tls || !cert_paths.is_empty();
         let ws_mode = opts.ws;
-        cfg.shard_arena_bytes = if let Some(mib) = sizing.shard_mib {
+        let plan = opts.sizing.plan(use_tls, ws_mode);
+        let srv_cfg = plan.server_config();
+        cfg.io_pool = Some(plan.io_pool);
+        cfg.reactor = cfg
+            .reactor
+            .with_capacity(plan.max_tasks, plan.max_inflight_io);
+        cfg.reactor.shard.max_timers = plan.max_timers;
+        cfg.reactor.shard.inline_slabs = plan.task_slabs;
+
+        cfg.shard_arena_bytes = if let Some(mib) = opts.sizing.shard_mib {
             (mib as usize).saturating_mul(1024 * 1024)
         } else if ws_mode {
             // WebSocket pools are carved by this binary, not `ServerPools`; keep the old budget.
@@ -947,7 +1061,7 @@ mod os_server {
             };
 
             runtime_bytes
-                .saturating_add(sizing.pools(use_tls).arena_bytes(&ServerConfig::STANDARD))
+                .saturating_add(plan.pools.arena_bytes(&srv_cfg))
                 .saturating_add(APP_MISC_BYTES)
                 .next_multiple_of(2 * 1024 * 1024)
         };
@@ -972,7 +1086,13 @@ mod os_server {
         let ledger_start_ns = carbyne_sys::monotonic_nanos().unwrap_or(0);
 
         let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, opts.port));
-        let Ok(shared_listener) = SharedTcpListener::bind(bind_addr, 2048) else {
+        // Room for every shard's connections to arrive at once; the kernel clamps this to
+        // `net.core.somaxconn`.
+        let listen_backlog = plan
+            .conns
+            .saturating_mul(u32::from(opts.max_shards))
+            .clamp(1024, 65_535);
+        let Ok(shared_listener) = SharedTcpListener::bind(bind_addr, listen_backlog) else {
             let _ = carbyne_sys::write_stderr_all(b"failed to bind TCP listener\n");
             return 1;
         };
@@ -1010,13 +1130,15 @@ mod os_server {
                     let _ = carbyne_sys::write_stdout_all(msg.as_bytes());
                 }
 
-                let server_val = HttpServer::new_with_pools_in(
-                    shard.arena_mut(),
-                    io_pool,
-                    ServerConfig::STANDARD,
-                    sizing.pools(use_tls && !ws_mode),
-                )
-                .map_err(|_| OsError::out_of_memory())?;
+                // WebSocket mode carves its own TLS pools further down.
+                let srv_pools = if ws_mode {
+                    ServerPools::cleartext(plan.pools.h2_sessions)
+                } else {
+                    plan.pools
+                };
+                let server_val =
+                    HttpServer::new_with_pools_in(shard.arena_mut(), io_pool, srv_cfg, srv_pools)
+                        .map_err(|_| OsError::out_of_memory())?;
 
                 shard.arena_mut().section("app.server");
                 let server: &_ = shard
@@ -1222,7 +1344,7 @@ mod os_server {
                 let base_rng_seed = os_seed_u64(0x544C_535F_2026);
                 if ws_mode {
                     shard.arena_mut().section("app.ws");
-                    let (ws_sessions, ws_handshakes, ws_rx) = sizing.ws_pools();
+                    let (ws_sessions, ws_handshakes, ws_rx) = plan.ws_pools();
                     let ws_tls_pools: &_ = shard
                         .arena_mut()
                         .carve_tls_pools(ws_sessions, ws_handshakes, ws_rx)

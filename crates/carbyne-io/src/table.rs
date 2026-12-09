@@ -3,7 +3,7 @@ use core::mem::MaybeUninit;
 use core::ptr;
 use core::task::Waker;
 
-use carbyne_alloc::{Align, AllocError, Arena, Zeroable};
+use carbyne_alloc::{Align, AllocError, Arena, Gauge, Zeroable};
 use carbyne_collections::{CapError, RingBuf, SlotKey, SlotMap};
 use carbyne_sys::{ErrorKind, OsError};
 
@@ -804,6 +804,7 @@ pub struct InFlightTable<'a, 'pool> {
     completed_count: u32,
     zombie_count: u32,
     track_debug_meta: bool,
+    gauge: Gauge<'a>,
 }
 
 impl fmt::Debug for InFlightTable<'_, '_> {
@@ -942,6 +943,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             ])?;
         }
 
+        let gauge = arena.gauge("inflight_io", size_of::<HotSlot>(), capacity);
         let slots = SlotMap::new_in(arena, capacity)?;
         let slot_errors = arena.alloc_with(cap, |_| OsError::invalid_input())?;
         let dmas = arena.alloc_with(cap, |_| None)?;
@@ -982,6 +984,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             completed_count: 0,
             zombie_count: 0,
             track_debug_meta: false,
+            gauge,
         })
     }
 
@@ -1123,6 +1126,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         }
 
         if self.slots.is_full() {
+            self.gauge.failed(1);
             return Err(StageError {
                 kind: StageErrorKind::Full,
                 dma,
@@ -1132,6 +1136,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         if self.staged_queue.is_full() {
             self.compact_staged_queue();
             if self.staged_queue.is_full() {
+                self.gauge.failed(1);
                 return Err(StageError {
                     kind: StageErrorKind::Full,
                     dma,
@@ -1173,6 +1178,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
 
         let _ = self.staged_queue.try_push(key);
         self.staged_count = self.staged_count.wrapping_add(1);
+        self.gauge.observe(self.slots.len());
         if self.track_debug_meta {
             self.write_meta(key, &submission, buf_idx, InFlightSlotState::Staged);
         }

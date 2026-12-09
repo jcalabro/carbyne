@@ -71,6 +71,18 @@ impl IoPoolConfig {
         }
     }
 
+    /// Upper bound on the arena bytes [`IoPool::new_in`] carves for this configuration.
+    #[must_use]
+    pub const fn arena_bytes(&self) -> usize {
+        let cap = self.capacity as usize;
+        let per_buf = size_of::<u16>() + size_of::<KernelIoVec>();
+        cap.saturating_mul(self.buf_size as usize)
+            .saturating_add(cap.saturating_mul(per_buf))
+            .saturating_add(cap.div_ceil(64).saturating_mul(size_of::<AtomicU64>()))
+            .saturating_add(self.align.as_usize())
+            .saturating_add(3 * size_of::<u64>())
+    }
+
     #[must_use]
     #[inline]
     pub const fn with_poison(mut self, byte: u8) -> Self {
@@ -312,8 +324,18 @@ impl fmt::Debug for IoPool<'_> {
 impl<'a> IoPool<'a> {
     /// Carves a new `IoPool` from `arena` according to `config`.
     /// Leaves `arena` completely unmodified on error.
-    #[allow(unsafe_code)]
     pub fn new_in(arena: &mut Arena<'a>, config: IoPoolConfig) -> Result<Self, IoPoolError> {
+        Self::new_tagged_in(arena, config, "io_bufs")
+    }
+
+    /// [`Self::new_in`] under a memory-ledger name of the caller's choosing, for a shard that
+    /// carves more than one pool.
+    #[allow(unsafe_code)]
+    pub fn new_tagged_in(
+        arena: &mut Arena<'a>,
+        config: IoPoolConfig,
+        tag: &'static str,
+    ) -> Result<Self, IoPoolError> {
         if config.capacity == 0 {
             return Err(IoPoolError::ZeroCapacity);
         }
@@ -355,7 +377,7 @@ impl<'a> IoPool<'a> {
             (iovec_bytes, Align::of::<KernelIoVec>()),
         ])?;
 
-        let gauge = arena.gauge("io_bufs", buf_bytes, u32::from(config.capacity));
+        let gauge = arena.gauge(tag, buf_bytes, u32::from(config.capacity));
         let (raw_slab, _) = arena.split_raw(slab_bytes, config.align)?;
         let slots_base = NonNull::from_mut(raw_slab).cast::<u8>();
 

@@ -4354,13 +4354,18 @@ fn test_server_pools_sizing(args: &ProcessArgs) -> Result<(), i32> {
         tls_sessions: 7,
         tls_handshakes: 1,
         tls_rx_scratch: 3,
+        large_bufs: 0,
+        large_buf_bytes: 0,
     };
 
+    // 70_000 rounds up to 18 pages per large buffer.
+    let with_large = ServerPools::cleartext(1).with_large_bufs(3, 70_000);
     for (pools, code) in [
         ServerPools::cleartext(0),
         ServerPools::cleartext(3),
         ServerPools::for_connections(5, true),
         decoupled,
+        with_large,
     ]
     .into_iter()
     .zip(1205..)
@@ -4371,7 +4376,17 @@ fn test_server_pools_sizing(args: &ProcessArgs) -> Result<(), i32> {
             HttpServer::new_with_pools_in(&mut arena, io_pool, cfg, pools).map_err(|_| 1204)?;
         let used = before - arena.remaining();
         let bound = pools.arena_bytes(&cfg);
-        check(used <= bound && bound - used < 1024, code)?;
+        // A large pool is page-aligned, so its lead padding can take up to a page.
+        let slack = if pools.large_bufs > 0 {
+            1024 + 4096
+        } else {
+            1024
+        };
+        check(used <= bound && bound - used < slack, code)?;
+        if pools.large_bufs > 0 {
+            check(used >= 3 * 18 * 4096, 1213)?;
+        }
+
         check(srv.h2_capacity() == pools.h2_sessions as usize, 1210)?;
 
         match srv.tls_pools() {
@@ -4386,6 +4401,258 @@ fn test_server_pools_sizing(args: &ProcessArgs) -> Result<(), i32> {
     }
 
     Ok(())
+}
+
+/// Sends `parts` on `conn`, then reads one response into `out`. Returns its status and the
+/// offset of its body.
+#[cfg(not(miri))]
+#[allow(clippy::future_not_send)]
+async fn raw_exchange<'a>(
+    ctx: carbyne_runtime::ShardCtx<'a>,
+    conn: &carbyne_io::TcpConn,
+    pool: &'a carbyne_io::IoPool<'a>,
+    parts: &[&[u8]],
+    out: &mut ByteBuf<'_>,
+    dl: Deadline,
+) -> Option<(u16, usize)> {
+    fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+        hay.windows(needle.len()).position(|w| w == needle)
+    }
+
+    for part in parts {
+        let mut rest = *part;
+        while !rest.is_empty() {
+            let mut buf = pool.acquire_one()?;
+            let n = rest.len().min(buf.capacity());
+            buf.put_slice(rest.get(..n)?).ok()?;
+            let (res, _buf) = ctx.send_all(conn, buf, Some(dl)).await;
+            res.ok()?;
+            rest = rest.get(n..)?;
+        }
+    }
+
+    out.clear();
+    loop {
+        let bytes = out.as_bytes();
+        if let Some(head_end) = find(bytes, b"\r\n\r\n") {
+            let head = bytes.get(..head_end)?;
+            let status = head
+                .get(9..12)?
+                .iter()
+                .fold(0u16, |acc, d| acc * 10 + u16::from(d.wrapping_sub(b'0')));
+            let body_len = find(head, b"content-length: ").map_or(0usize, |at| {
+                head.get(at + 16..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .take_while(|d| d.is_ascii_digit())
+                    .fold(0usize, |acc, d| acc * 10 + usize::from(d - b'0'))
+            });
+
+            if bytes.len() >= head_end + 4 + body_len {
+                return Some((status, head_end + 4));
+            }
+        }
+
+        let buf = pool.acquire_one()?;
+        let (res, buf) = ctx.recv_up_to(conn, buf, usize::MAX, Some(dl)).await;
+        if res.ok()? == 0 {
+            return None;
+        }
+
+        let _ = out.put_slice(buf.as_slice()).ok()?;
+    }
+}
+
+/// One server on 16 I/O buffers of 4 KiB plus two 64 KiB large buffers, `conns` keep-alive
+/// clients. Checks how many buffers the idle connections hold, that they resume, and that
+/// bodies bigger than an I/O buffer are served through the large pool up to its size.
+#[cfg(not(miri))]
+fn run_buffer_economy(
+    args: &ProcessArgs,
+    hold_pct: u8,
+    conns: usize,
+    want_idle_bufs: usize,
+) -> Result<(), i32> {
+    const BODY: usize = 40_000;
+    const CHUNKED: usize = 20_000;
+    const H2_BODY: usize = 6_000;
+
+    let mut map = MemoryMap::new(32 * 1024 * 1024, args).map_err(|_| 1300)?;
+    let mut arena = map.arena();
+    let mut sim_cfg = SimConfig::new(Seed::from_u64(0x4255_4653), 2, 1);
+    sim_cfg.io_bufs_per_shard = 16;
+    sim_cfg.io_buf_size = 4_096;
+    sim_cfg.node_partition_bytes = 2 * 1024 * 1024;
+    sim_cfg.net.max_sockets = 64;
+    sim_cfg.net.packet_pool_cap = 512;
+    let mut sim = SimEngine::new_in(&mut arena, sim_cfg).map_err(|_| 1301)?;
+    let (ln, addr) = sim.bind_tcp_listener(0, 8080).map_err(|_| 1302)?;
+
+    let clock: &_ = arena
+        .alloc_val(ManualClock::new(
+            carbyne_time::Instant::EPOCH,
+            UnixTimestamp::from_secs(1_764_960_000),
+        ))
+        .map_err(|_| 1303)?;
+    let done: &_ = arena.alloc_val(Cell::new(0u32)).map_err(|_| 1303)?;
+    let payload: &[u8] = arena
+        .alloc_with(BODY, |i| u8::try_from(i % 251).unwrap_or(0))
+        .map_err(|_| 1303)?;
+    let payload_text: &[u8] = arena.alloc_with(6_000, |_| b'a').map_err(|_| 1303)?;
+    let resp_backing = arena.alloc_uninit::<u8>(BODY + 1024).map_err(|_| 1303)?;
+    let socks: &[Option<carbyne_io::TcpConn>] = arena
+        .alloc_with(conns, |_| sim.open_tcp_socket(1).ok())
+        .map_err(|_| 1303)?;
+    let h2_sock = sim.open_tcp_socket(1).map_err(|_| 1303)?;
+    let h2_conn = arena
+        .alloc_val(H2Connection::new(H2Role::Client, HttpLimits::STANDARD))
+        .map_err(|_| 1303)?;
+
+    let (ctx0, pool0) = sim.shard_handles(0, ShardId::ZERO).ok_or(1304)?;
+    let (ctx1, pool1) = sim.shard_handles(1, ShardId::ZERO).ok_or(1304)?;
+
+    let mut cfg = ServerConfig::STANDARD;
+    cfg.idle_hold_min_free_pct = hold_pct;
+    cfg.max_response_body_bytes = 48 * 1024;
+    let sizing = ServerPools::cleartext(1).with_large_bufs(2, 64 * 1024);
+    let srv_val =
+        HttpServer::new_with_pools_in(&mut arena, pool0, cfg, sizing).map_err(|_| 1305)?;
+    let srv: &_ = arena.alloc_val(srv_val).map_err(|_| 1305)?;
+
+    let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+        srv.serve_listener(
+            ctx0,
+            &ln,
+            clock,
+            None,
+            Some(conns as u64 + 1),
+            |req, res| {
+                res.set_status(StatusCode::OK);
+                let _ = res.write_body(if req.body.is_empty() { b"hi" } else { req.body });
+            },
+        )
+        .await;
+        let _ = ctx0.close_raw(ln.into_raw(), None).await;
+    });
+
+    let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+        const GET: &[u8] = b"GET /a HTTP/1.1\r\nhost: x\r\n\r\n";
+        let dl = ctx1.deadline_in(Duration::from_secs_saturating(5));
+        let mut out = ByteBuf::from_uninit_slice(resp_backing);
+
+        for round in 0..2u32 {
+            for sock in socks {
+                let Some(conn) = sock else {
+                    return;
+                };
+
+                if round == 0 && ctx1.connect(conn, addr, Some(dl)).await.is_err() {
+                    return;
+                }
+
+                match raw_exchange(ctx1, conn, pool1, &[GET], &mut out, dl).await {
+                    Some((200, at)) if out.as_bytes().get(at..) == Some(b"hi") => {}
+                    _ => return,
+                }
+            }
+
+            done.set(done.get() | (1 << round));
+            if round == 0 {
+                // Every connection is now idle between requests.
+                let _ = ctx1.sleep(Duration::from_millis_saturating(5)).await;
+                if pool0.in_use() != want_idle_bufs {
+                    return;
+                }
+
+                done.set(done.get() | 4);
+            }
+        }
+
+        let (Some(Some(c0)), Some(Some(c1)), Some(Some(c2))) =
+            (socks.first(), socks.get(1), socks.get(2))
+        else {
+            return;
+        };
+
+        // Content-Length body and its echo, both ten times one I/O buffer.
+        let head = b"POST /e HTTP/1.1\r\nhost: x\r\ncontent-length: 40000\r\n\r\n";
+        match raw_exchange(ctx1, c0, pool1, &[head, payload], &mut out, dl).await {
+            Some((200, at)) if out.as_bytes().get(at..) == Some(payload) => {
+                done.set(done.get() | 8);
+            }
+            _ => return,
+        }
+
+        // A chunked body starts in an I/O buffer and moves to a large one as it grows.
+        let chunked = payload.get(..CHUNKED).unwrap_or(&[]);
+        let head = b"POST /e HTTP/1.1\r\nhost: x\r\ntransfer-encoding: chunked\r\n\r\n4e20\r\n";
+        let parts: [&[u8]; 3] = [head, chunked, b"\r\n0\r\n\r\n"];
+        match raw_exchange(ctx1, c1, pool1, &parts, &mut out, dl).await {
+            Some((200, at)) if out.as_bytes().get(at..) == Some(chunked) => {
+                done.set(done.get() | 16);
+            }
+            _ => return,
+        }
+
+        // A request head bigger than an I/O buffer: the read buffer itself grows.
+        let big_value = payload_text.get(..6_000).unwrap_or(&[]);
+        let parts: [&[u8]; 3] = [
+            b"GET /a HTTP/1.1\r\nhost: x\r\nx-big: ",
+            big_value,
+            b"\r\n\r\n",
+        ];
+        match raw_exchange(ctx1, c1, pool1, &parts, &mut out, dl).await {
+            Some((200, at)) if out.as_bytes().get(at..) == Some(b"hi") => {
+                done.set(done.get() | 128);
+            }
+            _ => return,
+        }
+
+        // Longer than a large buffer: refused before any of the body is read.
+        let head = b"POST /e HTTP/1.1\r\nhost: x\r\ncontent-length: 100000\r\n\r\n";
+        if matches!(
+            raw_exchange(ctx1, c2, pool1, &[head], &mut out, dl).await,
+            Some((413, _))
+        ) {
+            done.set(done.get() | 32);
+        }
+
+        for sock in socks.iter().flatten() {
+            let _ = ctx1.close_raw(sock.raw_handle(), None).await;
+        }
+
+        // HTTP/2: one DATA frame and its echo are both bigger than an I/O buffer, so the
+        // server's read buffer and the request body each move to a large buffer.
+        let h2_body = payload.get(..H2_BODY).unwrap_or(&[]);
+        let req = ClientRequest::post("/e", h2_body).scheme("http").host("x");
+        if ctx1.connect(&h2_sock, addr, Some(dl)).await.is_ok() {
+            out.clear();
+            if let Ok(resp) = http2_request(ctx1, &h2_sock, pool1, h2_conn, &req, &mut out).await
+                && resp.status == StatusCode::OK
+                && out.as_bytes() == h2_body
+            {
+                done.set(done.get() | 64);
+            }
+        }
+
+        let _ = ctx1.close_raw(h2_sock.into_raw(), None).await;
+    });
+
+    let _ = sim.run_until(carbyne_time::Instant::from_nanos(6_000_000_000), 2_000_000);
+    check(
+        done.get() == 0b1111_1111,
+        1310 + i32::try_from(done.get()).unwrap_or(0),
+    )?;
+    check(pool0.in_use() == 0, 1309)
+}
+
+/// Idle connections give their buffers back under pressure and keep them otherwise.
+#[cfg(not(miri))]
+fn test_buffer_economy_dst(args: &ProcessArgs) -> Result<(), i32> {
+    // Always park: twelve idle connections on sixteen buffers hold none of them.
+    run_buffer_economy(args, 101, 12, 0)?;
+    // Always hold: each idle connection keeps its read and write buffer.
+    run_buffer_economy(args, 0, 4, 8)
 }
 
 fn run(args: &ProcessArgs) -> Result<(), i32> {
@@ -4423,6 +4690,8 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_m6_https_h1_stale_retry_and_plain_ws_dst()?;
     #[cfg(not(miri))]
     test_m6_audit_async_ws_h2_and_server_dst(args)?;
+    #[cfg(not(miri))]
+    test_buffer_economy_dst(args)?;
     #[cfg(not(miri))]
     test_tls_sni_vhosts_and_421_misdirected_dst()?;
     let _ = args;

@@ -14,8 +14,8 @@ use core::task::{Context, Poll};
 use carbyne_alloc::{Align, GuardPolicy, HugePagePolicy, MapConfig, MemoryMap, PrefaultPolicy};
 use carbyne_io::ArenaIoExt;
 use carbyne_io::{
-    Completion, CompletionFlags, FileCap, IoPoolConfig, RawIoHandle, ShardId, Submission, TcpConn,
-    TcpListenerCap,
+    Completion, CompletionFlags, FileCap, Interest, IoPoolConfig, RawIoHandle, ShardId, Submission,
+    TcpConn, TcpListenerCap,
 };
 use carbyne_rand::Seed;
 use carbyne_runtime::ArenaRuntimeExt;
@@ -1594,6 +1594,127 @@ fn test_adversarial_sp1_hard_crash_c4a(map: &mut MemoryMap) -> Result<(), i32> {
     Ok(())
 }
 
+/// I/O deadlines have their own timer slots, and a deadline that finds no slot still expires.
+fn test_timer_budgets(map: &mut MemoryMap) -> Result<(), i32> {
+    const IO_OPS: u32 = 6;
+    let io_timeouts = Cell::new(0u32);
+    let sleep_err: Cell<Option<ErrorKind>> = Cell::new(None);
+    let sem_err: Cell<Option<ErrorKind>> = Cell::new(None);
+    let mtx_err: Cell<Option<ErrorKind>> = Cell::new(None);
+    let release = Cell::new(false);
+
+    let mut arena = map.arena();
+    let mut cfg = ShardConfig::new(ShardId::new(1), Seed::from_u64(0x7133));
+    cfg.max_tasks = 16;
+    cfg.max_scopes = 4;
+    cfg.max_timers = 2;
+    cfg.max_inflight_io = 8;
+    cfg.inline_slabs = InlineSlabConfig::new(12, 2, 2);
+    let mut exec = arena.carve_shard_executor(cfg).map_err(|_| 300)?;
+    let ctx = exec.ctx();
+    let sem = arena.carve_semaphore(1, 8).map_err(|_| 301)?;
+    let mtx = arena.carve_local_mutex(0u64, 8).map_err(|_| 301)?;
+
+    // 1. Six I/O deadlines on a shard with two task timers: every one is armed and fires.
+    let io_ref = &io_timeouts;
+    for i in 0..IO_OPS {
+        ctx.spawn(async move {
+            let dl = ctx.deadline_in(Duration::from_millis_saturating(5));
+            let handle = RawIoHandle::Virtual {
+                id: 40 + i,
+                generation: 1,
+            };
+
+            if let Err(e) = ctx.poll_ready(handle, Interest::READABLE, Some(dl)).await
+                && e.kind() == ErrorKind::TimedOut
+            {
+                io_ref.set(io_ref.get() + 1);
+            }
+        })
+        .map_err(|_| 302)?
+        .detach();
+    }
+
+    let _ = exec.poll_ready_tasks(32);
+    check(io_timeouts.get() == 0, 303)?;
+    check(
+        exec.advance_time(Instant::from_nanos(5_000_000)) == IO_OPS as usize,
+        304,
+    )?;
+    let _ = exec.poll_ready_tasks(32);
+    check(io_timeouts.get() == IO_OPS, 305)?;
+
+    // 2. Two long sleeps take both task timers; a third sleep is refused.
+    let h_a = ctx
+        .spawn(async move {
+            let _ = ctx.sleep(Duration::from_secs_saturating(60)).await;
+        })
+        .map_err(|_| 306)?;
+    let h_b = ctx
+        .spawn(async move {
+            let _ = ctx.sleep(Duration::from_secs_saturating(60)).await;
+        })
+        .map_err(|_| 306)?;
+    let _ = exec.poll_ready_tasks(8);
+
+    let sleep_ref = &sleep_err;
+    ctx.spawn(async move {
+        if let Err(e) = ctx.sleep(Duration::from_millis_saturating(1)).await {
+            sleep_ref.set(Some(e.kind()));
+        }
+    })
+    .map_err(|_| 307)?
+    .detach();
+
+    // 3. Waits with a deadline find no timer slot, yet time out once the clock passes it.
+    let release_ref = &release;
+    ctx.spawn(async move {
+        let _permit = sem.acquire(ctx, 1, None).await.ok();
+        let _guard = mtx.lock(ctx, None).await.ok();
+        while !release_ref.get() {
+            ctx.yield_now().await;
+        }
+    })
+    .map_err(|_| 308)?
+    .detach();
+    let _ = exec.poll_ready_tasks(8);
+
+    let sem_ref = &sem_err;
+    ctx.spawn(async move {
+        let dl = ctx.deadline_in(Duration::from_millis_saturating(5));
+        if let Err(e) = sem.acquire(ctx, 1, Some(dl)).await {
+            sem_ref.set(Some(e.kind()));
+        }
+    })
+    .map_err(|_| 309)?
+    .detach();
+
+    let mtx_ref = &mtx_err;
+    ctx.spawn(async move {
+        let dl = ctx.deadline_in(Duration::from_millis_saturating(5));
+        if let Err(e) = mtx.lock(ctx, Some(dl)).await {
+            mtx_ref.set(Some(e.kind()));
+        }
+    })
+    .map_err(|_| 309)?
+    .detach();
+
+    let _ = exec.poll_ready_tasks(64);
+    check(sleep_err.get() == Some(ErrorKind::OutOfMemory), 310)?;
+    check(sem_err.get().is_none() && mtx_err.get().is_none(), 311)?;
+
+    check(exec.advance_time(Instant::from_nanos(10_000_000)) == 0, 312)?;
+    let _ = exec.poll_ready_tasks(64);
+    check(sem_err.get() == Some(ErrorKind::TimedOut), 313)?;
+    check(mtx_err.get() == Some(ErrorKind::TimedOut), 314)?;
+
+    release.set(true);
+    let _ = h_a.cancel();
+    let _ = h_b.cancel();
+    let _ = exec.poll_ready_tasks(64);
+    check(ctx.active_tasks() == 0, 315)
+}
+
 #[cfg(not(miri))]
 #[inline(never)]
 #[allow(clippy::large_stack_arrays)]
@@ -1662,6 +1783,7 @@ fn run_all(args: ProcessArgs) -> Result<(), i32> {
         if part == 0 || part == 4 {
             let mut m = MemoryMap::with_config(256 * 1024, cfg).map_err(|_| 1)?;
             test_sync_primitives_and_fuzz(&mut m, &runner)?;
+            run_fresh(128 * 1024, test_timer_budgets)?;
         }
 
         if part == 0 || part == 5 {
@@ -1690,6 +1812,7 @@ fn run_all(args: ProcessArgs) -> Result<(), i32> {
             test_scopes_combinators_and_dma_deadlines(map)?;
             test_qos_anti_starvation(map)?;
             test_sync_primitives_and_fuzz(map, &runner)?;
+            test_timer_budgets(map)?;
             test_wakers_debug_root_and_hard_crash(map)?;
             test_nursery_and_stationary_fifo_invariants(map)?;
             test_adversarial_sp1_gauntlet(map)?;

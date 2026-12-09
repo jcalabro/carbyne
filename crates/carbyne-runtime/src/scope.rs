@@ -14,7 +14,7 @@ use carbyne_time::{Deadline, Instant, TimerToken};
 use super::debug::WaitReason;
 use super::sched::SchedGroupId;
 use super::task::{TaskId, TaskPool};
-use super::{ScopeKey, ShardCtx};
+use super::{ScopeKey, ShardCtx, TimerClass};
 
 /// Outcome of [`race`]: whichever branch resolved first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -140,10 +140,12 @@ impl Future for Sleep<'_> {
             return Poll::Pending;
         }
 
-        let Some(tok) =
-            self.ctx
-                .register_timer(self.target, self.ctx.current_task_key(), Some(cx.waker()))
-        else {
+        let Some(tok) = self.ctx.register_timer(
+            self.target,
+            self.ctx.current_task_key(),
+            Some(cx.waker()),
+            TimerClass::Task,
+        ) else {
             self.done = true;
             return Poll::Ready(Err(OsError::out_of_memory()));
         };
@@ -393,10 +395,11 @@ impl<'a> Future for IoFuture<'a> {
                     }
                 }
             } else if self.timer_token.is_none() {
-                self.timer_token = self.ctx.register_timer(
+                self.timer_token = self.ctx.arm_deadline(
                     dl.instant(),
                     self.ctx.current_task_key(),
-                    Some(cx.waker()),
+                    cx.waker(),
+                    TimerClass::Io,
                 );
             } else if let Some(tok) = self.timer_token {
                 self.ctx
@@ -596,10 +599,11 @@ impl IoMultishot<'_> {
                 }
 
                 if timer_token.is_none() {
-                    timer_token = self.ctx.register_timer(
+                    timer_token = self.ctx.arm_deadline(
                         dl.instant(),
                         self.ctx.current_task_key(),
-                        Some(cx.waker()),
+                        cx.waker(),
+                        TimerClass::Io,
                     );
                 } else if let Some(tok) = timer_token {
                     self.ctx

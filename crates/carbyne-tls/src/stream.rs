@@ -857,6 +857,14 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         &self.conn
     }
 
+    /// `true` when a read can make progress before the socket is readable: buffered records,
+    /// a peer close, or control output waiting to be flushed.
+    #[must_use]
+    #[inline]
+    pub fn has_buffered_input(&self) -> bool {
+        self.rx.has_pending_data() || self.tls.is_peer_closed() || self.tls.has_pending_control_tx()
+    }
+
     /// Consumes the stream and returns the underlying `(TcpConn, &mut TlsConn)`, releasing any
     /// pooled `TlsRxScratch` lease immediately.
     #[must_use]

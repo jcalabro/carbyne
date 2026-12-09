@@ -91,6 +91,14 @@ impl KqueueReactorConfig {
         }
     }
 
+    /// Sizes the shard for `max_tasks` tasks with `max_inflight_io` operations in flight.
+    #[must_use]
+    pub const fn with_capacity(mut self, max_tasks: u32, max_inflight_io: u32) -> Self {
+        self.shard.max_tasks = max_tasks;
+        self.shard.max_inflight_io = max_inflight_io;
+        self
+    }
+
     #[must_use]
     #[inline]
     pub const fn with_disk_sched(mut self, disk_sched: DiskSchedConfig) -> Self {

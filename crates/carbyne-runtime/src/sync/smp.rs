@@ -11,7 +11,7 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll};
 
-use crate::{ShardCtx, WaitReason};
+use crate::{ShardCtx, TimerClass, WaitReason};
 use carbyne_alloc::{Align, AllocError, Arena};
 use carbyne_collections::{FixedVec, FullError, SlotKey, SlotMap};
 use carbyne_io::{ForeignIoBuf, ShardId};
@@ -1890,12 +1890,12 @@ impl<'a, M: Send + 'a> Future for SmpSendFuture<'_, '_, 'a, '_, M> {
                     if let Some(tok) = this.timer_tok {
                         this.ctx.update_timer_waiter(tok, Some(tk), cx.waker());
                     } else {
-                        this.timer_tok =
-                            this.ctx
-                                .register_timer(dl.instant(), Some(tk), Some(cx.waker()));
-                        if this.timer_tok.is_none() {
-                            cx.waker().wake_by_ref();
-                        }
+                        this.timer_tok = this.ctx.arm_deadline(
+                            dl.instant(),
+                            Some(tk),
+                            cx.waker(),
+                            TimerClass::Task,
+                        );
                     }
                 }
 
@@ -2031,12 +2031,9 @@ impl<'a, M: Send + 'a> Future for SmpRecvFuture<'_, '_, 'a, '_, M> {
             if let Some(tok) = this.timer_tok {
                 this.ctx.update_timer_waiter(tok, Some(tk), cx.waker());
             } else {
-                this.timer_tok = this
-                    .ctx
-                    .register_timer(dl.instant(), Some(tk), Some(cx.waker()));
-                if this.timer_tok.is_none() {
-                    cx.waker().wake_by_ref();
-                }
+                this.timer_tok =
+                    this.ctx
+                        .arm_deadline(dl.instant(), Some(tk), cx.waker(), TimerClass::Task);
             }
         }
 
@@ -2157,12 +2154,9 @@ impl<'a, M: Send + 'a> Future for SmpRecvAnyFuture<'_, '_, 'a, '_, M> {
             if let Some(tok) = this.timer_tok {
                 this.ctx.update_timer_waiter(tok, Some(tk), cx.waker());
             } else {
-                this.timer_tok = this
-                    .ctx
-                    .register_timer(dl.instant(), Some(tk), Some(cx.waker()));
-                if this.timer_tok.is_none() {
-                    cx.waker().wake_by_ref();
-                }
+                this.timer_tok =
+                    this.ctx
+                        .arm_deadline(dl.instant(), Some(tk), cx.waker(), TimerClass::Task);
             }
         }
 

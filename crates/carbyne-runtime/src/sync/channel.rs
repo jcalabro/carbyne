@@ -9,7 +9,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
-use crate::{ShardCtx, WaitReason};
+use crate::{ShardCtx, TimerClass, WaitReason};
 use carbyne_alloc::{AllocError, Arena};
 use carbyne_collections::{FullError, RingBuf, SlotKey, SlotMap};
 use carbyne_sys::OsError;
@@ -747,7 +747,7 @@ fn arm_or_update_deadline(
         if let Some(tok) = *timer_token {
             ctx.update_timer_waiter(tok, cur_tk, cx.waker());
         } else {
-            *timer_token = ctx.register_timer(dl.instant(), cur_tk, Some(cx.waker()));
+            *timer_token = ctx.arm_deadline(dl.instant(), cur_tk, cx.waker(), TimerClass::Task);
         }
     }
 }

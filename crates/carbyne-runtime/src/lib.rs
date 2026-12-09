@@ -35,7 +35,7 @@ use core::ptr;
 use core::sync::atomic::Ordering;
 use core::task::{Context, Poll, Waker};
 
-use carbyne_alloc::{Align, AllocError, Arena};
+use carbyne_alloc::{Align, AllocError, Arena, Gauge};
 use carbyne_collections::{CapError, FullError, InlineVec, SlotKey, SlotMap};
 use carbyne_io::{
     CancelAction, Completion, CompletionDisposition, CompletionFlags, DirCap, DmaResource, FileCap,
@@ -212,6 +212,8 @@ pub struct ShardConfig {
     pub max_tasks: u32,
     pub max_scopes: u32,
     pub inline_slabs: InlineSlabConfig,
+    /// Concurrent sleeps and `sync` deadlines. Deadlines on I/O do not count: each in-flight
+    /// operation has its own timer slot.
     pub max_timers: u32,
     pub timer_tick: Duration,
     pub max_inflight_io: u32,
@@ -333,12 +335,28 @@ struct TimerWaiterSlot {
     waiter_task: Option<SlotKey>,
     active_gen: u32,
     fired_gen: u32,
+    class: TimerClass,
+}
+
+/// Which budget a timer is charged to.
+///
+/// The wheel holds `max_timers + max_inflight_io` slots. An in-flight I/O operation has at most
+/// one deadline timer, so `Io` timers always fit and only `Task` timers can run out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimerClass {
+    /// Sleeps and deadlines on `sync` primitives; bounded by `ShardConfig::max_timers`.
+    Task,
+    /// The deadline of one in-flight I/O operation.
+    Io,
 }
 
 struct TimerCore<'a> {
     wheel: TimerWheel<'a>,
     slots: &'a mut [TimerWaiterSlot],
     ext_wakers: &'a mut [Option<Waker>],
+    task_timers: u32,
+    task_cap: u32,
+    gauge: Gauge<'a>,
 }
 
 const FAST_OUT_NONE: u8 = 0;
@@ -2057,17 +2075,33 @@ impl<'a> ShardCtx<'a> {
         deadline: Instant,
         waiter_task: Option<SlotKey>,
         ext_waker: Option<&Waker>,
+        class: TimerClass,
     ) -> Option<TimerToken> {
         self.state.with_timers(|tm| {
-            let tok = tm.wheel.schedule(deadline).ok()?;
+            if class == TimerClass::Task && tm.task_timers >= tm.task_cap {
+                tm.gauge.failed(1);
+                return None;
+            }
+
+            let Ok(tok) = tm.wheel.schedule(deadline) else {
+                tm.gauge.failed(1);
+                return None;
+            };
+
             let raw = tok.to_u64();
             let idx = (raw as u32) as usize;
             let gen_u32 = (raw >> 32) as u32;
+
+            if class == TimerClass::Task {
+                tm.task_timers += 1;
+                tm.gauge.observe(tm.task_timers);
+            }
 
             if let Some(slot) = tm.slots.get_mut(idx) {
                 slot.waiter_task = waiter_task;
                 slot.active_gen = gen_u32;
                 slot.fired_gen = 0;
+                slot.class = class;
             }
 
             if let Some(w_slot) = tm.ext_wakers.get_mut(idx) {
@@ -2080,6 +2114,26 @@ impl<'a> ShardCtx<'a> {
 
             Some(tok)
         })
+    }
+
+    /// Arms the deadline of a parked future.
+    ///
+    /// With no timer slot free the future is woken instead, so it keeps re-checking the clock
+    /// and still observes its deadline. A deadline is never dropped.
+    #[inline]
+    pub(crate) fn arm_deadline(
+        self,
+        deadline: Instant,
+        waiter_task: Option<SlotKey>,
+        waker: &Waker,
+        class: TimerClass,
+    ) -> Option<TimerToken> {
+        let tok = self.register_timer(deadline, waiter_task, Some(waker), class);
+        if tok.is_none() {
+            waker.wake_by_ref();
+        }
+
+        tok
     }
 
     #[inline]
@@ -2138,10 +2192,14 @@ impl<'a> ShardCtx<'a> {
         let gen_u32 = (raw >> 32) as u32;
 
         self.state.with_timers(|tm| {
-            let _ = tm.wheel.cancel(token);
+            let was_scheduled = tm.wheel.cancel(token);
             if let Some(slot) = tm.slots.get_mut(idx)
                 && slot.active_gen == gen_u32
             {
+                if was_scheduled && slot.class == TimerClass::Task {
+                    tm.task_timers = tm.task_timers.saturating_sub(1);
+                }
+
                 slot.waiter_task = None;
                 slot.active_gen = 0;
                 slot.fired_gen = 0;
@@ -3315,14 +3373,18 @@ impl<'a> ShardExecutor<'a> {
         let wakers = WakerTable::new_in(arena, max_tasks, remote_notify)?;
 
         arena.section("runtime.timers");
-        let wheel = TimerWheel::new_in(arena, max_timers, cfg.timer_tick, cfg.initial_now)?;
-        let timer_slots = arena.alloc_with(max_timers as usize, |_| TimerWaiterSlot {
+        // One slot per in-flight I/O operation is added so an I/O deadline can always be armed.
+        let timer_slots_total = max_timers.saturating_add(max_io);
+        let timer_gauge = arena.gauge("timers", size_of::<TimerWaiterSlot>(), max_timers);
+        let wheel = TimerWheel::new_in(arena, timer_slots_total, cfg.timer_tick, cfg.initial_now)?;
+        let timer_slots = arena.alloc_with(timer_slots_total as usize, |_| TimerWaiterSlot {
             waiter_task: None,
             active_gen: 0,
             fired_gen: 0,
+            class: TimerClass::Task,
         })?;
 
-        let timer_ext_wakers = arena.alloc_with(max_timers as usize, |_| None)?;
+        let timer_ext_wakers = arena.alloc_with(timer_slots_total as usize, |_| None)?;
 
         arena.section("runtime.io_table");
         let io_table = InFlightTable::new_in(arena, max_io)?;
@@ -3401,6 +3463,9 @@ impl<'a> ShardExecutor<'a> {
                 wheel,
                 slots: timer_slots,
                 ext_wakers: timer_ext_wakers,
+                task_timers: 0,
+                task_cap: max_timers,
+                gauge: timer_gauge,
             }),
             io: RefCell::new(io_table),
             rng: RefCell::new(Rng::from_seed(cfg.seed)),
@@ -3600,6 +3665,10 @@ impl<'a> ShardExecutor<'a> {
                     {
                         slot.fired_gen = gen_u32;
                         slot.active_gen = 0;
+                        if slot.class == TimerClass::Task {
+                            tm.task_timers = tm.task_timers.saturating_sub(1);
+                        }
+
                         let lw = slot.waiter_task.take();
                         let ew = tm.ext_wakers.get_mut(idx).and_then(Option::take);
                         (lw, ew)

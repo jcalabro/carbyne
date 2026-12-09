@@ -1841,7 +1841,9 @@ impl<'a> SimEngine<'a> {
             | OpDescriptor::SendTo { .. }
             | OpDescriptor::RecvFrom { .. }
             | OpDescriptor::Shutdown { .. } => true,
-            OpDescriptor::Close { handle } => SimNet::is_net_handle(handle),
+            OpDescriptor::PollAdd { handle, .. } | OpDescriptor::Close { handle } => {
+                SimNet::is_net_handle(handle)
+            }
             _ => false,
         };
 
@@ -2022,7 +2024,9 @@ impl<'a> SimEngine<'a> {
                 continue;
             };
 
-            let res_opt = {
+            let res_opt = if fill.poll {
+                Some(Ok(crate::net::POLL_READABLE))
+            } else {
                 let Some(exec) = self.shards.get(s_idx).and_then(|sl| sl.exec.as_ref()) else {
                     continue;
                 };

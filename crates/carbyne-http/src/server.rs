@@ -15,7 +15,8 @@ use carbyne_alloc::{Align, AllocError, Arena, Lease, Pool};
 use carbyne_bytes::{ByteBuf, InlineStr};
 use carbyne_collections::{CapError, InlineVec};
 use carbyne_io::{
-    IoBuf, IoPool, RawIoHandle, ShutdownHow, StreamBuf, TcpConn, TcpListenerCap, socket_peer_addr,
+    Interest, IoBuf, IoPool, IoPoolConfig, IoPoolError, RawIoHandle, ShutdownHow, StreamBuf,
+    TcpConn, TcpListenerCap, socket_peer_addr,
 };
 use carbyne_net::{Authority, SocketAddr, Uri, normalize_path};
 use carbyne_rand::{Rng, Seed};
@@ -135,6 +136,13 @@ pub struct ServerConfig {
 
     /// Maximum buffered response body bytes in [`ResponseBuilder`] (`16 KiB` default).
     pub max_response_body_bytes: usize,
+
+    /// Idle connections keep their read and write buffers only while at least this share of
+    /// the I/O pool is free; below it they give both back and wait for readability instead.
+    ///
+    /// `0` always keeps them (one fewer operation per request, two buffers per connection).
+    /// `101` or more never keeps them (buffers scale with requests in progress).
+    pub idle_hold_min_free_pct: u8,
 }
 
 impl Default for ServerConfig {
@@ -152,6 +160,7 @@ impl ServerConfig {
         max_requests_per_conn: 0,
         emit_date_header: true,
         max_response_body_bytes: DEFAULT_RESP_SCRATCH_BYTES,
+        idle_hold_min_free_pct: 50,
     };
 }
 
@@ -387,6 +396,14 @@ pub struct ServerPools {
 
     /// TLS receive scratch slots, held only while a connection reassembles a record.
     pub tls_rx_scratch: u32,
+
+    /// Large buffers, leased only while a request body or a response does not fit in one I/O
+    /// buffer (`0` carves none, which caps both at the I/O buffer size).
+    pub large_bufs: u16,
+
+    /// Size of each large buffer, rounded up to 4 KiB. A buffered request body can be at most
+    /// this long whatever `HttpLimits::max_body_bytes` says.
+    pub large_buf_bytes: u32,
 }
 
 impl ServerPools {
@@ -398,6 +415,8 @@ impl ServerPools {
             tls_sessions: 0,
             tls_handshakes: 0,
             tls_rx_scratch: 0,
+            large_bufs: 0,
+            large_buf_bytes: 0,
         }
     }
 
@@ -412,7 +431,26 @@ impl ServerPools {
             tls_sessions: tls_slots,
             tls_handshakes: tls_slots,
             tls_rx_scratch: tls_slots,
+            large_bufs: 0,
+            large_buf_bytes: 0,
         }
+    }
+
+    /// Adds `count` large buffers of `bytes` each for bodies bigger than one I/O buffer.
+    #[must_use]
+    pub const fn with_large_bufs(mut self, count: u16, bytes: u32) -> Self {
+        self.large_bufs = count;
+        self.large_buf_bytes = bytes;
+        self
+    }
+
+    const fn large_pool_config(&self) -> Option<IoPoolConfig> {
+        if self.large_bufs == 0 || self.large_buf_bytes == 0 {
+            return None;
+        }
+
+        let bytes = self.large_buf_bytes.saturating_add(4095) & !4095;
+        Some(IoPoolConfig::page_4k(self.large_bufs, bytes))
     }
 
     /// Upper bound on the arena bytes [`HttpServer::new_with_pools_in`] carves for these pools
@@ -431,6 +469,12 @@ impl ServerPools {
                 .saturating_add(pool_bytes::<TlsConn>(self.tls_sessions))
                 .saturating_add(pool_bytes::<TlsHandshakeScratch>(self.tls_handshakes))
                 .saturating_add(pool_bytes::<TlsRxScratch>(self.tls_rx_scratch));
+        }
+
+        if let Some(large) = self.large_pool_config() {
+            total = total
+                .saturating_add(large.arena_bytes())
+                .saturating_add(size_of::<IoPool<'_>>() + align_of::<IoPool<'_>>());
         }
 
         total
@@ -454,6 +498,51 @@ const fn pool_bytes<T>(capacity: u32) -> usize {
         .saturating_mul(stride.saturating_add(size_of::<usize>()))
         .saturating_add(align)
         .saturating_add(size_of::<usize>())
+}
+
+/// The I/O pool plus the optional pool of large buffers for what does not fit in an I/O buffer.
+#[derive(Clone, Copy)]
+struct BufPools<'a> {
+    io: &'a IoPool<'a>,
+    large: Option<&'a IoPool<'a>>,
+}
+
+impl<'a> BufPools<'a> {
+    /// Largest contiguous buffer either pool can lease.
+    fn max_buf_bytes(&self) -> usize {
+        self.io
+            .buf_size()
+            .max(self.large.map_or(0, IoPool::buf_size))
+    }
+
+    /// Leases the smallest buffer that holds `need` bytes.
+    fn acquire(&self, need: usize) -> Option<IoBuf<'a>> {
+        if need <= self.io.buf_size() {
+            return self.io.acquire_one();
+        }
+
+        self.large
+            .filter(|pool| need <= pool.buf_size())
+            .and_then(IoPool::acquire_one)
+    }
+
+    /// Moves `buf`'s bytes into a large buffer; `false` if none is bigger or the pool is empty.
+    fn grow(&self, buf: &mut IoBuf<'a>) -> bool {
+        let Some(mut big) = self
+            .large
+            .filter(|pool| pool.buf_size() > buf.capacity())
+            .and_then(IoPool::acquire_one)
+        else {
+            return false;
+        };
+
+        if big.put_slice(buf.as_slice()).is_err() {
+            return false;
+        }
+
+        *buf = big;
+        true
+    }
 }
 
 /// Per-HTTP/2-connection state leased from [`HttpServer`]'s optional `h2_pool` only when a
@@ -486,6 +575,9 @@ pub struct HttpServer<'a> {
     date_cache: Cell<DateCache>,
     resp_scratch: RefCell<&'a mut [MaybeUninit<u8>]>,
     active_conns: Cell<u32>,
+    /// Free-buffer count below which idle connections park without buffers.
+    idle_reserve: usize,
+    bufs: BufPools<'a>,
 }
 
 impl core::fmt::Debug for HttpServer<'_> {
@@ -542,6 +634,14 @@ impl<'a> HttpServer<'a> {
             date_cache: Cell::new(DateCache::new()),
             resp_scratch: RefCell::new(resp_scratch),
             active_conns: Cell::new(0),
+            idle_reserve: io_pool
+                .capacity()
+                .saturating_mul(usize::from(cfg.idle_hold_min_free_pct))
+                .div_ceil(100),
+            bufs: BufPools {
+                io: io_pool,
+                large: None,
+            },
         })
     }
 
@@ -563,6 +663,16 @@ impl<'a> HttpServer<'a> {
                 pools.tls_handshakes.max(1),
                 pools.tls_rx_scratch.max(1),
             )?);
+        }
+
+        if let Some(large_cfg) = pools.large_pool_config() {
+            arena.section("http.large_bufs");
+            let pool =
+                IoPool::new_tagged_in(arena, large_cfg, "large_bufs").map_err(|err| match err {
+                    IoPoolError::Alloc(alloc_err) => alloc_err,
+                    _ => AllocError::LayoutOverflow,
+                })?;
+            srv.bufs.large = Some(arena.alloc_val(pool)?);
         }
 
         Ok(srv)
@@ -712,19 +822,8 @@ impl<'a> HttpServer<'a> {
         };
 
         let mut stats = ConnStats::default();
-        let Some(read_buf) = self.io_pool.acquire_one() else {
-            let _ = ctx.close_raw(conn.raw_handle(), None).await;
-            return stats;
-        };
-
-        let Some(tx_raw) = self.io_pool.acquire_one() else {
-            drop(read_buf);
-            let _ = ctx.close_raw(conn.raw_handle(), None).await;
-            return stats;
-        };
-
-        let mut tx = TxSlot::new(tx_raw);
-        let mut stream = StreamBuf::new(read_buf);
+        let mut tx = TxSlot::new(self.io_pool);
+        let mut stream = StreamBuf::empty();
 
         'conn: loop {
             let mut is_first_bytes = stream.is_empty();
@@ -754,6 +853,21 @@ impl<'a> HttpServer<'a> {
                     if let Some(action) = act {
                         break action;
                     }
+                }
+
+                match self
+                    .ready_read_buf(
+                        ctx,
+                        conn.raw_handle(),
+                        &mut stream,
+                        &mut tx,
+                        true,
+                        read_deadline,
+                    )
+                    .await
+                {
+                    ReadBuf::Ready => {}
+                    ReadBuf::TimedOut | ReadBuf::Exhausted => break H1HeadAction::Close,
                 }
 
                 match ctx
@@ -902,7 +1016,7 @@ impl<'a> HttpServer<'a> {
                 } => {
                     if let BodyFraming::ContentLength(total) = framing
                         && (total > self.cfg.limits.max_body_bytes
-                            || total > (self.io_pool.buf_size() as u64))
+                            || total > (self.bufs.max_buf_bytes() as u64))
                     {
                         stream.consume(head_len);
                         stats.protocol_errors = stats.protocol_errors.saturating_add(1);
@@ -951,7 +1065,13 @@ impl<'a> HttpServer<'a> {
                         }
                     }
 
-                    let Some(mut body_buf) = self.io_pool.acquire_one() else {
+                    let body_need = match framing {
+                        BodyFraming::ContentLength(total) => {
+                            usize::try_from(total).unwrap_or(usize::MAX)
+                        }
+                        _ => 0,
+                    };
+                    let Some(mut body_buf) = self.bufs.acquire(body_need) else {
                         break 'conn;
                     };
 
@@ -962,6 +1082,7 @@ impl<'a> HttpServer<'a> {
                         framing,
                         self.cfg.limits.max_body_bytes,
                         self.cfg.header_read_timeout,
+                        self.bufs,
                         &mut body_buf,
                     )
                     .await;
@@ -1159,25 +1280,8 @@ impl<'a> HttpServer<'a> {
             .and_then(|i| i.alpn)
             .is_some_and(|a| a.as_str() == "h2");
 
-        let Some(read_buf) = self.io_pool.acquire_one() else {
-            let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
-            let _ = tls.shutdown(ctx, self.io_pool, wdl).await;
-            let (tcp, _) = tls.into_inner();
-            let _ = ctx.close_raw(tcp.into_raw(), None).await;
-            return stats;
-        };
-
-        let Some(tx_raw) = self.io_pool.acquire_one() else {
-            drop(read_buf);
-            let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
-            let _ = tls.shutdown(ctx, self.io_pool, wdl).await;
-            let (tcp, _) = tls.into_inner();
-            let _ = ctx.close_raw(tcp.into_raw(), None).await;
-            return stats;
-        };
-
-        let mut tx = TxSlot::new(tx_raw);
-        let mut stream = StreamBuf::new(read_buf);
+        let mut tx = TxSlot::new(self.io_pool);
+        let mut stream = StreamBuf::empty();
 
         if alpn_h2 {
             let limits = self.cfg.limits;
@@ -1262,6 +1366,21 @@ impl<'a> HttpServer<'a> {
                     if let Some(action) = act {
                         break action;
                     }
+                }
+
+                match self
+                    .ready_read_buf(
+                        ctx,
+                        tls.tcp().raw_handle(),
+                        stream,
+                        tx,
+                        !tls.has_buffered_input(),
+                        read_deadline,
+                    )
+                    .await
+                {
+                    ReadBuf::Ready => {}
+                    ReadBuf::TimedOut | ReadBuf::Exhausted => break H1HeadAction::Close,
                 }
 
                 match tls
@@ -1371,7 +1490,7 @@ impl<'a> HttpServer<'a> {
                 } => {
                     if let BodyFraming::ContentLength(total) = framing
                         && (total > self.cfg.limits.max_body_bytes
-                            || total > (self.io_pool.buf_size() as u64))
+                            || total > (self.bufs.max_buf_bytes() as u64))
                     {
                         stream.consume(head_len);
                         stats.protocol_errors = stats.protocol_errors.saturating_add(1);
@@ -1418,7 +1537,13 @@ impl<'a> HttpServer<'a> {
                         }
                     }
 
-                    let Some(mut body_buf) = self.io_pool.acquire_one() else {
+                    let body_need = match framing {
+                        BodyFraming::ContentLength(total) => {
+                            usize::try_from(total).unwrap_or(usize::MAX)
+                        }
+                        _ => 0,
+                    };
+                    let Some(mut body_buf) = self.bufs.acquire(body_need) else {
                         break 'conn;
                     };
 
@@ -1430,6 +1555,7 @@ impl<'a> HttpServer<'a> {
                         framing,
                         self.cfg.limits.max_body_bytes,
                         self.cfg.header_read_timeout,
+                        self.bufs,
                         &mut body_buf,
                     )
                     .await;
@@ -1551,6 +1677,16 @@ impl<'a> HttpServer<'a> {
             }
 
             let rdl = Deadline::after(ctx.now(), self.cfg.idle_keepalive_timeout);
+            let may_park = !tls.has_buffered_input();
+            let handle = tls.tcp().raw_handle();
+            if self
+                .ready_read_buf(ctx, handle, stream, tx, may_park, rdl)
+                .await
+                != ReadBuf::Ready
+            {
+                return;
+            }
+
             match tls.read_into_stream(ctx, self.io_pool, stream, rdl).await {
                 Ok(0) | Err(_) => return,
                 Ok(_) => {}
@@ -1924,7 +2060,7 @@ impl<'a> HttpServer<'a> {
 
             let _ = finish_h2_response_into(
                 &mut session,
-                self.io_pool,
+                self.bufs,
                 1,
                 method == Method::Head,
                 date_hdr.as_ref(),
@@ -2003,7 +2139,7 @@ impl<'a> HttpServer<'a> {
         let fit = tx_buf.remaining();
         let _ = tx_buf.put_slice(body_bytes.get(..fit).unwrap_or(&[]));
         let tail = body_bytes.get(fit..).unwrap_or(&[]);
-        let mut extra = self.io_pool.acquire_one().ok_or(())?;
+        let mut extra = self.bufs.acquire(tail.len()).ok_or(())?;
         extra.put_slice(tail).map_err(|_| ())?;
         Ok(Some(extra))
     }
@@ -2071,6 +2207,63 @@ impl<'a> HttpServer<'a> {
             &req,
             handler,
         )
+    }
+
+    /// Gets `stream` ready for the next receive: parks an idle connection, leases a buffer if
+    /// it has none, and makes room when the buffer is full.
+    ///
+    /// A connection with nothing buffered gives both of its buffers back and waits for the
+    /// socket to become readable whenever fewer than `idle_reserve` buffers are free, so idle
+    /// connections cost no buffers once the pool is under pressure. With the pool above the
+    /// reserve it keeps them and skips the extra readiness wait.
+    async fn ready_read_buf(
+        &self,
+        ctx: ShardCtx<'a>,
+        handle: RawIoHandle,
+        stream: &mut StreamBuf<'a>,
+        tx: &mut TxSlot<'a>,
+        may_park: bool,
+        deadline: Option<Deadline>,
+    ) -> ReadBuf {
+        if may_park && stream.is_empty() && self.io_pool.available_local() < self.idle_reserve {
+            tx.release();
+            drop(stream.take_buf());
+
+            // Any other outcome is left for the receive that follows to report.
+            if let Err(e) = ctx.poll_ready(handle, Interest::READABLE, deadline).await
+                && matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Canceled)
+            {
+                return ReadBuf::TimedOut;
+            }
+        }
+
+        // A large buffer goes back as soon as what needed it has been consumed.
+        if stream.is_empty() && stream.capacity() > self.io_pool.buf_size() {
+            drop(stream.take_buf());
+        }
+
+        if !stream.has_buf() {
+            let Some(buf) = self.io_pool.acquire_one() else {
+                return ReadBuf::Exhausted;
+            };
+
+            stream.restore_buf(buf);
+        }
+
+        // A head or frame that fills the buffer continues in a large one. Without one the
+        // receive that follows reports the buffer as full.
+        if stream.spare_tail() == 0 {
+            stream.compact();
+        }
+
+        if stream.spare_tail() == 0
+            && let Some(mut buf) = stream.take_buf()
+        {
+            let _ = self.bufs.grow(&mut buf);
+            stream.restore_buf(buf);
+        }
+
+        ReadBuf::Ready
     }
 
     async fn send_simple_error(
@@ -2173,6 +2366,14 @@ impl<'a> HttpServer<'a> {
             }
 
             let rdl = Deadline::after(ctx.now(), self.cfg.idle_keepalive_timeout);
+            if self
+                .ready_read_buf(ctx, conn.raw_handle(), stream, tx, true, rdl)
+                .await
+                != ReadBuf::Ready
+            {
+                return;
+            }
+
             match ctx.recv_into_stream(conn, stream, rdl).await {
                 Ok(0) | Err(_) => return,
                 Ok(_) => {}
@@ -2237,7 +2438,9 @@ impl<'a> HttpServer<'a> {
                                 let cur_body = entry.buf.len().saturating_sub(entry.body_start);
                                 if (cur_body.saturating_add(data.len()) as u64)
                                     > self.cfg.limits.max_body_bytes
-                                    || entry.buf.put_slice(data).is_err()
+                                    || (entry.buf.put_slice(data).is_err()
+                                        && !(self.bufs.grow(&mut entry.buf)
+                                            && entry.buf.put_slice(data).is_ok()))
                                 {
                                     overflow = true;
                                 }
@@ -2513,13 +2716,7 @@ impl<'a> HttpServer<'a> {
         };
 
         finish_h2_response_into(
-            session,
-            self.io_pool,
-            stream_id,
-            is_head,
-            date_hdr,
-            &resp_b,
-            out_buf,
+            session, self.bufs, stream_id, is_head, date_hdr, &resp_b, out_buf,
         )
     }
 
@@ -2587,7 +2784,7 @@ impl<'a> HttpServer<'a> {
 
         finish_h2_response_into(
             session,
-            self.io_pool,
+            self.bufs,
             done.stream_id,
             is_head,
             date_hdr,
@@ -2701,18 +2898,41 @@ fn check_h2_tls_authority(
     }
 }
 
+/// Outcome of [`HttpServer::ready_read_buf`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadBuf {
+    Ready,
+    /// The idle wait reached its deadline.
+    TimedOut,
+    /// The I/O pool had no buffer for an active connection.
+    Exhausted,
+}
+
+/// A connection's write buffer, leased from the pool on first use and given back when the
+/// connection parks idle.
 struct TxSlot<'a> {
+    pool: &'a IoPool<'a>,
     buf: Option<IoBuf<'a>>,
 }
 
 impl<'a> TxSlot<'a> {
-    const fn new(buf: IoBuf<'a>) -> Self {
-        Self { buf: Some(buf) }
+    const fn new(pool: &'a IoPool<'a>) -> Self {
+        Self { pool, buf: None }
+    }
+
+    /// `None` when the pool is exhausted.
+    #[inline]
+    fn buf_mut(&mut self) -> Option<&mut IoBuf<'a>> {
+        if self.buf.is_none() {
+            self.buf = self.pool.acquire_one();
+        }
+
+        self.buf.as_mut()
     }
 
     #[inline]
-    const fn buf_mut(&mut self) -> Option<&mut IoBuf<'a>> {
-        self.buf.as_mut()
+    fn release(&mut self) {
+        self.buf = None;
     }
 
     async fn flush_current(
@@ -2881,7 +3101,7 @@ where
 
 fn finish_h2_response_into<'a>(
     session: &mut H2Session<'a>,
-    io_pool: &'a IoPool<'a>,
+    bufs: BufPools<'a>,
     stream_id: u32,
     is_head: bool,
     date_hdr: Option<&[u8; 29]>,
@@ -2920,7 +3140,7 @@ fn finish_h2_response_into<'a>(
             .send_data(stream_id, resp_body, true, out_buf)
             .unwrap_or(0);
         if sent < resp_body.len() {
-            queue_pending_h2_resp(session, io_pool, stream_id, resp_body, sent, out_buf);
+            queue_pending_h2_resp(session, bufs, stream_id, resp_body, sent, out_buf);
         }
     }
 
@@ -2929,7 +3149,7 @@ fn finish_h2_response_into<'a>(
 
 fn queue_pending_h2_resp<'a>(
     session: &mut H2Session<'a>,
-    io_pool: &'a IoPool<'a>,
+    bufs: BufPools<'a>,
     stream_id: u32,
     resp_body: &[u8],
     sent: usize,
@@ -2937,7 +3157,7 @@ fn queue_pending_h2_resp<'a>(
 ) {
     let rem = resp_body.get(sent..).unwrap_or(&[]);
     if !session.pending_resps.is_full()
-        && let Some(mut body) = io_pool.acquire_one()
+        && let Some(mut body) = bufs.acquire(rem.len())
         && body.put_slice(rem).is_ok()
     {
         let _ = session.pending_resps.try_push(PendingH2Resp {
@@ -2997,6 +3217,7 @@ fn flush_pending_h2_resps(
     needs_more_out
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_h1_body<'a>(
     ctx: ShardCtx<'a>,
     conn: &TcpConn,
@@ -3004,6 +3225,7 @@ async fn read_h1_body<'a>(
     framing: BodyFraming,
     max_body_bytes: u64,
     timeout: Duration,
+    bufs: BufPools<'a>,
     out: &mut IoBuf<'a>,
 ) -> Result<(), StatusCode> {
     let deadline = Deadline::after(ctx.now(), timeout);
@@ -3063,7 +3285,11 @@ async fn read_h1_body<'a>(
                             Err(_) => return Err(StatusCode::BAD_REQUEST),
                         }
                     }
-                    Ok(ChunkStep::OutputFull) => return Err(StatusCode::CONTENT_TOO_LARGE),
+                    Ok(ChunkStep::OutputFull) => {
+                        if !bufs.grow(out) {
+                            return Err(StatusCode::CONTENT_TOO_LARGE);
+                        }
+                    }
                     Err(H1Error::BodyTooLarge | H1Error::Capacity) => {
                         return Err(StatusCode::CONTENT_TOO_LARGE);
                     }
@@ -3101,6 +3327,7 @@ async fn read_h1_body_tls<'a>(
     framing: BodyFraming,
     max_body_bytes: u64,
     timeout: Duration,
+    bufs: BufPools<'a>,
     out: &mut IoBuf<'a>,
 ) -> Result<(), StatusCode> {
     let deadline = Deadline::after(ctx.now(), timeout);
@@ -3162,7 +3389,11 @@ async fn read_h1_body_tls<'a>(
                             Err(_) => return Err(StatusCode::BAD_REQUEST),
                         }
                     }
-                    Ok(ChunkStep::OutputFull) => return Err(StatusCode::CONTENT_TOO_LARGE),
+                    Ok(ChunkStep::OutputFull) => {
+                        if !bufs.grow(out) {
+                            return Err(StatusCode::CONTENT_TOO_LARGE);
+                        }
+                    }
                     Err(H1Error::BodyTooLarge | H1Error::Capacity) => {
                         return Err(StatusCode::CONTENT_TOO_LARGE);
                     }
