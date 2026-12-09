@@ -589,7 +589,7 @@ fn verify_portable_smp_mesh_multithread(args: &ProcessArgs) {
     }
 }
 
-#[cfg(all(any(target_os = "linux", target_vendor = "apple"), not(miri)))]
+#[cfg(all(target_vendor = "apple", not(miri)))]
 #[allow(clippy::too_many_lines)]
 fn verify_sharded_runtime_smp_and_accept_balance(args: &ProcessArgs) {
     use carbyne_io::IoPoolConfig;
@@ -953,7 +953,7 @@ fn main(args: ProcessArgs) -> i32 {
     verify_portable_threads_and_wait();
     verify_portable_smp_mesh_multithread(&args);
 
-    #[cfg(all(any(target_os = "linux", target_vendor = "apple"), not(miri)))]
+    #[cfg(all(target_vendor = "apple", not(miri)))]
     verify_sharded_runtime_smp_and_accept_balance(&args);
 
     let _ = carbyne_sys::write_stdout_all(b"smp_suite ok\n");

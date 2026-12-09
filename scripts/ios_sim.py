@@ -136,7 +136,21 @@ def _audit_ios_sim_suites(uv: str, binaries: dict[str, Path]) -> None:
             fut.result()
 
 
-def _select_runtime(env: dict[str, str], pinned: str | None) -> tuple[str, str]:
+def _pick_supported_iphone(runtime: dict[str, object]) -> str | None:
+    supported = runtime.get("supportedDeviceTypes")
+    if not isinstance(supported, list):
+        return None
+    for dt in supported:
+        if (
+            isinstance(dt, dict)
+            and isinstance(dt.get("identifier"), str)
+            and "SimDeviceType.iPhone-" in dt["identifier"]
+        ):
+            return str(dt["identifier"])
+    return None
+
+
+def _select_runtime(env: dict[str, str], pinned: str | None) -> tuple[str, str, str | None]:
     raw = run_cmd(["/usr/bin/xcrun", "simctl", "list", "runtimes", "--json"], env=env).stdout
     data = json.loads(raw)
     runtimes = data.get("runtimes", [])
@@ -157,12 +171,20 @@ def _select_runtime(env: dict[str, str], pinned: str | None) -> tuple[str, str]:
     if pinned is not None:
         for rt in ios_runtimes:
             if pinned in (rt.get("identifier"), rt.get("buildversion"), rt.get("version")):
-                return str(rt["identifier"]), str(rt.get("buildversion", "unknown"))
+                return (
+                    str(rt["identifier"]),
+                    str(rt.get("buildversion", "unknown")),
+                    _pick_supported_iphone(rt),
+                )
         avail = [f"{rt.get('identifier')} (build {rt.get('buildversion')})" for rt in ios_runtimes]
         raise ScriptError(f"pinned iOS Simulator runtime {pinned!r} not found; available: {avail}")
 
     chosen = ios_runtimes[-1]
-    return str(chosen["identifier"]), str(chosen.get("buildversion", "unknown"))
+    return (
+        str(chosen["identifier"]),
+        str(chosen.get("buildversion", "unknown")),
+        _pick_supported_iphone(chosen),
+    )
 
 
 def _select_device_type(env: dict[str, str]) -> str:
@@ -180,7 +202,8 @@ def _select_device_type(env: dict[str, str]) -> str:
         raise ScriptError(
             "no iPhone simulator device type found via `xcrun simctl list devicetypes`"
         )
-    return str(iphones[-1]["identifier"])
+    # `simctl list devicetypes` orders newest models first and oldest (often unsupported) last.
+    return str(iphones[0]["identifier"])
 
 
 def _run_in_ephemeral_simulator(
@@ -190,8 +213,8 @@ def _run_in_ephemeral_simulator(
     *,
     pinned_runtime: str | None,
 ) -> None:
-    runtime_id, runtime_build = _select_runtime(env, pinned_runtime)
-    device_type = _select_device_type(env)
+    runtime_id, runtime_build, supported_device = _select_runtime(env, pinned_runtime)
+    device_type = supported_device or _select_device_type(env)
     device_name = f"carbyne-ci-{os.getpid()}"
 
     udid = run_cmd(

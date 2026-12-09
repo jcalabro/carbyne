@@ -1704,17 +1704,22 @@ fn run_all(args: ProcessArgs) -> Result<(), i32> {
     #[cfg(not(miri))]
     {
         let mut map = MemoryMap::with_config(8 * 1024 * 1024, cfg).map_err(|_| 1)?;
+        // Warm `__TEXT` pages of this freshly-linked binary before measuring steady-state faults.
+        let run_pass = |map: &mut MemoryMap| -> Result<(), i32> {
+            test_slabs_pinning_and_pool(map)?;
+            test_scopes_combinators_and_dma_deadlines(map)?;
+            test_qos_anti_starvation(map)?;
+            test_sync_primitives_and_fuzz(map)?;
+            test_wakers_debug_root_and_hard_crash(map)?;
+            test_nursery_and_stationary_fifo_invariants(map)?;
+            test_adversarial_sp1_gauntlet(map)?;
+            test_adversarial_sp1_hard_crash_c4a(map)?;
+            Ok(())
+        };
+        run_pass(&mut map)?;
+
         let pf_before = carbyne_sys::page_fault_counts().map_err(|_| 2)?;
-
-        test_slabs_pinning_and_pool(&mut map)?;
-        test_scopes_combinators_and_dma_deadlines(&mut map)?;
-        test_qos_anti_starvation(&mut map)?;
-        test_sync_primitives_and_fuzz(&mut map)?;
-        test_wakers_debug_root_and_hard_crash(&mut map)?;
-        test_nursery_and_stationary_fifo_invariants(&mut map)?;
-        test_adversarial_sp1_gauntlet(&mut map)?;
-        test_adversarial_sp1_hard_crash_c4a(&mut map)?;
-
+        run_pass(&mut map)?;
         let pf_after = carbyne_sys::page_fault_counts().map_err(|_| 3)?;
         check(pf_after.major == pf_before.major, 4)?;
     }
