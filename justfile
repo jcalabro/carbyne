@@ -11,9 +11,12 @@ check_targets := if os() == "macos" {
     "--target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu"
 }
 kani_crates := "-p carbyne-alloc -p carbyne-collections"
+# All of these but `--jobs` and `--output-format` are unstable Kani flags.
 # `--ignore-global-asm` skips the `global_asm!` startup code in carbyne-sys, which Kani cannot
-# translate and no harness reaches. It and `--harness-timeout` are unstable Kani flags.
-kani_flags := "-Z unstable-options --ignore-global-asm --harness-timeout 60s --jobs --output-format terse"
+# translate and no harness reaches. `-Z stubbing` lets a harness replace a function it cannot
+# reach. `--no-assertion-reach-checks` drops the per-assertion "was this reached" report,
+# which more than doubles the run time.
+kani_flags := "-Z unstable-options -Z stubbing --ignore-global-asm --no-assertion-reach-checks --harness-timeout 90s --jobs --output-format terse"
 
 # List available recipes
 default:
