@@ -5,7 +5,10 @@
 # ///
 from __future__ import annotations
 
+import argparse
+import ctypes
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -31,8 +34,23 @@ if TYPE_CHECKING:
 X86_TARGET: Final[str] = "x86_64-unknown-linux-gnu"
 ARM64_TARGET: Final[str] = "aarch64-unknown-linux-gnu"
 
-EXEC_TYPE_RE: Final[re.Pattern[str]] = re.compile(r"^EXEC(?![A-Za-z0-9_])")
+# Cargo config that switches the workspace's default static-pie build to fixed-address non-PIE.
+NO_PIE_CONFIG: Final[str] = ".cargo/no-pie.toml"
+NO_PIE_TARGET_DIR: Final[str] = "target/no-pie"
+
+ELF_TYPE_RE: Final[re.Pattern[str]] = re.compile(r"^(EXEC|DYN)(?![A-Za-z0-9_])")
+DYN_TAG_RE: Final[re.Pattern[str]] = re.compile(r"^0x[0-9a-fA-F]+\s+\(([A-Z0-9_]+)\)\s*(.*)$")
+RELOC_TYPE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9_$])R_(?:X86_64|AARCH64)_[A-Z0-9_]+"
+)
+# Dynamic tags only a dynamic loader can honor; `_start` relocates RELA and RELR itself.
+LOADER_DYN_TAGS: Final[frozenset[str]] = frozenset(
+    {"NEEDED", "REL", "RELSZ", "RELENT", "TEXTREL", "JMPREL", "PLTREL", "PLTRELSZ"}
+)
+ADDR_NO_RANDOMIZE: Final[int] = 0x0040000
+ASLR_RUNS: Final[int] = 4
 ENTRY_HEX_RE: Final[re.Pattern[str]] = re.compile(r"0x[0-9a-fA-F]+")
+GNU_RELRO_RE: Final[re.Pattern[str]] = re.compile(r"^\s*GNU_RELRO\s", re.MULTILINE)
 RWE_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"(?<![A-Za-z0-9_])RWE(?![A-Za-z0-9_])")
 GNU_STACK_RW_RE: Final[re.Pattern[str]] = re.compile(r"RW(?:\s|$)")
 INSN_LINE_RE: Final[re.Pattern[str]] = re.compile(r"^\s*[0-9a-fA-F]+:\s*(.+)$")
@@ -88,6 +106,9 @@ X86_START_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"cld"),
     re.compile(r"mov.*rdi, rsp"),
     re.compile(r"and.*rsp, -0x10"),
+    # Self-relocation call: image length in `rsi`, `_DYNAMIC` in `rdx` (release is stripped).
+    re.compile(r"sub.*rsi, rdi"),
+    re.compile(r"lea.*rdx, \[rip"),
     re.compile(r"ud2"),
 )
 
@@ -97,10 +118,22 @@ ARM64_START_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"mov.*x30, #0x0"),
     re.compile(r"mov.*x0, sp"),
     re.compile(r"and.*sp, x0, #0xfffffffffffffff0"),
+    # Self-relocation call: image length in `x1`, then a nonzero result traps.
+    re.compile(r"sub.*x1, x1, x0"),
+    re.compile(r"cbnz.*x0"),
     re.compile(r"udf.*#0x0"),
 )
 
-START_WINDOW_BYTES: Final[int] = 32
+START_WINDOW_BYTES: Final[int] = 128
+
+
+class Mode(Enum):
+    PIE = "static-pie"
+    NO_PIE = "non-PIE"
+
+    @property
+    def elf_type(self) -> str:
+        return "DYN" if self is Mode.PIE else "EXEC"
 
 
 class Arch(Enum):
@@ -132,14 +165,21 @@ class LlvmTools:
 
 @dataclass(frozen=True, slots=True)
 class ReadobjScan:
-    ok_exec: bool
+    elf_type: str
     ok_mach: bool
     ok_stack: bool
     bad_interp: bool
-    bad_dyn: bool
+    has_dyn: bool
     bad_align: bool
     load_count: int
     entry_addr: int
+
+
+@dataclass(frozen=True, slots=True)
+class DynamicScan:
+    tags: frozenset[str]
+    flags_1: str
+    bad_reloc: str | None
 
 
 def resolve_llvm_tools() -> LlvmTools:
@@ -167,11 +207,11 @@ def resolve_llvm_tools() -> LlvmTools:
 
 
 def _scan_readobj_lines(output: str, expected_machine: str) -> ReadobjScan:
-    ok_exec = False
+    elf_type = ""
     ok_mach = False
     ok_stack = False
     bad_interp = False
-    bad_dyn = False
+    has_dyn = False
     bad_align = False
     load_count = 0
     entry_addr = 0
@@ -179,9 +219,9 @@ def _scan_readobj_lines(output: str, expected_machine: str) -> ReadobjScan:
     for raw_line in output.splitlines():
         line = raw_line.lstrip()
         if line.startswith("Type:"):
-            ok_exec = (
-                ok_exec or EXEC_TYPE_RE.search(line.removeprefix("Type:").lstrip()) is not None
-            )
+            type_match = ELF_TYPE_RE.search(line.removeprefix("Type:").lstrip())
+            if type_match is not None:
+                elf_type = type_match.group(1)
         elif line.startswith("Machine:"):
             ok_mach = ok_mach or line.removeprefix("Machine:").lstrip().startswith(expected_machine)
         elif line.startswith("Entry point address:"):
@@ -190,7 +230,7 @@ def _scan_readobj_lines(output: str, expected_machine: str) -> ReadobjScan:
                 entry_addr = int(match.group(0), 16)
         elif line.startswith(("INTERP ", "DYNAMIC ")):
             bad_interp = bad_interp or line.startswith("INTERP ")
-            bad_dyn = bad_dyn or line.startswith("DYNAMIC ")
+            has_dyn = has_dyn or line.startswith("DYNAMIC ")
         elif line.startswith("GNU_STACK "):
             ok_stack = ok_stack or GNU_STACK_RW_RE.search(line) is not None
         elif line.startswith("LOAD "):
@@ -199,32 +239,66 @@ def _scan_readobj_lines(output: str, expected_machine: str) -> ReadobjScan:
             bad_align = bad_align or not tokens or tokens[-1] != "0x10000"
 
     return ReadobjScan(
-        ok_exec=ok_exec,
+        elf_type=elf_type,
         ok_mach=ok_mach,
         ok_stack=ok_stack,
         bad_interp=bad_interp,
-        bad_dyn=bad_dyn,
+        has_dyn=has_dyn,
         bad_align=bad_align,
         load_count=load_count,
         entry_addr=entry_addr,
     )
 
 
-def _verify_readobj_invariants(tools: LlvmTools, binary: Path, arch: Arch) -> int:
+def _scan_dynamic_lines(output: str) -> DynamicScan:
+    tags: set[str] = set()
+    flags_1 = ""
+    bad_reloc: str | None = None
+
+    for raw_line in output.splitlines():
+        line = raw_line.lstrip()
+        tag_match = DYN_TAG_RE.match(line)
+        if tag_match is not None:
+            tags.add(tag_match.group(1))
+            if tag_match.group(1) == "FLAGS_1":
+                flags_1 = tag_match.group(2).strip()
+            continue
+
+        for reloc_match in RELOC_TYPE_RE.finditer(line):
+            reloc = reloc_match.group(0)
+            if bad_reloc is None and not reloc.endswith("_RELATIVE"):
+                bad_reloc = reloc
+
+    return DynamicScan(tags=frozenset(tags), flags_1=flags_1, bad_reloc=bad_reloc)
+
+
+def _verify_readobj_invariants(tools: LlvmTools, binary: Path, arch: Arch, mode: Mode) -> int:
     output = run_cmd(
-        [str(tools.readobj), "--elf-output-style=GNU", "-h", "-l", "-n", str(binary)]
+        [str(tools.readobj), "--elf-output-style=GNU", "-h", "-l", "-n", "-d", "-r", str(binary)]
     ).stdout
 
     scan = _scan_readobj_lines(output, arch.expected_machine)
+    dyn = _scan_dynamic_lines(output)
     bad_rwe = RWE_TOKEN_RE.search(output) is not None
     ok_note = "NT_GNU_ABI_TAG" in output
+    has_relro = GNU_RELRO_RE.search(output) is not None
     ok_abi = f"OS: Linux, ABI: {arch.expected_linux_abi}" in output
+    loader_tags = sorted(dyn.tags & LOADER_DYN_TAGS)
+
+    # A static-pie image carries only a `_DYNAMIC` table of relative relocations for `_start`;
+    # a non-PIE image carries none at all.
+    if mode is Mode.PIE:
+        ok_dyn = scan.has_dyn and "PIE" in dyn.flags_1.split() and not loader_tags
+    else:
+        ok_dyn = not scan.has_dyn and not dyn.tags
 
     valid = (
-        scan.ok_exec
+        scan.elf_type == mode.elf_type
         and scan.ok_mach
         and not scan.bad_interp
-        and not scan.bad_dyn
+        and ok_dyn
+        and dyn.bad_reloc is None
+        and has_relro
         and scan.ok_stack
         and not bad_rwe
         and scan.load_count > 0
@@ -236,9 +310,10 @@ def _verify_readobj_invariants(tools: LlvmTools, binary: Path, arch: Arch) -> in
 
     if not valid:
         raise ScriptError(
-            f"ELF structural/security invariant failed for {binary} "
-            f"(exec={scan.ok_exec} mach={scan.ok_mach} interp={scan.bad_interp} "
-            f"dyn={scan.bad_dyn} stack={scan.ok_stack} rwe={bad_rwe} "
+            f"{mode.value} ELF structural/security invariant failed for {binary} "
+            f"(type={scan.elf_type} mach={scan.ok_mach} interp={scan.bad_interp} "
+            f"dyn={scan.has_dyn} flags_1={dyn.flags_1!r} loader_tags={loader_tags} "
+            f"reloc={dyn.bad_reloc} relro={has_relro} stack={scan.ok_stack} rwe={bad_rwe} "
             f"loads={scan.load_count} bad_align={scan.bad_align} "
             f"note={ok_note} abi={ok_abi} entry=0x{scan.entry_addr:x})"
         )
@@ -392,8 +467,10 @@ def _verify_isa_purity(tools: LlvmTools, binary: Path, arch: Arch, *, is_debug: 
         raise ScriptError(f"llvm-objdump failed (exit {rc}) on {binary}: {stderr_text}")
 
 
-def verify_binary(tools: LlvmTools, binary: Path, arch: Arch, *, is_debug: bool = False) -> None:
-    entry_addr = _verify_readobj_invariants(tools, binary, arch)
+def verify_binary(
+    tools: LlvmTools, binary: Path, arch: Arch, mode: Mode, *, is_debug: bool = False
+) -> None:
+    entry_addr = _verify_readobj_invariants(tools, binary, arch, mode)
     _verify_start_sequence(tools, binary, arch, entry_addr)
     _verify_cfi_undefined_regs(tools, binary, arch)
     _verify_isa_purity(tools, binary, arch, is_debug=is_debug)
@@ -407,6 +484,7 @@ def verify_suite_binaries(
     release_x86: Mapping[str, Path],
     debug_arm64: Mapping[str, Path],
     release_arm64: Mapping[str, Path],
+    mode: Mode = Mode.PIE,
 ) -> int:
     tools = resolve_llvm_tools()
     targets: list[tuple[Path, Arch, bool]] = []
@@ -441,7 +519,7 @@ def verify_suite_binaries(
 
     with ThreadPoolExecutor(max_workers=cpu_workers()) as pool:
         futures = [
-            pool.submit(verify_binary, tools, binary, arch, is_debug=is_debug)
+            pool.submit(verify_binary, tools, binary, arch, mode, is_debug=is_debug)
             for binary, arch, is_debug in targets
         ]
 
@@ -451,9 +529,68 @@ def verify_suite_binaries(
     return len(targets)
 
 
+def _disable_aslr() -> None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    persona = libc.personality(0xFFFFFFFF)
+    if persona == -1 or libc.personality(persona | ADDR_NO_RANDOMIZE) == -1:
+        raise OSError(ctypes.get_errno(), "personality(ADDR_NO_RANDOMIZE) failed")
+
+
+def _load_base(probe: Path, *, randomize: bool) -> int:
+    proc = subprocess.run(
+        [str(probe), "--print-base"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+        preexec_fn=None if randomize else _disable_aslr,
+    )
+    out = proc.stdout.strip()
+    if proc.returncode != 0 or not out.startswith("base=0x"):
+        raise ScriptError(f"{probe} --print-base failed (exit {proc.returncode}): {out!r}")
+
+    return int(out.removeprefix("base="), 16)
+
+
+def verify_load_addresses(probe: Path, mode: Mode) -> None:
+    """Runs the probe several times: static-pie must move, non-PIE must not, and both must
+    hold still with randomization disabled (`setarch -R`)."""
+    bases = {_load_base(probe, randomize=True) for _ in range(ASLR_RUNS)}
+    pinned = {_load_base(probe, randomize=False) for _ in range(2)}
+
+    if len(pinned) != 1:
+        raise ScriptError(f"{probe} moved with ASLR disabled: {sorted(map(hex, pinned))}")
+
+    if mode is Mode.NO_PIE and len(bases) != 1:
+        raise ScriptError(f"non-PIE {probe} moved between runs: {sorted(map(hex, bases))}")
+
+    if mode is Mode.PIE:
+        aslr = Path("/proc/sys/kernel/randomize_va_space").read_text(encoding="utf-8").strip()
+        if aslr == "0":
+            print(f"note: kernel ASLR is off (randomize_va_space=0); skipped {probe} move check")
+        elif len(bases) == 1:
+            raise ScriptError(f"static-pie {probe} loaded at {hex(bases.pop())} on every run")
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Verify ELF invariants of every workspace binary on both Linux targets."
+    )
+    parser.add_argument(
+        "--no-pie",
+        action="store_true",
+        help=f"verify the fixed-address build from {NO_PIE_CONFIG} instead of static-pie",
+    )
+    mode = Mode.NO_PIE if parser.parse_args().no_pie else Mode.PIE
+
     cargo = require_tool("cargo")
+    mode_args = (
+        ["--config", NO_PIE_CONFIG, "--target-dir", NO_PIE_TARGET_DIR]
+        if mode is Mode.NO_PIE
+        else []
+    )
     common_args = [
+        *mode_args,
         "--workspace",
         "--target",
         X86_TARGET,
@@ -472,9 +609,18 @@ def main() -> int:
         release_x86=parse_cargo_binaries(rel_out, target_triple=X86_TARGET),
         debug_arm64=parse_cargo_binaries(dbg_out, target_triple=ARM64_TARGET),
         release_arm64=parse_cargo_binaries(rel_out, target_triple=ARM64_TARGET),
+        mode=mode,
     )
 
-    print(f"verify-elf ok ({count} debug/release x86_64 + aarch64 binaries verified)")
+    host_target = f"{platform.machine()}-unknown-linux-gnu"
+    for out in (dbg_out, rel_out):
+        probes = parse_cargo_binaries(out, target_triple=host_target)
+        verify_load_addresses(require_binary(probes, "relocation_probe", context=host_target), mode)
+
+    print(
+        f"verify-elf ok ({count} {mode.value} debug/release x86_64 + aarch64 binaries verified, "
+        f"{host_target} load addresses checked)"
+    )
     return 0
 
 

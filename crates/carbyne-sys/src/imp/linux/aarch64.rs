@@ -220,13 +220,192 @@ global_asm!(
     // Align `sp` down to a 16-byte boundary (`x0 & ~0xf`).
     "and sp, x0, #-16",
 
+    // Keep the initial `sp` in callee-saved `x19` across the relocation call.
+    "mov x19, x0",
+
+    // A static-pie image has no loader, so apply its relocations before any Rust code
+    // runs: until then every stored pointer still holds its link-time value. Non-PIE
+    // images have no `_DYNAMIC`, so it resolves to 0 and the call returns at once.
+    // Relocating twice would corrupt every pointer, so a flag skips it on re-entry.
+    "adrp x9, .Lstart_relocated",
+    "ldrb w10, [x9, :lo12:.Lstart_relocated]",
+    "cbnz w10, .Lstart_enter",
+    "adrp x0, __ehdr_start",
+    "add x0, x0, :lo12:__ehdr_start",
+    "adrp x1, _end",
+    "add x1, x1, :lo12:_end",
+    "sub x1, x1, x0",
+    "adrp x2, _DYNAMIC",
+    "add x2, x2, :lo12:_DYNAMIC",
+    "bl __carbyne_relocate",
+    "cbnz x0, .Lstart_trap",
+    "adrp x9, .Lstart_relocated",
+    "mov w10, #1",
+    "strb w10, [x9, :lo12:.Lstart_relocated]",
+
     // Enter Rust startup code: `entry_trampoline(initial_sp: *const usize) -> !`.
+    ".Lstart_enter:",
+    "mov x0, x19",
     "bl {entry}",
 
     // Permanently undefined A64 instruction (`0x00000000` -> `SIGILL`).
+    ".Lstart_trap:",
     "udf #0",
     ".cfi_endproc",
     ".size _start, . - _start",
+    ".weak _DYNAMIC",
+    ".section .bss.__carbyne_relocated, \"aw\", @nobits",
+    ".Lstart_relocated:",
+    ".byte 0",
+
+    // ------------------------------------------------------------------------
+    // Self-relocation (`__carbyne_relocate`)
+    // ------------------------------------------------------------------------
+    // x0 = image base, x1 = image length, x2 = `_DYNAMIC` (or null).
+    // Returns 0 on success. Every write is bounds-checked against the image, and
+    // anything a static-pie image should never contain is rejected with a nonzero code.
+    // Uses no stack and no memory outside the image, and calls nothing.
+    ".section .text.__carbyne_relocate, \"ax\", @progbits",
+    ".globl __carbyne_relocate",
+    ".type __carbyne_relocate, @function",
+    ".p2align 4",
+    "__carbyne_relocate:",
+    ".cfi_startproc",
+    "hint #34",
+    "cbz x2, .Lreloc_ok",
+
+    // x3/x4 = RELA offset/size, x5/x6 = RELR offset/size. A missing table keeps
+    // offset `!0`, so a size without its table fails the bounds check below.
+    "mov x3, #-1",
+    "mov x4, #0",
+    "mov x5, #-1",
+    "mov x6, #0",
+    ".Lreloc_dyn:",
+    "ldp x7, x8, [x2], #16",
+    "cbz x7, .Lreloc_dyn_end",     // DT_NULL
+    "cmp x7, #7",                  // DT_RELA
+    "csel x3, x8, x3, eq",
+    "cmp x7, #8",                  // DT_RELASZ
+    "csel x4, x8, x4, eq",
+    "cmp x7, #36",                 // DT_RELR
+    "csel x5, x8, x5, eq",
+    "cmp x7, #35",                 // DT_RELRSZ
+    "csel x6, x8, x6, eq",
+    "cmp x7, #9",                  // DT_RELAENT
+    "b.ne .Lreloc_not_relaent",
+    "cmp x8, #24",
+    "b.ne .Lreloc_err_ent",
+    ".Lreloc_not_relaent:",
+    "cmp x7, #37",                 // DT_RELRENT
+    "b.ne .Lreloc_not_relrent",
+    "cmp x8, #8",
+    "b.ne .Lreloc_err_ent",
+    ".Lreloc_not_relrent:",
+    // Tags that need a dynamic loader: DT_NEEDED, DT_REL, DT_RELSZ, DT_TEXTREL, DT_JMPREL.
+    "cmp x7, #1",
+    "b.eq .Lreloc_err_tag",
+    "cmp x7, #17",
+    "b.eq .Lreloc_err_tag",
+    "cmp x7, #18",
+    "b.eq .Lreloc_err_tag",
+    "cmp x7, #22",
+    "b.eq .Lreloc_err_tag",
+    "cmp x7, #23",
+    "b.eq .Lreloc_err_tag",
+    "b .Lreloc_dyn",
+    ".Lreloc_dyn_end:",
+    "cmp x1, #8",
+    "b.lo .Lreloc_err_bounds",
+    "sub x12, x1, #8",             // x12 = highest offset a pointer fits at
+
+    // RELA: `*(base + r_offset) = base + r_addend` for each 24-byte entry.
+    "cbz x4, .Lreloc_relr",
+    "cmp x4, x1",
+    "b.hi .Lreloc_err_bounds",
+    "sub x9, x1, x4",
+    "cmp x3, x9",
+    "b.hi .Lreloc_err_bounds",
+    "mov x9, #24",
+    "udiv x10, x4, x9",            // x10 = entry count
+    "msub x11, x10, x9, x4",
+    "cbnz x11, .Lreloc_err_ent",
+    "add x3, x3, x0",              // x3 = next entry
+    "mov x13, #1027",              // r_info: symbol 0, R_AARCH64_RELATIVE
+    ".Lreloc_rela:",
+    "ldp x7, x8, [x3]",
+    "ldr x9, [x3, #16]",
+    "add x3, x3, #24",
+    "cmp x8, x13",
+    "b.ne .Lreloc_err_type",
+    "cmp x7, x12",
+    "b.hi .Lreloc_err_target",
+    "add x9, x9, x0",
+    "str x9, [x0, x7]",
+    "subs x10, x10, #1",
+    "b.ne .Lreloc_rela",
+
+    // RELR: an even entry is an offset to relocate; an odd entry is a bitmap of the
+    // 63 words after the last one. Each relocated word gets `base` added in place.
+    ".Lreloc_relr:",
+    "cbz x6, .Lreloc_ok",
+    "tst x6, #7",
+    "b.ne .Lreloc_err_ent",
+    "cmp x6, x1",
+    "b.hi .Lreloc_err_bounds",
+    "sub x9, x1, x6",
+    "cmp x5, x9",
+    "b.hi .Lreloc_err_bounds",
+    "add x5, x5, x0",              // x5 = next entry
+    "add x6, x6, x5",              // x6 = end of entries
+    "mov x10, #0",                 // x10 = offset the next bitmap covers
+    ".Lreloc_relr_next:",
+    "cmp x5, x6",
+    "b.hs .Lreloc_ok",
+    "ldr x7, [x5], #8",
+    "tbnz x7, #0, .Lreloc_relr_bitmap",
+    "cmp x7, x12",
+    "b.hi .Lreloc_err_target",
+    "ldr x8, [x0, x7]",
+    "add x8, x8, x0",
+    "str x8, [x0, x7]",
+    "add x10, x7, #8",
+    "b .Lreloc_relr_next",
+    ".Lreloc_relr_bitmap:",
+    "mov x11, x10",
+    "lsr x7, x7, #1",
+    ".Lreloc_relr_bit:",
+    "tbz x7, #0, .Lreloc_relr_skip",
+    "cmp x11, x12",
+    "b.hi .Lreloc_err_target",
+    "ldr x8, [x0, x11]",
+    "add x8, x8, x0",
+    "str x8, [x0, x11]",
+    ".Lreloc_relr_skip:",
+    "add x11, x11, #8",
+    "lsr x7, x7, #1",
+    "cbnz x7, .Lreloc_relr_bit",
+    "add x10, x10, #504",
+    "b .Lreloc_relr_next",
+    ".Lreloc_ok:",
+    "mov x0, #0",
+    "ret",
+    ".Lreloc_err_tag:",
+    "mov x0, #1",
+    "ret",
+    ".Lreloc_err_ent:",
+    "mov x0, #2",
+    "ret",
+    ".Lreloc_err_bounds:",
+    "mov x0, #3",
+    "ret",
+    ".Lreloc_err_type:",
+    "mov x0, #4",
+    "ret",
+    ".Lreloc_err_target:",
+    "mov x0, #5",
+    "ret",
+    ".cfi_endproc",
+    ".size __carbyne_relocate, . - __carbyne_relocate",
 
     // Explicitly mark stack non-executable (`PT_GNU_STACK` = `RW`) and restore section.
     ".section .note.GNU-stack, \"\", @progbits",

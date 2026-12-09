@@ -14,6 +14,7 @@ REPO_ROOT: Final[Path] = Path(__file__).resolve().parent.parent
 
 SUITE_NAMES: Final[tuple[str, ...]] = (
     "minimal_entry",
+    "relocation_probe",
     "startup_and_mem",
     "entrypoint_abi_probe",
     "cpu_and_invariant_suite",

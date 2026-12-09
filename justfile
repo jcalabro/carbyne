@@ -135,8 +135,14 @@ lint-providers:
     done
 
 # Statically verify ELF headers, ABI notes, W^X, CFI frames, and multi-version ISA purity
-verify-elf:
-    bash ./scripts/with-nix-env.sh default ty uv run --no-project --script ./scripts/verify_elf.py
+verify-elf *args="":
+    bash ./scripts/with-nix-env.sh default ty uv run --no-project --script ./scripts/verify_elf.py {{args}}
+
+# Build, test, and ELF-verify the opt-out fixed-address (non-PIE) build from .cargo/no-pie.toml
+check-no-pie:
+    bash ./scripts/with-nix-env.sh default mold cargo test --config .cargo/no-pie.toml --target-dir target/no-pie --workspace --target {{host_target}} --tests
+    bash ./scripts/with-nix-env.sh default mold cargo test --config .cargo/no-pie.toml --target-dir target/no-pie --workspace --release --target {{host_target}} --tests
+    just verify-elf --no-pie
 
 # Run full cryptography audit (5-gate dual-ISA on Linux; 4-gate + Arm64 FEAT_DIT on macOS)
 verify-crypto:
@@ -209,8 +215,8 @@ check:
     fi
     wait "$fmt_pid"
 
-# Run full local CI suite (checks, 5-gate crypto audit, 5-gate TLS audit, multi-tool interop, Miri, and QEMU matrix)
-ci: check verify-crypto verify-tls verify-interop miri test-qemu
+# Run full local CI suite (checks, non-PIE checks, 5-gate crypto audit, 5-gate TLS audit, multi-tool interop, Miri, and QEMU matrix)
+ci: check check-no-pie verify-crypto verify-tls verify-interop miri test-qemu
 
 # Dry-run packaging and publishing every workspace crate to crates.io in dependency order
 publish-dry-run:

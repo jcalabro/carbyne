@@ -68,6 +68,10 @@ jobs:
         if: matrix.check_cross
         run: nix develop --no-write-lock-file --command just check-cross
 
+      - name: Run non-PIE (ASLR opt-out) tests and ELF invariants
+        if: runner.os == 'Linux'
+        run: nix develop --no-write-lock-file --command just check-no-pie
+
   crypto:
     name: Crypto (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}

@@ -35,14 +35,15 @@ if TYPE_CHECKING:
 BASE_RUSTFLAGS: Final[str] = (
     "-C linker-flavor=ld "
     "-C target-feature=+crt-static "
-    "-C relocation-model=static "
+    "-C relocation-model=pie "
     "-C panic=abort "
     "-C link-arg=-static "
     "-C link-arg=--no-dynamic-linker "
     "-C link-arg=--gc-sections "
     "-C link-arg=-z -C link-arg=noexecstack "
     "-C link-arg=-z -C link-arg=max-page-size=65536 "
-    "-C link-arg=--build-id=none"
+    "-C link-arg=--build-id=none "
+    "-C link-arg=-z -C link-arg=pack-relative-relocs"
 )
 
 X86_ISA_LEVELS: Final[tuple[str, ...]] = ("v2", "v3", "v4")

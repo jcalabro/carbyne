@@ -92,6 +92,8 @@ just --list             # crypto audits, QEMU matrix, simulator CLI, and more
 
 ## Security
 
+On Linux, binaries build as static-pie by default, so the kernel loads their code and static data at a random address on every run. `_start` applies the relocations itself, then makes the relocated pointer tables read-only. To build fixed-address binaries instead, pass `--config .cargo/no-pie.toml` to Cargo. For one debugging run, `setarch -R ./app` (or `gdb`) disables randomization without a rebuild.
+
 [`carbyne-crypto`](https://docs.rs/carbyne-crypto) and [`carbyne-tls`](https://docs.rs/carbyne-tls) go through heavy in-house testing (Wycheproof, differential tests against OpenSSL/Go/Python, Valgrind `ctgrind`, Dudect, fuzzing, and live interop), but they haven't had an independent third-party audit yet. Use them at your own risk.
 
 If you need audited or FIPS cryptography, disable the `native` / `crypto-native` feature and supply your own backend via `carbyne_crypto::CryptoProvider`. Ready-made adapters for `aws-lc-rs`, BoringSSL, OpenSSL, and RustCrypto live in [`providers/carbyne-crypto-providers`](providers/carbyne-crypto-providers).

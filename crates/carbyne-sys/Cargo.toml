@@ -46,5 +46,9 @@ harness = false
 [[example]]
 name = "darwin_abi_probe"
 
+[[test]]
+name = "relocation_probe"
+harness = false
+
 [lints]
 workspace = true

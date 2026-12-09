@@ -33,7 +33,7 @@ HOST_TARGET: Final[str] = f"{HOST_ARCH}-unknown-linux-gnu"
 PROFILING_RUSTFLAGS: Final[str] = (
     "-C linker-flavor=ld "
     "-C target-feature=+crt-static "
-    "-C relocation-model=static "
+    "-C relocation-model=pie "
     "-C panic=abort "
     "-C force-frame-pointers=yes "
     "-C link-arg=-static "
@@ -41,7 +41,8 @@ PROFILING_RUSTFLAGS: Final[str] = (
     "-C link-arg=--gc-sections "
     "-C link-arg=-z -C link-arg=noexecstack "
     "-C link-arg=-z -C link-arg=max-page-size=65536 "
-    "-C link-arg=--build-id=sha1"
+    "-C link-arg=--build-id=sha1 "
+    "-C link-arg=-z -C link-arg=pack-relative-relocs"
 )
 
 DEFAULT_EVENTS: Final[str] = "cycles,instructions,branch-misses,cache-misses"

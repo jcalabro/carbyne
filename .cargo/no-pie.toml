@@ -1,0 +1,8 @@
+# Opt-out from the default static-pie build: links every binary at a fixed address, so
+# ASLR no longer moves its code and static data (the stack and mmap regions still move).
+# Use with `cargo --config .cargo/no-pie.toml ...`; the later flag overrides the default.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "relocation-model=static"]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "relocation-model=static"]
