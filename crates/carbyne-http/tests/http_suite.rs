@@ -3830,7 +3830,8 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
 
     let mut sim_cfg = SimConfig::new(Seed::from_u64(0x0421_5A11), 2, 1);
     sim_cfg.profile = carbyne_sim::SwarmProfile::healthy();
-    sim_cfg.io_bufs_per_shard = 32;
+    // Too few buffers for three TLS connections at once: requests wait for them.
+    sim_cfg.io_bufs_per_shard = 10;
     sim_cfg.net.max_sockets = 32;
     sim_cfg.net.packet_pool_cap = 128;
     let mut sim = SimEngine::new_in(&mut arena, sim_cfg).map_err(|_| 971)?;
@@ -4329,10 +4330,9 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
 
 /// `ServerPools` capacities are used as given, and `arena_bytes` bounds what the server carves.
 fn test_server_pools_sizing(args: &ProcessArgs) -> Result<(), i32> {
-    check(
-        ServerPools::for_connections(9, false) == ServerPools::cleartext(9),
-        1200,
-    )?;
+    let plain = ServerPools::for_connections(9, false);
+    check(plain.h2_sessions == 9 && plain.tls_sessions == 0, 1200)?;
+    check(plain.buf_waiters == 9, 1200)?;
     let worst = ServerPools::for_connections(9, true);
     check(
         worst.h2_sessions == 9
@@ -4356,6 +4356,7 @@ fn test_server_pools_sizing(args: &ProcessArgs) -> Result<(), i32> {
         tls_rx_scratch: 3,
         large_bufs: 0,
         large_buf_bytes: 0,
+        buf_waiters: 9,
     };
 
     // 70_000 rounds up to 18 pages per large buffer.

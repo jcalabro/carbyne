@@ -384,6 +384,9 @@ struct PendingH2Resp<'a> {
     body: IoBuf<'a>,
 }
 
+/// Queue length for I/O buffers when the caller does not choose one.
+const DEFAULT_BUF_WAITERS: u32 = 1024;
+
 /// Pool capacities for one shard's [`HttpServer`].
 ///
 /// Every capacity is the caller's choice and is used as given. Size them from measured peaks
@@ -410,6 +413,9 @@ pub struct ServerPools {
     /// Size of each large buffer, rounded up to 4 KiB. A buffered request body can be at most
     /// this long whatever `HttpLimits::max_body_bytes` says.
     pub large_buf_bytes: u32,
+
+    /// Connections that may queue for I/O buffers at once; one more is dropped instead.
+    pub buf_waiters: u32,
 }
 
 impl ServerPools {
@@ -423,6 +429,7 @@ impl ServerPools {
             tls_rx_scratch: 0,
             large_bufs: 0,
             large_buf_bytes: 0,
+            buf_waiters: DEFAULT_BUF_WAITERS,
         }
     }
 
@@ -439,6 +446,7 @@ impl ServerPools {
             tls_rx_scratch: tls_slots,
             large_bufs: 0,
             large_buf_bytes: 0,
+            buf_waiters: max_conns,
         }
     }
 
@@ -469,7 +477,9 @@ impl ServerPools {
             512
         };
 
-        let mut total = scratch.saturating_add(pool_bytes::<H2Session<'_>>(self.h2_sessions));
+        let mut total = scratch
+            .saturating_add(pool_bytes::<H2Session<'_>>(self.h2_sessions))
+            .saturating_add(Semaphore::arena_bytes(self.buf_waiters));
         if self.tls_sessions > 0 {
             total = total
                 .saturating_add(pool_bytes::<TlsConn>(self.tls_sessions))
@@ -585,6 +595,9 @@ pub struct HttpServer<'a> {
     /// Free-buffer count below which idle connections park without buffers.
     idle_reserve: usize,
     bufs: BufPools<'a>,
+    /// Turnstile for requests that find too few free buffers: they take their set one at a
+    /// time in arrival order, so a request that needs several is not starved by others.
+    buf_gate: Semaphore<'a>,
     /// One permit per TLS handshake slot; connections queue here for their turn.
     hs_gate: Option<Semaphore<'a>>,
 }
@@ -621,6 +634,16 @@ impl<'a> HttpServer<'a> {
         cfg: ServerConfig,
         max_h2_conns: u32,
     ) -> Result<Self, AllocError> {
+        Self::build_in(arena, io_pool, cfg, max_h2_conns, DEFAULT_BUF_WAITERS)
+    }
+
+    fn build_in(
+        arena: &mut Arena<'a>,
+        io_pool: &'a IoPool<'a>,
+        cfg: ServerConfig,
+        max_h2_conns: u32,
+        buf_waiters: u32,
+    ) -> Result<Self, AllocError> {
         let scratch_len = cfg.max_response_body_bytes.max(512);
         arena.section("http.resp_scratch");
         let resp_scratch = arena.alloc_uninit::<u8>(scratch_len)?;
@@ -634,6 +657,9 @@ impl<'a> HttpServer<'a> {
         } else {
             None
         };
+
+        arena.section("http.queues");
+        let buf_gate = arena.carve_semaphore(1, buf_waiters)?;
 
         Ok(Self {
             cfg,
@@ -651,6 +677,7 @@ impl<'a> HttpServer<'a> {
                 io: io_pool,
                 large: None,
             },
+            buf_gate,
             hs_gate: None,
         })
     }
@@ -665,7 +692,7 @@ impl<'a> HttpServer<'a> {
         cfg: ServerConfig,
         pools: ServerPools,
     ) -> Result<Self, AllocError> {
-        let mut srv = Self::new_in(arena, io_pool, cfg, pools.h2_sessions)?;
+        let mut srv = Self::build_in(arena, io_pool, cfg, pools.h2_sessions, pools.buf_waiters)?;
         if pools.tls_sessions > 0 {
             arena.section("http.tls_pools");
             srv.tls_pools = Some(arena.carve_tls_pools(
@@ -2245,30 +2272,36 @@ impl<'a> HttpServer<'a> {
         )
     }
 
-    /// Waits until the I/O pool has `need` free buffers, letting other tasks run meanwhile.
-    /// Gives up after `buf_wait_timeout`; the lease that follows then fails as before.
+    /// Waits for `need` free buffers beyond a connection's reservation (a body or an oversized
+    /// response), letting other tasks run meanwhile. Gives up after `buf_wait_timeout`; the
+    /// lease that follows then fails.
     async fn await_bufs(&self, ctx: ShardCtx<'a>, need: usize) {
-        self.await_free(ctx, need, false).await;
-    }
-
-    /// [`Self::await_bufs`], optionally also waiting for a free TLS receive scratch slot.
-    /// Both are checked together so that neither is taken while waiting for the other.
-    async fn await_free(&self, ctx: ShardCtx<'a>, need: usize, rx_scratch: bool) {
-        let scratch = self.tls_pools.as_ref().filter(|_| rx_scratch);
-        let short = |bufs: usize| {
-            bufs < need || scratch.is_some_and(|p| p.rx_scratch.in_use() >= p.rx_scratch.capacity())
-        };
-
-        if !short(self.io_pool.available_local()) {
+        if self.io_pool.available_local() >= need {
             return;
         }
 
         let deadline = Deadline::after(ctx.now(), self.cfg.buf_wait_timeout);
-        while short(self.io_pool.available())
+        while self.io_pool.available() < need
             && deadline.is_some_and(|dl| !dl.is_expired(ctx.now()))
         {
             ctx.yield_now().await;
         }
+    }
+
+    /// Whether a request may lease its read buffer (and `tx_missing` write buffers) with
+    /// `free` buffers left in the pool.
+    ///
+    /// A TLS request also needs a ciphertext buffer for each read and write. It is admitted
+    /// only while every request holding buffers could get one at once, so none can end up
+    /// waiting on another.
+    const fn admits(&self, free: usize, tx_missing: usize, tls: bool) -> bool {
+        let want = 1 + tx_missing;
+        if !tls {
+            return free >= want;
+        }
+
+        let held_after = self.io_pool.capacity().saturating_sub(free) + want;
+        free >= want + held_after.div_ceil(2)
     }
 
     /// Gets `stream` ready for the next receive: parks an idle connection, leases a buffer if
@@ -2307,12 +2340,29 @@ impl<'a> HttpServer<'a> {
         }
 
         if !stream.has_buf() {
-            // Lease the read and write buffers together. Taking one and then waiting for the
+            // The read and write buffers are leased together: taking one and waiting for the
             // next would let connections starve each other with the pool split between them.
-            // TLS also wants a buffer for ciphertext and may need receive scratch, so a
-            // request starts only once those are free too.
-            self.await_free(ctx, 1 + tx.missing() + usize::from(tls), tls)
-                .await;
+            let _turn = if self.buf_gate.available() > 0
+                && self.admits(self.io_pool.available_local(), tx.missing(), tls)
+            {
+                None
+            } else {
+                let gate_dl = Deadline::after(ctx.now(), self.cfg.buf_wait_timeout);
+                let Ok(turn) = self.buf_gate.acquire(ctx, 1, gate_dl).await else {
+                    return ReadBuf::Exhausted;
+                };
+
+                while !self.admits(self.io_pool.available(), tx.missing(), tls) {
+                    if gate_dl.is_none_or(|dl| dl.is_expired(ctx.now())) {
+                        return ReadBuf::Exhausted;
+                    }
+
+                    ctx.yield_now().await;
+                }
+
+                Some(turn)
+            };
+
             let Some(buf) = self.io_pool.acquire_one() else {
                 return ReadBuf::Exhausted;
             };

@@ -91,6 +91,7 @@ mod os_server {
     const FLAG_LARGE_BUF_KIB: u16 = 24;
     const FLAG_IDLE_HOLD_PCT: u16 = 25;
     const FLAG_MAX_TIMERS: u16 = 26;
+    const FLAG_BUF_WAIT_MS: u16 = 27;
 
     /// Per-shard allowance for what this binary carves besides `ServerPools`.
     const APP_MISC_BYTES: usize = 1024 * 1024;
@@ -215,6 +216,13 @@ mod os_server {
             "idle-hold-pct",
             "PCT",
             "Idle connections keep buffers while this share of them is free (default 50)",
+        ),
+        FlagSpec::option(
+            FLAG_BUF_WAIT_MS,
+            None,
+            "buf-wait-ms",
+            "MS",
+            "How long a request waits for I/O buffers before its connection is dropped (default 1000)",
         ),
         FlagSpec::option(
             FLAG_MAX_TASKS,
@@ -386,6 +394,7 @@ mod os_server {
         max_tasks: Option<u32>,
         max_inflight_io: Option<u32>,
         max_timers: Option<u32>,
+        buf_wait_ms: Option<u32>,
         tasks_256b: Option<u32>,
         tasks_1k: Option<u32>,
         tasks_4k: Option<u32>,
@@ -400,6 +409,7 @@ mod os_server {
         pools: ServerPools,
         io_pool: IoPoolConfig,
         idle_hold_pct: u8,
+        buf_wait: Duration,
         max_tasks: u32,
         max_inflight_io: u32,
         max_timers: u32,
@@ -420,7 +430,7 @@ mod os_server {
             if n == 0
                 && !matches!(
                     flag,
-                    FLAG_H2_SESSIONS | FLAG_LARGE_BUFS | FLAG_IDLE_HOLD_PCT
+                    FLAG_H2_SESSIONS | FLAG_LARGE_BUFS | FLAG_IDLE_HOLD_PCT | FLAG_BUF_WAIT_MS
                 )
             {
                 return false;
@@ -439,6 +449,7 @@ mod os_server {
                 FLAG_MAX_TASKS => &mut self.max_tasks,
                 FLAG_MAX_INFLIGHT_IO => &mut self.max_inflight_io,
                 FLAG_MAX_TIMERS => &mut self.max_timers,
+                FLAG_BUF_WAIT_MS => &mut self.buf_wait_ms,
                 FLAG_TASKS_256B => &mut self.tasks_256b,
                 FLAG_TASKS_1K => &mut self.tasks_1k,
                 FLAG_TASKS_4K => &mut self.tasks_4k,
@@ -508,6 +519,7 @@ mod os_server {
                     .unwrap_or_else(|| (tls_conns / 8).max(64).min(tls_conns)),
                 large_bufs: u16::try_from(self.large_bufs.unwrap_or(16)).unwrap_or(u16::MAX),
                 large_buf_bytes: self.large_buf_kib.unwrap_or(1024).saturating_mul(1024),
+                buf_waiters: conns,
             };
 
             ShardPlan {
@@ -515,6 +527,9 @@ mod os_server {
                 pools,
                 io_pool,
                 idle_hold_pct: u8::try_from(self.idle_hold_pct.unwrap_or(50)).unwrap_or(u8::MAX),
+                buf_wait: Duration::from_millis_saturating(u64::from(
+                    self.buf_wait_ms.unwrap_or(1000),
+                )),
                 max_tasks,
                 max_inflight_io,
                 // A connection queued for a TLS handshake slot holds one timer for its deadline.
@@ -528,6 +543,7 @@ mod os_server {
         const fn server_config(&self) -> ServerConfig {
             let mut cfg = ServerConfig::STANDARD;
             cfg.idle_hold_min_free_pct = self.idle_hold_pct;
+            cfg.buf_wait_timeout = self.buf_wait;
             cfg
         }
 
@@ -601,7 +617,7 @@ mod os_server {
                     }
                     FLAG_CA_OUT => opts.ca_out = value,
                     FLAG_MEM_LEDGER => opts.mem_ledger = value,
-                    FLAG_MAX_CONNS..=FLAG_MAX_TIMERS => {
+                    FLAG_MAX_CONNS..=FLAG_BUF_WAIT_MS => {
                         let parsed = value.and_then(parse_u32);
                         if !parsed.is_some_and(|n| opts.sizing.apply(id, n)) {
                             let _ = carbyne_sys::write_stderr_all(b"invalid sizing flag value\n");

@@ -107,7 +107,44 @@ fn acquire_rx_lease<'t>(
         .ok_or(TlsStreamError::PoolExhausted)
 }
 
+/// `true` when received `wire` may leave bytes behind for receive scratch: it does not end on
+/// a record boundary, or holds more than the `space` left for plaintext.
+fn may_need_scratch(wire: &[u8], space: usize) -> bool {
+    if wire.len() > space {
+        return true;
+    }
+
+    let mut rest = wire;
+    while let Some(&[_, _, _, l0, l1]) = rest.first_chunk::<RECORD_HEADER_LEN>() {
+        let total = RECORD_HEADER_LEN + usize::from(u16::from_be_bytes([l0, l1]));
+        let Some(next) = rest.get(total..) else {
+            return true;
+        };
+
+        rest = next;
+    }
+
+    !rest.is_empty()
+}
+
+/// Lets other tasks run until `ready` holds or `deadline` passes, so an operation waits for a
+/// buffer instead of failing. Without a deadline it does not wait.
+async fn wait_until(ctx: ShardCtx<'_>, deadline: Option<Deadline>, ready: impl Fn() -> bool) {
+    while !ready() && deadline.is_some_and(|dl| !dl.is_expired(ctx.now())) {
+        ctx.yield_now().await;
+    }
+}
+
 impl RxBacking<'_> {
+    /// `true` when receive scratch is already held or the pool has a free slot.
+    #[inline]
+    const fn can_lease(&self) -> bool {
+        match self {
+            Self::Pooled { pool, lease } => lease.is_some() || pool.in_use() < pool.capacity(),
+            Self::Borrowed(_) => true,
+        }
+    }
+
     #[inline]
     fn active_mut(&mut self) -> Option<&mut TlsRxScratch> {
         match self {
@@ -317,6 +354,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                 } else {
                     let mut pending_err: Option<TlsStreamError> = None;
                     'hs: loop {
+                        wait_until(ctx, deadline, || io_pool.available() > 0).await;
                         while let Some(tx_buf) =
                             match stream.next_hs_or_control_tx_buf(&mut hs, io_pool) {
                                 Ok(opt) => opt,
@@ -324,6 +362,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                             }
                         {
                             let (res, _buf) = ctx.send_all(&stream.conn, tx_buf, deadline).await;
+
                             if let Err(send_err) = res {
                                 break 'hs pending_err.unwrap_or(TlsStreamError::Io(send_err.err));
                             }
@@ -381,12 +420,17 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                             continue 'hs;
                         }
 
+                        wait_until(ctx, deadline, || io_pool.available() > 0).await;
                         let (buf, max_rx) = match Self::prepare_hs_rx_buf(&hs, io_pool) {
                             Ok(pair) => pair,
                             Err(e) => break 'hs e,
                         };
 
                         let (res, buf) = ctx.recv_up_to(&stream.conn, buf, max_rx, deadline).await;
+                        if matches!(res, Ok(n) if n > 0) {
+                            wait_until(ctx, deadline, || stream.rx.can_lease()).await;
+                        }
+
                         if let Err(err) =
                             stream.consume_hs_rx_client(&mut hs, res, buf, cfg, now, rng)
                         {
@@ -438,6 +482,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                 stream.tls.reset_server(&mut hs, cfg);
                 let mut pending_err: Option<TlsStreamError> = None;
                 'hs: loop {
+                    wait_until(ctx, deadline, || io_pool.available() > 0).await;
                     while let Some(tx_buf) =
                         match stream.next_hs_or_control_tx_buf(&mut hs, io_pool) {
                             Ok(opt) => opt,
@@ -445,6 +490,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                         }
                     {
                         let (res, _buf) = ctx.send_all(&stream.conn, tx_buf, deadline).await;
+
                         if let Err(send_err) = res {
                             break 'hs pending_err.unwrap_or(TlsStreamError::Io(send_err.err));
                         }
@@ -459,12 +505,17 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                         return Ok(stream);
                     }
 
+                    wait_until(ctx, deadline, || io_pool.available() > 0).await;
                     let (buf, max_rx) = match Self::prepare_hs_rx_buf(&hs, io_pool) {
                         Ok(pair) => pair,
                         Err(e) => break 'hs e,
                     };
 
                     let (res, buf) = ctx.recv_up_to(&stream.conn, buf, max_rx, deadline).await;
+                    if matches!(res, Ok(n) if n > 0) {
+                        wait_until(ctx, deadline, || stream.rx.can_lease()).await;
+                    }
+
                     if let Err(err) = stream.consume_hs_rx_server(&mut hs, res, buf, cfg, now, rng)
                     {
                         if !hs.pending_tx().is_empty() || stream.tls.has_pending_control_tx() {
@@ -506,11 +557,13 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         } else {
             let mut pending_err: Option<TlsStreamError> = None;
             'hs: loop {
+                wait_until(ctx, deadline, || io_pool.available() > 0).await;
                 while let Some(tx_buf) = match stream.next_hs_or_control_tx_buf(hs, io_pool) {
                     Ok(opt) => opt,
                     Err(e) => break 'hs e,
                 } {
                     let (res, _buf) = ctx.send_all(&stream.conn, tx_buf, deadline).await;
+
                     if let Err(send_err) = res {
                         break 'hs pending_err.unwrap_or(TlsStreamError::Io(send_err.err));
                     }
@@ -564,12 +617,17 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                     continue 'hs;
                 }
 
+                wait_until(ctx, deadline, || io_pool.available() > 0).await;
                 let (buf, max_rx) = match Self::prepare_hs_rx_buf(hs, io_pool) {
                     Ok(pair) => pair,
                     Err(e) => break 'hs e,
                 };
 
                 let (res, buf) = ctx.recv_up_to(&stream.conn, buf, max_rx, deadline).await;
+                if matches!(res, Ok(n) if n > 0) {
+                    wait_until(ctx, deadline, || stream.rx.can_lease()).await;
+                }
+
                 if let Err(err) = stream.consume_hs_rx_client(hs, res, buf, cfg, now, rng) {
                     if !hs.pending_tx().is_empty() || stream.tls.has_pending_control_tx() {
                         pending_err = Some(err);
@@ -614,11 +672,13 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         let mut pending_err: Option<TlsStreamError> = None;
 
         let fail_err = 'hs: loop {
+            wait_until(ctx, deadline, || io_pool.available() > 0).await;
             while let Some(tx_buf) = match stream.next_hs_or_control_tx_buf(hs, io_pool) {
                 Ok(opt) => opt,
                 Err(e) => break 'hs e,
             } {
                 let (res, _buf) = ctx.send_all(&stream.conn, tx_buf, deadline).await;
+
                 if let Err(send_err) = res {
                     break 'hs pending_err.unwrap_or(TlsStreamError::Io(send_err.err));
                 }
@@ -633,12 +693,17 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                 return Ok(stream);
             }
 
+            wait_until(ctx, deadline, || io_pool.available() > 0).await;
             let (buf, max_rx) = match Self::prepare_hs_rx_buf(hs, io_pool) {
                 Ok(pair) => pair,
                 Err(e) => break 'hs e,
             };
 
             let (res, buf) = ctx.recv_up_to(&stream.conn, buf, max_rx, deadline).await;
+            if matches!(res, Ok(n) if n > 0) {
+                wait_until(ctx, deadline, || stream.rx.can_lease()).await;
+            }
+
             if let Err(err) = stream.consume_hs_rx_server(hs, res, buf, cfg, now, rng) {
                 if !hs.pending_tx().is_empty() || stream.tls.has_pending_control_tx() {
                     pending_err = Some(err);
@@ -965,8 +1030,10 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         io_pool: &'rt IoPool<'rt>,
         deadline: Option<Deadline>,
     ) -> Result<(), TlsStreamError> {
+        wait_until(ctx, deadline, || io_pool.available() > 0).await;
         while let Some(buf) = self.prepare_control_buf(io_pool)? {
             let (res, _buf) = ctx.send_all(&self.conn, buf, deadline).await;
+
             if let Err(err) = res {
                 return Err(TlsStreamError::Io(err.err));
             }
@@ -1031,13 +1098,17 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         mut data: &[u8],
         deadline: Option<Deadline>,
     ) -> Result<(), TlsStreamError> {
+        wait_until(ctx, deadline, || io_pool.available() > 0).await;
         while let Some((buf, take)) = self.next_write_or_control_buf(io_pool, data)? {
-            let (res, _buf) = ctx.send_all(&self.conn, buf, deadline).await;
+            let (res, sent) = ctx.send_all(&self.conn, buf, deadline).await;
+            // Given back before waiting, so writers cannot block each other.
+            drop(sent);
             if let Err(err) = res {
                 return Err(TlsStreamError::Io(err.err));
             }
 
             data = data.get(take..).unwrap_or(&[]);
+            wait_until(ctx, deadline, || io_pool.available() > 0).await;
         }
 
         Ok(())
@@ -1253,8 +1324,10 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
 
         let mut pending_ret: Option<Result<usize, TlsStreamError>> = None;
         loop {
+            wait_until(ctx, deadline, || io_pool.available() > 0).await;
             while let Some(tx_buf) = self.prepare_control_buf(io_pool)? {
                 let (res, _buf) = ctx.send_all(&self.conn, tx_buf, deadline).await;
+
                 if let Err(send_err) = res {
                     if let Some(Err(err)) = pending_ret.take() {
                         return Err(err);
@@ -1288,8 +1361,15 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                 }
             }
 
+            wait_until(ctx, deadline, || io_pool.available() > 0).await;
             let (buf, max_rx, into_scratch) = self.prepare_connected_rx_buf(io_pool)?;
             let (res, buf) = ctx.recv_up_to(&self.conn, buf, max_rx, deadline).await;
+            if let Ok(n) = res
+                && may_need_scratch(buf.as_slice().get(..n).unwrap_or(&[]), dst.len())
+            {
+                wait_until(ctx, deadline, || self.rx.can_lease()).await;
+            }
+
             match self.consume_connected_rx_into_slice(res, buf, into_scratch, dst) {
                 Ok(Some(n)) => {
                     if self.tls.has_pending_control_tx() {
@@ -1517,8 +1597,10 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
 
         let mut pending_ret: Option<Result<usize, TlsStreamError>> = None;
         loop {
+            wait_until(ctx, deadline, || io_pool.available() > 0).await;
             while let Some(tx_buf) = self.prepare_control_buf(io_pool)? {
                 let (res, _buf) = ctx.send_all(&self.conn, tx_buf, deadline).await;
+
                 if let Err(send_err) = res {
                     if let Some(Err(err)) = pending_ret.take() {
                         return Err(err);
@@ -1552,8 +1634,15 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                 }
             }
 
+            wait_until(ctx, deadline, || io_pool.available() > 0).await;
             let (buf, max_rx, into_scratch) = self.prepare_connected_rx_buf(io_pool)?;
             let (res, buf) = ctx.recv_up_to(&self.conn, buf, max_rx, deadline).await;
+            if let Ok(n) = res
+                && may_need_scratch(buf.as_slice().get(..n).unwrap_or(&[]), out.spare_tail())
+            {
+                wait_until(ctx, deadline, || self.rx.can_lease()).await;
+            }
+
             match self.consume_connected_rx_into_stream(res, buf, into_scratch, out) {
                 Ok(Some(n)) => {
                     if self.tls.has_pending_control_tx() {
