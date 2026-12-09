@@ -72,6 +72,10 @@ jobs:
         if: runner.os == 'Linux'
         run: nix develop --no-write-lock-file --command just check-no-pie
 
+      - name: Run startup tests linked with lld
+        if: runner.os == 'Linux'
+        run: nix develop --no-write-lock-file --command just check-lld
+
   crypto:
     name: Crypto (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
