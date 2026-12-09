@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 #![allow(unsafe_code)]
+// `argc`, `argv`, and `envp` are the C runtime's names for these.
+#![allow(clippy::similar_names)]
 
 #[cfg(not(target_os = "linux"))]
 carbyne_sys::entry!(main);
@@ -16,8 +18,50 @@ mod linux_only {
     use carbyne_sys::ProcessArgs;
     use carbyne_sys::os::linux::{AuxKey, aux_value};
     use core::hint::black_box;
+    use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
     carbyne_sys::entry!(main);
+
+    type Constructor = extern "C" fn(i32, *const *const u8, *const *const u8);
+
+    // `_start` must call `.init_array` constructors once, before `main`, with `(argc, argv, envp)`.
+    #[used]
+    #[unsafe(link_section = ".init_array")]
+    static CONSTRUCTOR: Constructor = record_constructor;
+
+    static CONSTRUCTOR_RUNS: AtomicUsize = AtomicUsize::new(0);
+    static CONSTRUCTOR_ARGC: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static CONSTRUCTOR_ARGV: AtomicPtr<*const u8> = AtomicPtr::new(core::ptr::null_mut());
+    static CONSTRUCTOR_ENVP: AtomicPtr<*const u8> = AtomicPtr::new(core::ptr::null_mut());
+
+    extern "C" fn record_constructor(argc: i32, argv: *const *const u8, envp: *const *const u8) {
+        let _ = CONSTRUCTOR_RUNS.fetch_add(1, Ordering::Relaxed);
+        CONSTRUCTOR_ARGC.store(
+            usize::try_from(argc).unwrap_or(usize::MAX),
+            Ordering::Relaxed,
+        );
+        CONSTRUCTOR_ARGV.store(argv.cast_mut(), Ordering::Relaxed);
+        CONSTRUCTOR_ENVP.store(envp.cast_mut(), Ordering::Relaxed);
+    }
+
+    fn verify_constructors(args: ProcessArgs) -> Result<(), i32> {
+        check(CONSTRUCTOR_RUNS.load(Ordering::Relaxed) == 1, 40)?;
+        check(CONSTRUCTOR_ARGC.load(Ordering::Relaxed) == args.argc(), 41)?;
+
+        let argv = CONSTRUCTOR_ARGV.load(Ordering::Relaxed);
+        let envp = CONSTRUCTOR_ENVP.load(Ordering::Relaxed);
+        if let Some(arg0) = args.arg(0) {
+            // SAFETY: `argv` came from the kernel startup frame and holds `argc >= 1` pointers.
+            check(unsafe { argv.read() } == arg0.as_ptr(), 42)?;
+        }
+
+        if let Some(env0) = args.env_entry(0) {
+            // SAFETY: `envp` came from the kernel startup frame and holds `env_count >= 1` pointers.
+            check(unsafe { envp.read() } == env0.as_bytes().as_ptr(), 43)?;
+        }
+
+        Ok(())
+    }
 
     #[repr(C, align(16))]
     struct Aligned16([u8; 16]);
@@ -195,6 +239,10 @@ mod linux_only {
 
     fn main(args: ProcessArgs) -> i32 {
         if let Err(code) = verify_hardware_abi_invariants() {
+            return code;
+        }
+
+        if let Err(code) = verify_constructors(args) {
             return code;
         }
 

@@ -113,7 +113,8 @@ extern "C" fn entry_trampoline(initial_sp: *const usize) -> ! {
     let args = unsafe { crate::ProcessArgs::from_raw_stack(initial_sp) };
     CACHED_PAGE_SIZE.store(args.page_size(), Ordering::Relaxed);
 
-    if !IMAGE_READY.load(Ordering::Relaxed) {
+    let first_entry = !IMAGE_READY.load(Ordering::Relaxed);
+    if first_entry {
         protect_relro(args.page_size());
         IMAGE_READY.store(true, Ordering::Relaxed);
     }
@@ -125,6 +126,10 @@ extern "C" fn entry_trampoline(initial_sp: *const usize) -> ! {
     crate::cpu::init_from_auxv(hwcap, hwcap2);
     crate::os::embed::mark_attached_from_entry();
 
+    if first_entry {
+        run_init_array(initial_sp, args.argc());
+    }
+
     // SAFETY: `__carbyne_main` is defined by `carbyne::entry!` with `extern "Rust"` ABI.
     let code = unsafe { __carbyne_main(args) };
 
@@ -132,9 +137,55 @@ extern "C" fn entry_trampoline(initial_sp: *const usize) -> ! {
 }
 
 /// Set once this image is relocated and its `PT_GNU_RELRO` segment is read-only. `_start`
-/// reads it, so code that jumps back into `_start` repeats neither step.
+/// reads it, so code that jumps back into `_start` repeats neither step, nor the constructors.
 #[cfg(all(not(test), not(miri), not(feature = "hosted")))]
 static IMAGE_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Calls the image's `.init_array` constructors in order with `(argc, argv, envp)`, as a C
+/// runtime would. On aarch64, `compiler_builtins` registers two that detect LSE atomics and
+/// CPU features through `getauxval`, so this runs after the hwcaps are stored.
+#[cfg(all(not(test), not(miri), not(feature = "hosted")))]
+// `argc`, `argv`, and `envp` are the C runtime's names for these.
+#[allow(unsafe_code, clippy::similar_names)]
+fn run_init_array(initial_sp: *const usize, arg_count: usize) {
+    type Constructor = unsafe extern "C" fn(i32, *const *const u8, *const *const u8);
+
+    unsafe extern "C" {
+        // Linker-defined bounds of `.init_array`. With no constructors they are equal, and
+        // some linkers (mold) then define both as absolute 0.
+        static __init_array_start: [Constructor; 0];
+        static __init_array_end: [Constructor; 0];
+    }
+
+    let start = (&raw const __init_array_start).cast::<Constructor>();
+    let end = (&raw const __init_array_end).cast::<Constructor>();
+    let Some(bytes) = end.addr().checked_sub(start.addr()) else {
+        arch::trap()
+    };
+    if bytes == 0 {
+        return;
+    }
+    if !bytes.is_multiple_of(size_of::<Constructor>()) || !start.is_aligned() {
+        arch::trap();
+    }
+    let len = bytes / size_of::<Constructor>();
+    let (Ok(argc), Some(envp_slot)) = (i32::try_from(arg_count), arg_count.checked_add(2)) else {
+        arch::trap()
+    };
+
+    // The kernel lays out `argc`, then `argv[argc]` and its null, then `envp`.
+    let argv = initial_sp.wrapping_add(1).cast::<*const u8>();
+    let envp = initial_sp.wrapping_add(envp_slot).cast::<*const u8>();
+
+    // SAFETY: The linker places `len` relocated constructor pointers between the two bounds,
+    // inside this image's read-only `PT_GNU_RELRO` segment.
+    let constructors = unsafe { core::slice::from_raw_parts(start, len) };
+    for constructor in constructors {
+        // SAFETY: Each entry is a constructor that the linked objects registered to run once
+        // before `main`, with the C runtime's `(argc, argv, envp)` arguments.
+        unsafe { constructor(argc, argv, envp) };
+    }
+}
 
 /// Makes the image's `PT_GNU_RELRO` segment (vtables, function-pointer tables, `.got`)
 /// read-only now that `_start` has relocated it, the step a dynamic loader would take.
