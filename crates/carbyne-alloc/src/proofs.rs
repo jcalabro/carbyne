@@ -1,5 +1,6 @@
 //! Kani harnesses. Run with `just kani carbyne-alloc`.
 
+use core::cell::Cell;
 use core::mem::MaybeUninit;
 
 use crate::{Arena, Lease, Pool};
@@ -135,4 +136,117 @@ fn pool_batch_acquire_replaces() {
         m.tags[2] = tag;
         m.check();
     });
+}
+
+/// A batch acquire into five entries, one of which already holds a lease at any position,
+/// releases that lease first. Five entries take the 4-wide scan and its tail.
+#[kani::proof]
+#[kani::unwind(6)]
+fn pool_batch_acquire_finds_existing() {
+    with_pool(|m| {
+        let mut out = [const { None }; 5];
+        let at: usize = kani::any();
+        kani::assume(at < out.len());
+        out[at] = m.pool.acquire_one_uninit();
+
+        let got = m.pool.acquire_uninit(&mut out);
+        assert!(got == m.capacity);
+        assert!(m.pool.in_use() == m.capacity);
+        for i in 0..out.len() {
+            assert!(out[i].is_some() == (i < got));
+        }
+    });
+}
+
+/// Fill, drop any one lease, and acquire again, for a slot layout `T`.
+fn fill_and_reuse<T: Copy + PartialEq + kani::Arbitrary>() {
+    let mut words = [MaybeUninit::<u64>::uninit(); 2 * CAP];
+    let mut arena = Arena::for_kani(&mut words);
+    let capacity: usize = kani::any();
+    kani::assume(capacity <= CAP);
+    let pool = arena.carve_pool::<T>(capacity as u32).unwrap();
+
+    let tags: [T; CAP] = kani::any();
+    let mut held = [const { None }; CAP];
+    for i in 0..CAP {
+        held[i] = pool.acquire_one(tags[i]);
+        assert!(held[i].is_some() == (i < capacity));
+    }
+
+    let i: usize = kani::any();
+    kani::assume(i < CAP);
+    let tag: T = kani::any();
+    held[i] = None;
+    held[i] = pool.acquire_one(tag);
+    assert!(held[i].is_some() == (i < capacity));
+
+    for j in 0..CAP {
+        if let Some(lease) = &held[j] {
+            assert!(**lease == if j == i { tag } else { tags[j] });
+        }
+    }
+}
+
+// Size 3 and alignment 1: the slot stride is not the free stack's alignment.
+#[kani::proof]
+#[kani::unwind(4)]
+fn pool_odd_stride() {
+    fill_and_reuse::<[u8; 3]>();
+}
+
+// Zero-sized slots all share one dangling address.
+#[kani::proof]
+#[kani::unwind(4)]
+fn pool_zero_sized() {
+    fill_and_reuse::<()>();
+}
+
+/// A lease released through a different pool goes back to the pool it came from.
+#[kani::proof]
+#[kani::unwind(4)]
+fn pool_release_through_other_pool() {
+    let mut words = [MaybeUninit::<u64>::uninit(); 4];
+    let mut arena = Arena::for_kani(&mut words);
+    let home = arena.carve_pool::<u64>(1).unwrap();
+    let other = arena.carve_pool::<u64>(1).unwrap();
+
+    let value: u64 = kani::any();
+    let kept = other.acquire_one(value);
+    let mut batch = [home.acquire_one(kani::any()), None];
+    assert!(other.release_batch(&mut batch) == 1);
+    assert!(home.in_use() == 0 && other.in_use() == 1);
+
+    let again = home.acquire_one(kani::any());
+    assert!(again.is_some() && kept.as_deref() == Some(&value));
+}
+
+/// A value that records its drop, and fails the proof if dropped twice.
+struct Tracked<'a>(&'a Cell<bool>);
+
+impl Drop for Tracked<'_> {
+    fn drop(&mut self) {
+        assert!(!self.0.replace(true));
+    }
+}
+
+/// Dropping a lease, or releasing it in a batch, drops its value exactly once.
+#[kani::proof]
+#[kani::unwind(4)]
+fn pool_drops_value_once() {
+    let dropped = [const { Cell::new(false) }; 2];
+    let mut words = [MaybeUninit::<u64>::uninit(); 4];
+    let mut arena = Arena::for_kani(&mut words);
+    let pool = arena.carve_pool::<Tracked<'_>>(2).unwrap();
+
+    let mut batch = [
+        pool.acquire_one(Tracked(&dropped[0])),
+        pool.acquire_one(Tracked(&dropped[1])),
+    ];
+    if kani::any() {
+        batch[0] = None;
+        assert!(dropped[0].get() && !dropped[1].get());
+    }
+    let live = usize::from(batch[0].is_some()) + 1;
+    assert!(pool.release_batch(&mut batch) == live);
+    assert!(dropped[0].get() && dropped[1].get() && pool.in_use() == 0);
 }
