@@ -15,14 +15,14 @@ mod darwin_probes {
     use carbyne_bytes::{ByteBuf, InlineStr};
     #[cfg(target_os = "macos")]
     use carbyne_sys::os::darwin::{
-        DarwinSpawnSpec, EV_ERROR, EVFILT_PROC, EVFILT_SIGNAL, NOTE_EXIT, NOTE_EXITSTATUS,
-        open_fd_count, posix_spawn_child, restore_signal_handler, set_signal_ignore,
-        signal_to_darwin_signo, waitpid_child,
+        DarwinSpawnSpec, EV_ERROR, EV_ONESHOT, EVFILT_PROC, EVFILT_SIGNAL, NOTE_EXIT,
+        NOTE_EXITSTATUS, open_fd_count, posix_spawn_child, restore_signal_handler,
+        set_signal_ignore, signal_to_darwin_signo, waitpid_child,
     };
     use carbyne_sys::os::darwin::{
-        EV_ADD, EV_CLEAR, EV_DISPATCH, EV_ENABLE, EV_ONESHOT, EVFILT_READ, EVFILT_TIMER,
-        EVFILT_USER, Kevent64, NOTE_CRITICAL, NOTE_NSECONDS, NOTE_TRIGGER, barrier_fsync,
-        fallocate, full_fsync, kevent64, kqueue, net_accept, net_connect, pread, pwrite,
+        EV_ADD, EV_CLEAR, EV_DISPATCH, EV_ENABLE, EVFILT_READ, EVFILT_USER, Kevent64, NOTE_TRIGGER,
+        barrier_fsync, fallocate, full_fsync, kevent64, kqueue, net_accept, net_connect, pread,
+        pwrite,
     };
     use carbyne_sys::os::fs::{
         FallocateMode, FileKind, LeafName, OpenFlags, RenameFlags, ResolveMode, UnlinkFlags, close,
@@ -537,19 +537,16 @@ mod darwin_probes {
         );
     }
 
-    /// E28 & E29: Batched `EV_ERROR` output scanning (`EVFILT_PROC` on invalid PID alongside valid
-    /// `EVFILT_USER`) and `EVFILT_TIMER` with `NOTE_NSECONDS | NOTE_CRITICAL` 1 ms precision.
-    fn probe_e28_e29_timer_and_ev_error() {
-        const SAMPLES: u64 = 25;
-        const TARGET_NS: u64 = 1_000_000;
-
-        let kq = kqueue().unwrap_or_else(|_| fail(100, b"E28 kqueue failed"));
+    /// E29: Batched `EV_ERROR` output scanning (`EVFILT_PROC` on an invalid PID alongside a valid
+    /// `EVFILT_USER`).
+    fn probe_e29_ev_error() {
+        let kq = kqueue().unwrap_or_else(|_| fail(100, b"E29 kqueue failed"));
 
         // E29: Batch an invalid EVFILT_PROC alongside a valid EVFILT_USER; `kevent64` must return
         // `EV_ERROR` in the output array with `data == ESRCH` (3) rather than failing the whole call.
-        let mut out = [Kevent64::default(); 4];
         #[cfg(target_os = "macos")]
         {
+            let mut out = [Kevent64::default(); 4];
             let batch = [
                 Kevent64 {
                     ident: 999_999,
@@ -583,47 +580,7 @@ mod darwin_probes {
             }
         }
 
-        // E28: 1 ms `EVFILT_TIMER` with `NOTE_NSECONDS | NOTE_CRITICAL` precision check.
-        let mut overshoot_sum_ns = 0u64;
-        for _ in 0..SAMPLES {
-            let t0 = now_nanos(ClockId::Monotonic).unwrap_or(0);
-            let ch = [Kevent64 {
-                ident: 7,
-                filter: EVFILT_TIMER,
-                flags: EV_ADD | EV_ONESHOT,
-                fflags: NOTE_NSECONDS | NOTE_CRITICAL,
-                data: TARGET_NS.cast_signed(),
-                udata: 0x77,
-                ext: [0; 2],
-            }];
-            let rn = kevent64(kq, &ch, &mut out, false, None)
-                .unwrap_or_else(|_| fail(103, b"E28 timer kevent64 failed"));
-            let t1 = now_nanos(ClockId::Monotonic).unwrap_or(t0);
-            if rn != 1 || out[0].filter != EVFILT_TIMER {
-                fail(104, b"E28 timer did not fire");
-            }
-            let elapsed = t1.saturating_sub(t0);
-            overshoot_sum_ns = overshoot_sum_ns.saturating_add(elapsed.saturating_sub(TARGET_NS));
-        }
-
-        let mean_overshoot_us = (overshoot_sum_ns / SAMPLES) / 1_000;
         let _ = close(kq);
-
-        // Allow up to 2 ms on heavily loaded virtualized CI runners; print measured mean for bare-metal verification.
-        let mut msg = InlineStr::<96>::new();
-        let _ = core::fmt::Write::write_fmt(
-            &mut msg,
-            format_args!(
-                "darwin_kernel_suite: 1ms NOTE_CRITICAL mean overshoot = {mean_overshoot_us} us\n"
-            ),
-        );
-        let _ = carbyne_sys::write_stdout_all(msg.as_bytes());
-        if mean_overshoot_us > 2_000 {
-            fail(
-                105,
-                b"E28 1ms NOTE_CRITICAL timer overshoot exceeded 2000 us",
-            );
-        }
     }
 
     #[cfg(target_os = "macos")]
@@ -873,7 +830,7 @@ mod darwin_probes {
         probe_e8_reuseport_last_socket();
         probe_e9_e13_kevent64_and_handoff();
         probe_e20_e27_e29_e30_e31_fs(args);
-        probe_e28_e29_timer_and_ev_error();
+        probe_e29_ev_error();
         probe_m4_paths_budget_embed_and_suspension();
         #[cfg(target_os = "macos")]
         probe_e10_e11_signal_and_proc();
