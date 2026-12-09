@@ -34,7 +34,7 @@ mod os_server {
     use carbyne_collections::InlineVec;
     use carbyne_crypto::Ed25519SigningKey;
     use carbyne_encoding::base64;
-    use carbyne_encoding::json::JsonWriter;
+    use carbyne_encoding::json::{JsonError, JsonReader, JsonWriter};
     use carbyne_http::{
         HttpServer, HttpTransport, RadixRouter, Request, ResponseBuilder, RouteParams,
         ServerConfig, ServerPools, StatusCode, WellKnownHeader, WsCloseCode, WsLimits,
@@ -291,6 +291,29 @@ mod os_server {
         Json,
         User,
         Echo,
+        Sum,
+    }
+
+    /// Parses `{"values": [integers]}` (other keys are skipped) into the count and the sum.
+    fn sum_values(body: &[u8]) -> Result<(u64, i64), JsonError> {
+        let mut r = JsonReader::new(body);
+        let (mut count, mut sum) = (0u64, 0i64);
+        r.begin_object()?;
+        while let Some(key) = r.next_object_key()? {
+            if !key.eq_str("values") {
+                r.skip_value()?;
+                continue;
+            }
+
+            r.begin_array()?;
+            while r.next_array_item()? {
+                sum = sum.wrapping_add(r.read_i64()?);
+                count += 1;
+            }
+        }
+
+        r.finish()?;
+        Ok((count, sum))
     }
 
     fn build_router() -> RadixRouter<Route, 16> {
@@ -301,6 +324,7 @@ mod os_server {
         let _ = r.get("/json", Route::Json);
         let _ = r.get("/users/:id", Route::User);
         let _ = r.post("/echo", Route::Echo);
+        let _ = r.post("/sum", Route::Sum);
         r
     }
 
@@ -354,6 +378,20 @@ mod os_server {
                 let _ = w.write_str(id);
                 let _ = w.end_object();
             }
+            Route::Sum => match sum_values(req.body) {
+                Ok((count, sum)) => {
+                    res.set_status(StatusCode::OK);
+                    let _ = res.set_header_known(WellKnownHeader::ContentType, "application/json");
+                    let mut w = JsonWriter::new(res.body_buf());
+                    let _ = w.begin_object();
+                    let _ = w.key("count");
+                    let _ = w.write_u64(count);
+                    let _ = w.key("sum");
+                    let _ = w.write_i64(sum);
+                    let _ = w.end_object();
+                }
+                Err(_) => res.text(StatusCode::BAD_REQUEST, "bad json\n"),
+            },
             Route::Echo => {
                 res.set_status(StatusCode::OK);
                 let _ =
