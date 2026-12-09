@@ -59,7 +59,7 @@ pub use shrink::{FaultShrinker, MAX_SHRUNK_FAULTS, ShrinkResult};
 pub use smp::{SimCrashListener, SimSmp, SmpDelivery, SmpRecvFuture, SmpSendFuture};
 pub use storage::{
     MAX_DENTRIES_PER_DIR, MAX_NAME_BYTES, MAX_SECTORS_PER_FILE, SECTOR_BYTES, SimStorage,
-    SimStorageConfig, decode_statx_buffer,
+    SimStorageConfig,
 };
 #[cfg(feature = "workloads")]
 pub use storage_swarm::run_m7_storage_seed;

@@ -11,7 +11,7 @@
 use carbyne_io::{DirCap, FileCap, IoBuf};
 use carbyne_path::{FileMode, IntoPathSlice, OpenFlags, OpenHow, ResolveFlags};
 use carbyne_runtime::ShardCtx;
-use carbyne_sys::Errno;
+use carbyne_sys::OsError;
 use carbyne_time::Deadline;
 
 use crate::error::StorageError;
@@ -145,7 +145,7 @@ pub(crate) async fn read_chunk_at<'b>(
     mut buf: IoBuf<'b>,
     want_bytes: usize,
     deadline: Option<Deadline>,
-) -> (Result<usize, Errno>, IoBuf<'b>) {
+) -> (Result<usize, OsError>, IoBuf<'b>) {
     let cap = buf.capacity();
     let target = want_bytes.min(cap);
     if target == 0 {
@@ -222,7 +222,7 @@ async fn read_single_sector<'b>(
     mut buf: IoBuf<'b>,
     out_sec: &mut [u8; SECTOR_BYTES],
     deadline: Option<Deadline>,
-) -> (Result<usize, Errno>, IoBuf<'b>) {
+) -> (Result<usize, OsError>, IoBuf<'b>) {
     let mut got = 0usize;
     out_sec.fill(0);
     while got < SECTOR_BYTES {
@@ -259,7 +259,7 @@ async fn has_valid_sector_after<'b>(
     identity: LogIdentity,
     mut buf: IoBuf<'b>,
     deadline: Option<Deadline>,
-) -> (Result<bool, Errno>, IoBuf<'b>) {
+) -> (Result<bool, OsError>, IoBuf<'b>) {
     let mut probe_off = after_offset.saturating_add(SECTOR_BYTES as u64);
     let mut sec = [0u8; SECTOR_BYTES];
     loop {
@@ -319,7 +319,7 @@ impl RecordLog {
         mut on_record: F,
     ) -> (Result<(Self, WalRecoveryReport), StorageError>, IoBuf<'b>)
     where
-        F: FnMut(RecordRef<'_>) -> Result<(), Errno>,
+        F: FnMut(RecordRef<'_>) -> Result<(), OsError>,
     {
         if buf.capacity() < SECTOR_BYTES {
             return (Err(StorageError::BufferTooSmall), buf);
@@ -681,7 +681,7 @@ impl RecordLog {
         let (w_res, b2) = ctx.write_all_at(&self.file, offset, buf, deadline).await;
         buf = b2;
         if let Err(err) = w_res {
-            return (Err(StorageError::Io(err.errno)), buf);
+            return (Err(StorageError::Io(err.err)), buf);
         }
 
         if let Err(e) = self.apply_sync(ctx, sync_mode, deadline).await {
@@ -820,7 +820,7 @@ impl RecordLog {
                 .await;
             buf = b_next;
             if let Err(err) = w_res {
-                return (Err(StorageError::Io(err.errno)), buf);
+                return (Err(StorageError::Io(err.err)), buf);
             }
 
             idx += chunk_count;

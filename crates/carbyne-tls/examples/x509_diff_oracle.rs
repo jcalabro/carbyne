@@ -21,7 +21,7 @@ mod linux_only {
     use carbyne_bytes::ByteBuf;
     use carbyne_crypto::ed25519::Ed25519SigningKey;
     use carbyne_rand::Rng;
-    use carbyne_sys::sys::read_fd;
+    use carbyne_sys::os::fs::read as read_fd;
     use carbyne_sys::{Fd, ProcessArgs, invariant_eq, write_stderr_all, write_stdout_all};
     use carbyne_time::UnixTimestamp;
     use carbyne_tls::{

@@ -11,24 +11,17 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll};
 
-#[cfg(target_os = "linux")]
-use crate::uring::{LinuxUring, RemoteWakeHandle};
 use crate::{ShardCtx, WaitReason};
 use carbyne_alloc::{Align, AllocError, Arena};
 use carbyne_collections::{FixedVec, FullError, SlotKey, SlotMap};
 use carbyne_io::{ForeignIoBuf, ShardId};
-use carbyne_sys::Errno;
-#[cfg(target_os = "linux")]
-use carbyne_sys::Fd;
-#[cfg(target_os = "linux")]
-use carbyne_sys::sys::futex::FutexWord;
-#[cfg(target_os = "linux")]
-use carbyne_sys::sys::topology::MAX_SHARDS;
+use carbyne_sys::OsError;
+use carbyne_sys::topology::MAX_SHARDS;
 use carbyne_time::{Deadline, Duration, TimerToken};
 
-const STATE_AWAKE: u32 = 0;
-const STATE_SLEEPING: u32 = 1;
-const STATE_WAKING: u32 = 2;
+pub(crate) const STATE_AWAKE: u32 = 0;
+pub(crate) const STATE_SLEEPING: u32 = 1;
+pub(crate) const STATE_WAKING: u32 = 2;
 
 const SHARD_WAITER_CAPACITY: u32 = 1024;
 
@@ -281,21 +274,20 @@ struct ConsumerLine {
 /// `128 B`-isolated per-shard inbound notification block (bytes `0..128` shared across cores;
 /// bytes `128..` strictly private to the owning shard's L1 cache so `dirty_outbound` / `rr_cursor`
 /// / `waiter_pool` mutations never invalidate peers' Shared (`S`) L1 copies of `pending_senders_mask`!).
+const SHARD_NODE_SHARED_PAD: usize = 96 - 2 * size_of::<AtomicPtr<()>>();
+
 #[repr(C, align(128))]
-struct ShardNode<'a> {
-    pending_senders_mask: AtomicU64,
-    space_freed_mask: AtomicU64,
-    sleep_state: FutexWord,
-    claimed: AtomicBool,
-    auto_flush_bound: AtomicBool,
-    ring_fd: AtomicI32,
-
-    #[cfg(target_os = "linux")]
-    remote_wake: AtomicPtr<RemoteWakeHandle>,
-
-    wakeups_received: AtomicU64,
-    _pad_shared: [u8; 80],
-    dirty_outbound: Cell<u64>,
+pub(crate) struct ShardNode<'a> {
+    pub(crate) pending_senders_mask: AtomicU64,
+    pub(crate) space_freed_mask: AtomicU64,
+    pub(crate) sleep_state: AtomicU32,
+    pub(crate) claimed: AtomicBool,
+    pub(crate) auto_flush_bound: AtomicBool,
+    pub(crate) ring_fd: AtomicI32,
+    pub(crate) remote_wake: AtomicPtr<()>,
+    pub(crate) wakeups_received: AtomicU64,
+    _pad_shared: [u8; SHARD_NODE_SHARED_PAD],
+    pub(crate) dirty_outbound: Cell<u64>,
     rr_cursor: Cell<u16>,
     any_recv_waiters: Cell<WaiterQueue>,
     waiter_pool: RefCell<SlotMap<'a, WaiterNode>>,
@@ -309,7 +301,7 @@ const _: () = {
     assert!(size_of::<ConsumerLine>() == 256);
     assert!(core::mem::offset_of!(ConsumerLine, local_head) == 128);
     assert!(align_of::<ShardNode<'static>>() == 128);
-    assert!(core::mem::offset_of!(ShardNode<'static>, dirty_outbound) >= 128);
+    assert!(core::mem::offset_of!(ShardNode<'static>, dirty_outbound) == 128);
 };
 
 /// Hardware `N × N` lock-free bounded SPSC mesh carved upfront from an [`Arena`].
@@ -323,7 +315,7 @@ pub struct SmpMesh<'a, M> {
     ring_byte_stride: usize,
     producers: &'a [ProducerLine],
     consumers: &'a [ConsumerLine],
-    shards: &'a [ShardNode<'a>],
+    pub(crate) shards: &'a [ShardNode<'a>],
     slots_bytes: NonNull<u8>,
     shutdown_flag: &'a AtomicBool,
     _marker: PhantomData<&'a mut M>,
@@ -654,14 +646,13 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
             let _ = shards_vec.try_push(ShardNode {
                 pending_senders_mask: AtomicU64::new(0),
                 space_freed_mask: AtomicU64::new(0),
-                sleep_state: FutexWord::new(STATE_AWAKE),
+                sleep_state: AtomicU32::new(STATE_AWAKE),
                 claimed: AtomicBool::new(false),
                 auto_flush_bound: AtomicBool::new(false),
                 ring_fd: AtomicI32::new(-1),
-                #[cfg(target_os = "linux")]
                 remote_wake: AtomicPtr::new(ptr::null_mut()),
                 wakeups_received: AtomicU64::new(0),
-                _pad_shared: [0u8; 80],
+                _pad_shared: [0u8; SHARD_NODE_SHARED_PAD],
                 dirty_outbound: Cell::new(0),
                 rr_cursor: Cell::new(0),
                 any_recv_waiters: Cell::new(WaiterQueue::new()),
@@ -719,11 +710,10 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
     }
 
     /// Disables cross-shard kernel `ring_fd` / `RemoteWakeHandle` pointers across all shards
-    /// prior to phase-2 `UringReactor` ring closure so no peer ever sends `MSG_RING` to a closed fd.
+    /// prior to phase-2 reactor closure so no peer ever wakes a closed handle.
     pub fn disable_all_kernel_wakeups(&self) {
         for node in self.shards {
             node.ring_fd.store(-1, Ordering::Release);
-            #[cfg(target_os = "linux")]
             node.remote_wake.store(ptr::null_mut(), Ordering::Release);
         }
     }
@@ -764,66 +754,19 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
     }
 
     #[allow(unsafe_code)]
-    fn force_wake_claimed_node(&self, node: &ShardNode<'_>) {
+    pub(crate) fn force_wake_claimed_node(&self, node: &ShardNode<'_>) {
         let _ = self;
-        #[cfg(target_os = "linux")]
-        {
-            let rw = node.remote_wake.load(Ordering::Acquire);
-            if !rw.is_null() {
-                // SAFETY: `rw` points to `&'a RemoteWakeHandle` (`Sync`) in `dst`'s arena until
-                // `unbind_uring_wakeup` / `disable_all_kernel_wakeups`.
-                let handle = unsafe { &*rw };
-                if handle.wake().is_ok() && node.auto_flush_bound.load(Ordering::Acquire) {
-                    return;
-                }
+        let rw = node.remote_wake.load(Ordering::Acquire);
+        if !rw.is_null() {
+            // SAFETY: `rw` points to a valid registered reactor wake handle until unbound.
+            if unsafe { crate::platform::wake_remote_handle(rw) }
+                && node.auto_flush_bound.load(Ordering::Acquire)
+            {
+                return;
             }
         }
 
-        let _ = node.sleep_state.wake_one();
-    }
-
-    /// Fallback wake invoked when an asynchronous `IORING_OP_MSG_RING` CQE reports an error.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn fallback_wake_peer(&self, dst: ShardId) {
-        if let Some(node) = self.shards.get(dst.as_usize()) {
-            self.force_wake_claimed_node(node);
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[allow(unsafe_code)]
-    fn wake_shard_via_ring(&self, dst: ShardId, sender_ring: &mut LinuxUring<'_>) {
-        let Some(node) = self.shards.get(dst.as_usize()) else {
-            return;
-        };
-
-        if node.sleep_state.load(Ordering::SeqCst) != STATE_SLEEPING {
-            return;
-        }
-
-        if node
-            .sleep_state
-            .compare_exchange(
-                STATE_SLEEPING,
-                STATE_WAKING,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
-            .is_err()
-        {
-            return;
-        }
-
-        let _ = node.wakeups_received.fetch_add(1, Ordering::Relaxed);
-
-        // Prefer zero-extra-syscall in-ring `IORING_OP_MSG_RING` when supported and SQ has space;
-        // fall back seamlessly to `RemoteWakeHandle::wake()` (`eventfd` / `SEND_MSG_RING`) + `futex`.
-        let rfd = node.ring_fd.load(Ordering::Acquire);
-        if rfd >= 0 && sender_ring.push_wakeup_msg_ring(Fd::from_raw(rfd), dst.as_u16()) {
-            return;
-        }
-
-        self.force_wake_claimed_node(node);
+        let _ = carbyne_sys::os::wait::wake_one(&node.sleep_state);
     }
 }
 
@@ -859,8 +802,8 @@ impl<M> Drop for SmpMesh<'_, M> {
 
 /// Exclusive per-shard ownership token (`Send + !Sync + !Clone`) into an [`SmpMesh`].
 pub struct SmpEndpoint<'mesh, 'a, M> {
-    mesh: &'mesh SmpMesh<'a, M>,
-    shard: ShardId,
+    pub(crate) mesh: &'mesh SmpMesh<'a, M>,
+    pub(crate) shard: ShardId,
     _not_sync: PhantomData<UnsafeCell<()>>,
 }
 
@@ -881,7 +824,6 @@ impl<M> Drop for SmpEndpoint<'_, '_, M> {
         if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
             node.auto_flush_bound.store(false, Ordering::Release);
             node.ring_fd.store(-1, Ordering::Release);
-            #[cfg(target_os = "linux")]
             node.remote_wake.store(ptr::null_mut(), Ordering::Release);
             node.sleep_state.store(STATE_AWAKE, Ordering::Release);
             let mut wpool = node.waiter_pool.borrow_mut();
@@ -930,28 +872,8 @@ impl<'mesh, 'a, M: Send + 'a> SmpEndpoint<'mesh, 'a, M> {
         }
     }
 
-    /// Registers this shard's `LinuxUring` descriptor and `Sync` `RemoteWakeHandle` (living for
-    /// `'a`, matching the mesh arena) so sleeping wakeups use `IORING_OP_MSG_RING` or `eventfd`.
-    #[cfg(target_os = "linux")]
-    pub fn bind_uring_wakeup(&self, ring_fd: Fd, remote_wake: &'a RemoteWakeHandle) {
-        if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
-            node.remote_wake
-                .store(ptr::from_ref(remote_wake).cast_mut(), Ordering::Release);
-            node.ring_fd.store(ring_fd.as_raw(), Ordering::Release);
-        }
-    }
-
-    /// Clears registered `io_uring` wakeup handles prior to ring teardown.
-    #[cfg(target_os = "linux")]
-    pub fn unbind_uring_wakeup(&self) {
-        if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
-            node.ring_fd.store(-1, Ordering::Release);
-            node.remote_wake.store(ptr::null_mut(), Ordering::Release);
-        }
-    }
-
-    /// Standalone `SeqCst` Dekker sleep helper using `FutexWord::wait` (for non-`io_uring` worker
-    /// threads and Miri weak-memory verification).
+    /// Standalone `SeqCst` Dekker sleep helper using `carbyne_sys::os::wait::wait_on_u32` (for
+    /// non-reactor worker threads and Miri weak-memory verification).
     pub fn park_on_futex(&self, timeout: Option<Duration>) {
         let local = self.local();
         let _ = local.flush_staged();
@@ -960,85 +882,21 @@ impl<'mesh, 'a, M: Send + 'a> SmpEndpoint<'mesh, 'a, M> {
         }
 
         if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
-            let _ = node
-                .sleep_state
-                .wait_nanos(STATE_SLEEPING, timeout.map(Duration::as_nanos));
+            let _ = carbyne_sys::os::wait::wait_on_u32(
+                &node.sleep_state,
+                STATE_SLEEPING,
+                timeout.map(Duration::as_nanos),
+            );
         }
 
         local.finish_sleep();
     }
 }
 
-/// Stage 2 / Stage 4 / Stage 5 hooks binding an [`SmpEndpoint`] to a [`crate::UringReactor`].
-#[cfg(target_os = "linux")]
-pub trait SmpReactorHooks {
-    fn poll_inbound(&self) -> usize;
-    fn flush_outbound(&self, ring: &mut LinuxUring<'_>) -> usize;
-    fn has_pending_work(&self) -> bool;
-    fn is_shutdown(&self) -> bool;
-    fn on_msg_ring_error(&self, dst: ShardId);
-    fn prepare_sleep(&self) -> SleepDecision;
-    fn finish_sleep(&self);
-    fn attach(&self);
-    fn detach(&self);
-}
-
-#[cfg(target_os = "linux")]
-impl<'a, M: Send + 'a> SmpReactorHooks for SmpEndpoint<'_, 'a, M> {
-    #[inline]
-    fn poll_inbound(&self) -> usize {
-        self.local().poll_inbound_waiters()
-    }
-
-    #[inline]
-    fn flush_outbound(&self, ring: &mut LinuxUring<'_>) -> usize {
-        self.local().flush_staged_with_ring(ring)
-    }
-
-    #[inline]
-    fn has_pending_work(&self) -> bool {
-        self.local().has_unflushed_or_inbound()
-    }
-
-    #[inline]
-    fn is_shutdown(&self) -> bool {
-        self.mesh.is_shutdown_requested()
-    }
-
-    #[inline]
-    fn on_msg_ring_error(&self, dst: ShardId) {
-        self.mesh.fallback_wake_peer(dst);
-    }
-
-    #[inline]
-    fn prepare_sleep(&self) -> SleepDecision {
-        self.local().prepare_sleep()
-    }
-
-    #[inline]
-    fn finish_sleep(&self) {
-        self.local().finish_sleep();
-    }
-
-    #[inline]
-    fn attach(&self) {
-        if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
-            node.auto_flush_bound.store(true, Ordering::Release);
-        }
-    }
-
-    #[inline]
-    fn detach(&self) {
-        if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
-            node.auto_flush_bound.store(false, Ordering::Release);
-        }
-    }
-}
-
 /// `Copy`, `!Send`, `!Sync` shard-local handle into [`SmpMesh`] (zero atomics during staging).
 pub struct SmpLocal<'ep, 'mesh, 'a, M> {
-    mesh: &'mesh SmpMesh<'a, M>,
-    shard: ShardId,
+    pub(crate) mesh: &'mesh SmpMesh<'a, M>,
+    pub(crate) shard: ShardId,
     _ep: PhantomData<&'ep ()>,
     _not_send: PhantomData<*mut ()>,
 }
@@ -1128,7 +986,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
     #[inline]
     pub fn try_send(self, dst: ShardId, msg: M) -> Result<(), FullError<M>> {
         self.stage_send(dst, msg)?;
-        let _ = self.commit_peer(dst, None);
+        let _ = self.commit_peer_with_wake(dst, SmpMesh::wake_shard_direct);
         Ok(())
     }
 
@@ -1249,7 +1107,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         prod.local_tail.set(new_tail);
         prod.committed_tail.set(new_tail);
         prod.tail_published.store(new_tail, Ordering::Release);
-        self.notify_peer_after_publish(dst, None);
+        self.notify_peer_after_publish_with(dst, SmpMesh::wake_shard_direct);
         to_write
     }
 
@@ -1320,7 +1178,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
             prod.local_tail.set(tail);
             prod.committed_tail.set(tail);
             prod.tail_published.store(tail, Ordering::Release);
-            self.notify_peer_after_publish(dst, None);
+            self.notify_peer_after_publish_with(dst, SmpMesh::wake_shard_direct);
         }
 
         written
@@ -1345,40 +1203,20 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         while dirty != 0 {
             let dst_idx = dirty.trailing_zeros() as u16;
             dirty &= dirty - 1;
-            committed_msgs =
-                committed_msgs.wrapping_add(self.commit_peer(ShardId::new(dst_idx), None));
-        }
-
-        committed_msgs
-    }
-
-    /// Stage-4 flush variant staging in-ring `IORING_OP_MSG_RING` SQEs onto `ring` for `SLEEPING` peers.
-    #[cfg(target_os = "linux")]
-    #[inline]
-    #[allow(clippy::cast_possible_truncation)]
-    pub fn flush_staged_with_ring(self, ring: &mut LinuxUring<'_>) -> usize {
-        let Some(my_node) = self.mesh.shards.get(self.shard.as_usize()) else {
-            return 0;
-        };
-
-        let mut dirty = my_node.dirty_outbound.replace(0);
-        if dirty == 0 {
-            return 0;
-        }
-
-        let mut committed_msgs = 0usize;
-        while dirty != 0 {
-            let dst_idx = dirty.trailing_zeros() as u16;
-            dirty &= dirty - 1;
-            committed_msgs = committed_msgs
-                .wrapping_add(self.commit_peer(ShardId::new(dst_idx), Some(&mut *ring)));
+            committed_msgs = committed_msgs.wrapping_add(
+                self.commit_peer_with_wake(ShardId::new(dst_idx), SmpMesh::wake_shard_direct),
+            );
         }
 
         committed_msgs
     }
 
     #[inline]
-    fn commit_peer(self, dst: ShardId, ring: Option<&mut LinuxUring<'_>>) -> usize {
+    pub(crate) fn commit_peer_with_wake(
+        self,
+        dst: ShardId,
+        wake_peer: impl FnOnce(&SmpMesh<'a, M>, ShardId),
+    ) -> usize {
         let Some(c_idx) = self.mesh.chan_idx(self.shard, dst) else {
             return 0;
         };
@@ -1396,12 +1234,16 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
 
         prod.committed_tail.set(tail);
         prod.tail_published.store(tail, Ordering::Release);
-        self.notify_peer_after_publish(dst, ring);
+        self.notify_peer_after_publish_with(dst, wake_peer);
         delta
     }
 
     #[inline]
-    fn notify_peer_after_publish(self, dst: ShardId, ring: Option<&mut LinuxUring<'_>>) {
+    fn notify_peer_after_publish_with(
+        self,
+        dst: ShardId,
+        wake_peer: impl FnOnce(&SmpMesh<'a, M>, ShardId),
+    ) {
         let Some(dst_node) = self.mesh.shards.get(dst.as_usize()) else {
             return;
         };
@@ -1412,9 +1254,6 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
                 .pending_senders_mask
                 .fetch_or(my_bit, Ordering::SeqCst);
         } else {
-            // Avoid cross-core RFO `lock or` on `dst_node` when `my_bit` is already set:
-            // `fence(SeqCst)` orders `tail_published (Release)` before `pending_senders_mask`
-            // and `sleep_state` loads while keeping `dst_node` in Shared (`S`) L1 cache!
             core::sync::atomic::fence(Ordering::SeqCst);
             if (dst_node.pending_senders_mask.load(Ordering::SeqCst) & my_bit) == 0 {
                 let _ = dst_node
@@ -1427,14 +1266,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
             return;
         }
 
-        #[cfg(target_os = "linux")]
-        if let Some(r) = ring {
-            self.mesh.wake_shard_via_ring(dst, r);
-            return;
-        }
-
-        let _ = ring;
-        self.mesh.wake_shard_direct(dst);
+        wake_peer(self.mesh, dst);
     }
 
     /// Drops a cross-shard [`ForeignIoBuf`] (marking its origin [`carbyne_io::IoPool`] atomic return
@@ -1841,8 +1673,8 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         }
     }
 
-    /// Async SPSC receive from a specific peer `src` with optional `Deadline` (`Err(Errno::ETIMEDOUT)`
-    /// on deadline expiry, or `Err(Errno::ECANCELED)` when [`SmpMesh::request_shutdown`] fires on empty ring).
+    /// Async SPSC receive from a specific peer `src` with optional `Deadline` (`ErrorKind::TimedOut`
+    /// on deadline expiry, or `ErrorKind::Canceled` when [`SmpMesh::request_shutdown`] fires on empty ring).
     #[must_use]
     #[inline]
     pub const fn recv<'ctx>(
@@ -1956,7 +1788,9 @@ impl<'a, M: Send + 'a> Future for SmpSendFuture<'_, '_, 'a, '_, M> {
                     .get(this.local.shard.as_usize())
                     .is_none_or(|n| !n.auto_flush_bound.load(Ordering::Relaxed))
                 {
-                    let _ = this.local.commit_peer(this.dst, None);
+                    let _ = this
+                        .local
+                        .commit_peer_with_wake(this.dst, SmpMesh::wake_shard_direct);
                 }
 
                 this.cleanup_wait();
@@ -2031,7 +1865,9 @@ impl<'a, M: Send + 'a> Future for SmpSendFuture<'_, '_, 'a, '_, M> {
                                 .get(this.local.shard.as_usize())
                                 .is_none_or(|n| !n.auto_flush_bound.load(Ordering::Relaxed))
                             {
-                                let _ = this.local.commit_peer(this.dst, None);
+                                let _ = this
+                                    .local
+                                    .commit_peer_with_wake(this.dst, SmpMesh::wake_shard_direct);
                             }
 
                             this.cleanup_wait();
@@ -2118,16 +1954,16 @@ impl<M> Drop for SmpRecvFuture<'_, '_, '_, '_, M> {
 }
 
 impl<'a, M: Send + 'a> Future for SmpRecvFuture<'_, '_, 'a, '_, M> {
-    type Output = Result<M, Errno>;
+    type Output = Result<M, OsError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         if this.ctx.shard_id() != this.local.shard {
-            return Poll::Ready(Err(Errno::EINVAL));
+            return Poll::Ready(Err(OsError::invalid_input()));
         }
 
         let Some(c_idx) = this.local.mesh.chan_idx(this.src, this.local.shard) else {
-            return Poll::Ready(Err(Errno::EINVAL));
+            return Poll::Ready(Err(OsError::invalid_input()));
         };
 
         if let Some(msg) = this.local.try_recv(this.src) {
@@ -2139,7 +1975,7 @@ impl<'a, M: Send + 'a> Future for SmpRecvFuture<'_, '_, 'a, '_, M> {
         if this.local.mesh.is_shutdown_requested() {
             this.cleanup_wait();
             this.ctx.set_current_wait_reason(WaitReason::NONE);
-            return Poll::Ready(Err(Errno::ECANCELED));
+            return Poll::Ready(Err(OsError::canceled()));
         }
 
         if let Some(dl) = this.deadline {
@@ -2153,19 +1989,19 @@ impl<'a, M: Send + 'a> Future for SmpRecvFuture<'_, '_, 'a, '_, M> {
             if fired || dl.is_expired(this.ctx.now()) {
                 this.cleanup_wait();
                 this.ctx.set_current_wait_reason(WaitReason::NONE);
-                return Poll::Ready(Err(Errno::ETIMEDOUT));
+                return Poll::Ready(Err(OsError::timed_out()));
             }
         }
 
         let Some(tk) = this.ctx.current_task_key() else {
-            return Poll::Ready(Err(Errno::EINVAL));
+            return Poll::Ready(Err(OsError::invalid_input()));
         };
 
         let (Some(cons), Some(my_node)) = (
             this.local.mesh.consumers.get(c_idx),
             this.local.mesh.shards.get(this.local.shard.as_usize()),
         ) else {
-            return Poll::Ready(Err(Errno::EINVAL));
+            return Poll::Ready(Err(OsError::invalid_input()));
         };
 
         let registered = {
@@ -2188,7 +2024,7 @@ impl<'a, M: Send + 'a> Future for SmpRecvFuture<'_, '_, 'a, '_, M> {
         if this.local.mesh.is_shutdown_requested() {
             this.cleanup_wait();
             this.ctx.set_current_wait_reason(WaitReason::NONE);
-            return Poll::Ready(Err(Errno::ECANCELED));
+            return Poll::Ready(Err(OsError::canceled()));
         }
 
         if let Some(dl) = this.deadline {
@@ -2251,12 +2087,12 @@ impl<M> Drop for SmpRecvAnyFuture<'_, '_, '_, '_, M> {
 }
 
 impl<'a, M: Send + 'a> Future for SmpRecvAnyFuture<'_, '_, 'a, '_, M> {
-    type Output = Result<(ShardId, M), Errno>;
+    type Output = Result<(ShardId, M), OsError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         if this.ctx.shard_id() != this.local.shard {
-            return Poll::Ready(Err(Errno::EINVAL));
+            return Poll::Ready(Err(OsError::invalid_input()));
         }
 
         if let Some(pair) = this.local.try_recv_any() {
@@ -2268,7 +2104,7 @@ impl<'a, M: Send + 'a> Future for SmpRecvAnyFuture<'_, '_, 'a, '_, M> {
         if this.local.mesh.is_shutdown_requested() {
             this.cleanup_wait();
             this.ctx.set_current_wait_reason(WaitReason::NONE);
-            return Poll::Ready(Err(Errno::ECANCELED));
+            return Poll::Ready(Err(OsError::canceled()));
         }
 
         if let Some(dl) = this.deadline {
@@ -2282,16 +2118,16 @@ impl<'a, M: Send + 'a> Future for SmpRecvAnyFuture<'_, '_, 'a, '_, M> {
             if fired || dl.is_expired(this.ctx.now()) {
                 this.cleanup_wait();
                 this.ctx.set_current_wait_reason(WaitReason::NONE);
-                return Poll::Ready(Err(Errno::ETIMEDOUT));
+                return Poll::Ready(Err(OsError::timed_out()));
             }
         }
 
         let Some(tk) = this.ctx.current_task_key() else {
-            return Poll::Ready(Err(Errno::EINVAL));
+            return Poll::Ready(Err(OsError::invalid_input()));
         };
 
         let Some(my_node) = this.local.mesh.shards.get(this.local.shard.as_usize()) else {
-            return Poll::Ready(Err(Errno::EINVAL));
+            return Poll::Ready(Err(OsError::invalid_input()));
         };
 
         let registered = {
@@ -2314,7 +2150,7 @@ impl<'a, M: Send + 'a> Future for SmpRecvAnyFuture<'_, '_, 'a, '_, M> {
         if this.local.mesh.is_shutdown_requested() {
             this.cleanup_wait();
             this.ctx.set_current_wait_reason(WaitReason::NONE);
-            return Poll::Ready(Err(Errno::ECANCELED));
+            return Poll::Ready(Err(OsError::canceled()));
         }
 
         if let Some(dl) = this.deadline {

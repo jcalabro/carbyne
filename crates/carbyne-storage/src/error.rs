@@ -1,6 +1,6 @@
 //! Typed error definitions for `carbyne-storage`.
 
-use carbyne_sys::Errno;
+use carbyne_sys::OsError;
 
 /// Exact failure reason when verifying a `512 B` WAL sector on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +53,7 @@ pub enum CheckpointVerifyError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageError {
     /// Underlying OS / `io_uring` / `SimStorage` I/O error.
-    Io(Errno),
+    Io(OsError),
 
     /// Sector verification failure.
     Sector(SectorVerifyError),
@@ -80,25 +80,25 @@ pub enum StorageError {
     InvalidArgument,
 
     /// Application callback rejected a record or checkpoint payload during recovery.
-    Callback(Errno),
+    Callback(OsError),
 }
 
 impl StorageError {
-    /// Maps this storage error to a canonical POSIX [`Errno`].
+    /// Maps this storage error to a portable [`OsError`].
     #[must_use]
-    pub const fn to_errno(self) -> Errno {
+    pub const fn to_os_error(self) -> OsError {
         match self {
             Self::Io(e) | Self::Callback(e) => e,
-            Self::Sector(_) | Self::MidLogCorruption { .. } | Self::Checkpoint(_) => Errno::EIO,
-            Self::BufferTooSmall => Errno::ENOMEM,
-            Self::PayloadTooLarge | Self::InvalidArgument => Errno::EINVAL,
+            Self::Sector(_) | Self::MidLogCorruption { .. } | Self::Checkpoint(_) => OsError::io(),
+            Self::BufferTooSmall => OsError::out_of_memory(),
+            Self::PayloadTooLarge | Self::InvalidArgument => OsError::invalid_input(),
         }
     }
 }
 
-impl From<Errno> for StorageError {
+impl From<OsError> for StorageError {
     #[inline]
-    fn from(err: Errno) -> Self {
+    fn from(err: OsError) -> Self {
         Self::Io(err)
     }
 }

@@ -7,7 +7,6 @@ pub mod channel;
 pub mod gate;
 pub mod mutex;
 pub mod sem;
-#[cfg(target_os = "linux")]
 pub mod smp;
 
 pub use carbyne_io::{ForeignIoBuf, ForeignLease, ForeignLocalLease, ForeignPool};
@@ -15,8 +14,7 @@ pub use channel::{ChannelRecvFuture, ChannelSendError, ChannelSendFuture, LocalC
 pub use gate::{Gate, GateCloseFuture, GateClosedError, GateGuard};
 pub use mutex::{LocalMutex, LocalMutexGuard, LocalMutexLock};
 pub use sem::{Semaphore, SemaphoreAcquire, SemaphorePermit};
-#[cfg(target_os = "linux")]
 pub use smp::{
-    SleepDecision, SmpEndpoint, SmpLocal, SmpMesh, SmpReactorHooks, SmpRecvAnyFuture,
-    SmpRecvFuture, SmpSendError, SmpSendFuture,
+    SleepDecision, SmpEndpoint, SmpLocal, SmpMesh, SmpRecvAnyFuture, SmpRecvFuture, SmpSendError,
+    SmpSendFuture,
 };

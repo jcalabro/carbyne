@@ -56,6 +56,7 @@ pub mod chacha20poly1305;
 #[cfg(feature = "native")]
 #[forbid(unsafe_code)]
 mod curve25519;
+pub mod dit;
 #[cfg(feature = "native")]
 #[forbid(unsafe_code)]
 pub mod ed25519;
@@ -137,6 +138,7 @@ pub use chacha20poly1305::{
     AeadError, AeadKey128, AeadKey256, AeadTag, ChaCha20Poly1305, CounterNonce96, Nonce96,
     Nonce192, XChaCha20Poly1305,
 };
+pub use dit::{DitGuard, is_dit_active};
 #[cfg(feature = "native")]
 pub use ed25519::{Ed25519Error, Ed25519Signature, Ed25519SigningKey, Ed25519VerifyingKey};
 #[cfg(feature = "native")]

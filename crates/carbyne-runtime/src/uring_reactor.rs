@@ -6,20 +6,21 @@
 use core::fmt;
 use core::future::Future;
 
-use crate::sync::smp::{SleepDecision, SmpReactorHooks};
+use crate::platform::SmpReactorHooks;
+use crate::sync::smp::SleepDecision;
 use crate::uring::{
     BufRegMode, KernelCapMask, LinuxUring, ProvidedBufGroup, UringConfig, UringTier,
 };
 use carbyne_alloc::Arena;
 use carbyne_collections::FullError;
 use carbyne_io::{Completion, IoPool, ShardId};
-use carbyne_sys::{Errno, Fd};
+use carbyne_sys::{ErrorKind, Fd, OsError};
 use carbyne_time::{Clock, Duration, Instant, OsClock};
 
-use super::disk_sched::{DiskIoScheduler, DiskSchedConfig};
-use super::sched::SchedGroupId;
-use super::scope::TaskHandle;
-use super::{RuntimeError, ShardConfig, ShardCtx, ShardExecutor, TickStats};
+use crate::disk_sched::{DiskIoScheduler, DiskSchedConfig};
+use crate::sched::SchedGroupId;
+use crate::scope::TaskHandle;
+use crate::{RuntimeError, ShardConfig, ShardCtx, ShardExecutor, TickStats, TimerPrecision};
 
 /// Configuration for building a single-shard [`UringReactor`].
 #[derive(Debug, Clone, Copy)]
@@ -27,13 +28,14 @@ pub struct UringReactorConfig {
     pub shard: ShardConfig,
     pub uring: UringConfig,
     pub disk_sched: DiskSchedConfig,
+    pub timer_precision: TimerPrecision,
     pub max_polls_per_tick: usize,
     pub max_reap_per_tick: usize,
 }
 
 impl UringReactorConfig {
     #[must_use]
-    pub const fn new(shard: ShardConfig) -> Self {
+    pub const fn new(shard: ShardConfig, timer_precision: TimerPrecision) -> Self {
         let max_io = if shard.max_inflight_io < 8 {
             8
         } else {
@@ -44,6 +46,7 @@ impl UringReactorConfig {
             shard,
             uring: UringConfig::new(max_io, shard.max_inflight_io),
             disk_sched: DiskSchedConfig::calibrated_nvme(),
+            timer_precision,
             max_polls_per_tick: 512,
             max_reap_per_tick: 256,
         }
@@ -70,6 +73,7 @@ pub struct UringReactor<'a> {
     ring: &'a mut LinuxUring<'a>,
     disk_sched: DiskIoScheduler<'a>,
     clock: OsClock,
+    timer_precision: TimerPrecision,
     cqe_scratch: &'a mut [Completion],
     max_polls_per_tick: usize,
     max_reap_per_tick: usize,
@@ -148,11 +152,18 @@ impl<'a> UringReactor<'a> {
             }
         };
 
+        let slack_ns = match cfg.timer_precision {
+            TimerPrecision::Precise => 1,
+            TimerPrecision::Coalesced { leeway } => leeway.as_nanos().max(1),
+        };
+        let _ = carbyne_sys::os::linux::set_thread_timerslack_ns(slack_ns);
+
         Ok(Self {
             executor,
             ring,
             disk_sched,
             clock,
+            timer_precision: cfg.timer_precision,
             cqe_scratch,
             max_polls_per_tick: cfg.max_polls_per_tick.max(1),
             max_reap_per_tick: reap_cap,
@@ -222,7 +233,7 @@ impl<'a> UringReactor<'a> {
     /// Registers `pool` with the underlying `LinuxUring` (`PinnedFixed` or `UnpinnedFallback`),
     /// statically requiring `pool` to live at least as long as `'a` and automatically reaping
     /// cross-shard `ForeignIoBuf` returns in Stage 2.
-    pub fn register_io_pool(&mut self, pool: &'a IoPool<'a>) -> Result<BufRegMode, Errno> {
+    pub fn register_io_pool(&mut self, pool: &'a IoPool<'a>) -> Result<BufRegMode, OsError> {
         let mode = self.ring.register_io_pool(pool)?;
         self.foreign_pool = Some(pool);
         Ok(mode)
@@ -233,7 +244,7 @@ impl<'a> UringReactor<'a> {
         &mut self,
         src_ring: &LinuxUring<'_>,
         pool: &'a IoPool<'a>,
-    ) -> Result<BufRegMode, Errno> {
+    ) -> Result<BufRegMode, OsError> {
         let mode = self.ring.clone_or_register_io_pool(src_ring, pool)?;
         self.foreign_pool = Some(pool);
         Ok(mode)
@@ -284,7 +295,7 @@ impl<'a> UringReactor<'a> {
 
     /// Executes one full 5-stage deterministic reactor tick.
     #[inline]
-    pub fn tick(&mut self, allow_block: bool) -> Result<TickStats, Errno> {
+    pub fn tick(&mut self, allow_block: bool) -> Result<TickStats, OsError> {
         self.tick_inner(allow_block, false)
     }
 
@@ -292,11 +303,11 @@ impl<'a> UringReactor<'a> {
     /// an active [`SmpMesh`](crate::sync::SmpMesh) even if local `active_tasks == 0`, waking at
     /// 0% CPU on `IORING_OP_MSG_RING` or `request_shutdown()`.
     #[inline]
-    pub fn tick_for_mesh(&mut self, allow_block: bool) -> Result<TickStats, Errno> {
+    pub fn tick_for_mesh(&mut self, allow_block: bool) -> Result<TickStats, OsError> {
         self.tick_inner(allow_block, true)
     }
 
-    fn tick_inner(&mut self, allow_block: bool, park_on_smp: bool) -> Result<TickStats, Errno> {
+    fn tick_inner(&mut self, allow_block: bool, park_on_smp: bool) -> Result<TickStats, OsError> {
         // Stage 1: Sample vDSO clock once & batch-expire due `TimerWheel` timers.
         let now = self.clock.now();
         let expired_timers = self.executor.advance_time(now);
@@ -325,7 +336,7 @@ impl<'a> UringReactor<'a> {
     }
 
     /// Drives the reactor loop until all tasks, in-flight I/O, and `Zombie` cancellations complete.
-    pub fn run_until_done(&mut self) -> Result<u64, Errno> {
+    pub fn run_until_done(&mut self) -> Result<u64, OsError> {
         let mut ticks = 0u64;
         while !self.is_quiescent() {
             let _ = self.tick(true)?;
@@ -386,12 +397,12 @@ impl<'a> UringReactor<'a> {
         }
     }
 
-    fn drain_orphaned_opens(&mut self) -> Result<(), Errno> {
+    fn drain_orphaned_opens(&mut self) -> Result<(), OsError> {
         while let Some(orphan) = self.executor.peek_orphaned_open() {
             if self.ring.sq_space_remaining() == 0 {
                 match self.ring.submit_nonblocking() {
                     Ok(_) => {}
-                    Err(Errno::EBUSY) => break,
+                    Err(err) if err.kind() == ErrorKind::Busy => break,
                     Err(err) => return Err(err),
                 }
             }
@@ -409,13 +420,13 @@ impl<'a> UringReactor<'a> {
         Ok(())
     }
 
-    fn drain_cancel_requests(&mut self) -> Result<usize, Errno> {
+    fn drain_cancel_requests(&mut self) -> Result<usize, OsError> {
         let mut pushed = 0usize;
         while let Some(cancel_key) = self.executor.peek_cancel_request() {
             if self.disk_sched.cancel_queued(cancel_key) {
                 if self.ring.push_synthetic_cqe(Completion::for_key(
                     cancel_key,
-                    Err(Errno::ECANCELED),
+                    Err(OsError::canceled()),
                     carbyne_io::CompletionFlags::NONE,
                 )) {
                     let _ = self.executor.consume_cancel_request();
@@ -429,7 +440,7 @@ impl<'a> UringReactor<'a> {
             if self.ring.sq_space_remaining() == 0 {
                 match self.ring.submit_nonblocking() {
                     Ok(_) => {}
-                    Err(Errno::EBUSY) => break,
+                    Err(err) if err.kind() == ErrorKind::Busy => break,
                     Err(err) => return Err(err),
                 }
             }
@@ -446,13 +457,13 @@ impl<'a> UringReactor<'a> {
     }
 
     #[inline]
-    fn reap_stage(&mut self) -> Result<usize, Errno> {
+    fn reap_stage(&mut self) -> Result<usize, OsError> {
         self.reap_stage_inner(false)
     }
 
-    fn reap_stage_inner(&mut self, ignore_dropped_overflow: bool) -> Result<usize, Errno> {
+    fn reap_stage_inner(&mut self, ignore_dropped_overflow: bool) -> Result<usize, OsError> {
         if !ignore_dropped_overflow && self.ring.cq_overflow_count() > 0 {
-            return Err(Errno::ENOMEM);
+            return Err(OsError::out_of_memory());
         }
 
         if let Some(pool) = self.foreign_pool {
@@ -544,14 +555,14 @@ impl<'a> UringReactor<'a> {
         }
     }
 
-    fn flush_stage(&mut self) -> Result<usize, Errno> {
+    fn flush_stage(&mut self) -> Result<usize, OsError> {
         let mut pushed = self.drain_cancel_requests()?;
 
         while self.executor.staged_io_count() > 0 {
             if !self.disk_sched.is_enabled() && self.ring.sq_space_remaining() == 0 {
                 match self.ring.submit_nonblocking() {
                     Ok(_) => {}
-                    Err(Errno::EBUSY) => break,
+                    Err(err) if err.kind() == ErrorKind::Busy => break,
                     Err(err) => return Err(err),
                 }
 
@@ -607,7 +618,7 @@ impl<'a> UringReactor<'a> {
                 if self.ring.sq_space_remaining() == 0 {
                     match self.ring.submit_nonblocking() {
                         Ok(_) => {}
-                        Err(Errno::EBUSY) => break,
+                        Err(err) if err.kind() == ErrorKind::Busy => break,
                         Err(err) => return Err(err),
                     }
 
@@ -632,7 +643,7 @@ impl<'a> UringReactor<'a> {
                     // Re-enqueue so the ticket is never lost if `synthetic_cqes` was full.
                     self.disk_sched.on_cqe(Completion::for_key(
                         op.key,
-                        Err(Errno::EAGAIN),
+                        Err(OsError::would_block()),
                         carbyne_io::CompletionFlags::NONE,
                     ));
 
@@ -657,7 +668,7 @@ impl<'a> UringReactor<'a> {
         Ok(pushed)
     }
 
-    fn enter_stage(&mut self, allow_block: bool, park_on_smp: bool) -> Result<(), Errno> {
+    fn enter_stage(&mut self, allow_block: bool, park_on_smp: bool) -> Result<(), OsError> {
         let has_local_work = self.executor.ctx().runnable_tasks() > 0
             || self.executor.has_pending_external_wakers()
             || self.ring.has_pending_cqes_or_overflow()
@@ -668,7 +679,8 @@ impl<'a> UringReactor<'a> {
         if !allow_block || has_local_work {
             if self.ring.needs_kernel_enter() {
                 match self.ring.submit_nonblocking() {
-                    Ok(_) | Err(Errno::EBUSY) => {}
+                    Ok(_) => {}
+                    Err(err) if err.kind() == ErrorKind::Busy => {}
                     Err(err) => return Err(err),
                 }
             }
@@ -689,7 +701,8 @@ impl<'a> UringReactor<'a> {
         {
             if self.ring.needs_kernel_enter() {
                 match self.ring.submit_nonblocking() {
-                    Ok(_) | Err(Errno::EBUSY) => {}
+                    Ok(_) => {}
+                    Err(err) if err.kind() == ErrorKind::Busy => {}
                     Err(err) => return Err(err),
                 }
             }
@@ -705,7 +718,27 @@ impl<'a> UringReactor<'a> {
             }
         } else if let Some(exp) = self.executor.next_timer_expiry() {
             let cur_now = self.clock.now();
-            exp.checked_duration_since(cur_now).or(Some(Duration::ZERO))
+            let target = match self.timer_precision {
+                TimerPrecision::Precise => exp,
+                TimerPrecision::Coalesced { leeway } => {
+                    let q = leeway.as_nanos();
+                    if q > 0 {
+                        let ns = exp.as_nanos();
+                        let rem = ns % q;
+                        let aligned = if rem == 0 {
+                            ns
+                        } else {
+                            ns.saturating_add(q - rem)
+                        };
+                        Instant::from_nanos(aligned)
+                    } else {
+                        exp
+                    }
+                }
+            };
+            target
+                .checked_duration_since(cur_now)
+                .or(Some(Duration::ZERO))
         } else {
             None
         };
@@ -724,7 +757,8 @@ impl<'a> UringReactor<'a> {
         {
             if self.ring.needs_kernel_enter() {
                 match self.ring.submit_nonblocking() {
-                    Ok(_) | Err(Errno::EBUSY) => {}
+                    Ok(_) => {}
+                    Err(err) if err.kind() == ErrorKind::Busy => {}
                     Err(err) => return Err(err),
                 }
             }
@@ -738,7 +772,8 @@ impl<'a> UringReactor<'a> {
         }
 
         match enter_res {
-            Ok(_) | Err(Errno::EBUSY) => Ok(()),
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::Busy => Ok(()),
             Err(err) => Err(err),
         }
     }

@@ -24,6 +24,7 @@
 
 mod arena;
 mod map;
+mod platform;
 mod pool;
 
 use core::cell::{Cell, UnsafeCell};
@@ -38,7 +39,7 @@ use core::sync::atomic::{
     AtomicU16, AtomicU32, AtomicU64, AtomicUsize,
 };
 
-use carbyne_sys::{Errno, Fd, PageFaults, ShardId};
+use carbyne_sys::{OsError, PageFaults, ShardId};
 
 pub use arena::{Arena, Scratch};
 pub use map::{GuardPolicy, HugePagePolicy, MapConfig, MemoryMap, PrefaultPolicy};
@@ -120,8 +121,8 @@ pub enum MapError {
     /// Incompatible configuration options (e.g. guard overflow or sub-hugepage guards on `hugetlbfs`).
     InvalidConfig,
 
-    /// Underlying OS syscall failed with `Errno`.
-    Sys(Errno),
+    /// Underlying OS syscall failed with [`OsError`].
+    Sys(OsError),
 }
 
 impl core::fmt::Display for MapError {
@@ -383,10 +384,6 @@ impl_nonzero_zeroable!(
     NonZeroIsize,
 );
 
-// SAFETY: `Fd` is `#[repr(transparent)]` over `i32` (`0` = `Fd::STDIN`).
-#[allow(unsafe_code)]
-unsafe impl Zeroable for Fd {}
-
 // SAFETY: `PageFaults` is `#[repr(C)]` `{ minor: u64, major: u64 }`.
 #[allow(unsafe_code)]
 unsafe impl Zeroable for PageFaults {}
@@ -394,8 +391,3 @@ unsafe impl Zeroable for PageFaults {}
 // SAFETY: `ShardId` is `#[repr(transparent)]` over `u16` (`0` = `ShardId::ZERO`).
 #[allow(unsafe_code)]
 unsafe impl Zeroable for ShardId {}
-
-// SAFETY: `FutexWord` is `#[repr(transparent)]` over `AtomicU32`, where `0u32` is valid.
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-unsafe impl Zeroable for carbyne_sys::sys::futex::FutexWord {}

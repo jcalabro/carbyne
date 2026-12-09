@@ -99,23 +99,30 @@ fn test_config_and_map_errors(args: &ProcessArgs) -> Result<(), i32> {
         17,
     )?;
 
-    let mut bad_huge = MapConfig::for_args(args);
-    bad_huge.huge_pages = HugePagePolicy::Explicit2Mb;
-    bad_huge.guard = GuardPolicy::Pages(1);
+    #[cfg(target_os = "linux")]
+    {
+        use carbyne_sys::os::linux::HugePageSize;
 
-    check(
-        MemoryMap::with_config(2 * 1024 * 1024, bad_huge).err() == Some(MapError::InvalidConfig),
-        18,
-    )?;
+        let mut bad_huge = MapConfig::for_args(args);
+        bad_huge.guard = GuardPolicy::Pages(1);
 
-    let mut bad_huge_ps = MapConfig::for_page_size(4 * 1024 * 1024);
-    bad_huge_ps.huge_pages = HugePagePolicy::Explicit2Mb;
-    bad_huge_ps.guard = GuardPolicy::None;
+        check(
+            MemoryMap::with_linux_hugetlb(2 * 1024 * 1024, bad_huge, HugePageSize::Explicit2Mb)
+                .err()
+                == Some(MapError::InvalidConfig),
+            18,
+        )?;
 
-    check(
-        MemoryMap::with_config(4 * 1024 * 1024, bad_huge_ps).err() == Some(MapError::InvalidConfig),
-        18,
-    )?;
+        let mut bad_huge_ps = MapConfig::for_page_size(4 * 1024 * 1024);
+        bad_huge_ps.guard = GuardPolicy::None;
+
+        check(
+            MemoryMap::with_linux_hugetlb(4 * 1024 * 1024, bad_huge_ps, HugePageSize::Explicit2Mb)
+                .err()
+                == Some(MapError::InvalidConfig),
+            18,
+        )?;
+    }
 
     // Multiple coexisting maps with GuardPolicy::None and GuardPolicy::Pages(2) + Lazy/PopulateWrite.
     let mut cfg_no_guard = MapConfig::for_args(args);

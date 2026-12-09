@@ -18,7 +18,7 @@ use carbyne_crypto::provider::CryptoProvider;
 use carbyne_io::{IoBuf, IoPool, StreamBuf, TcpConn};
 use carbyne_rand::Rng;
 use carbyne_runtime::ShardCtx;
-use carbyne_sys::Errno;
+use carbyne_sys::OsError;
 use carbyne_time::{Deadline, UnixTimestamp};
 
 use crate::TlsPoolsWith;
@@ -34,7 +34,7 @@ use crate::x509::ServerName;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TlsStreamError {
     Tls(TlsError),
-    Io(Errno),
+    Io(OsError),
     UnexpectedEof,
     PoolExhausted,
     HandshakePoolExhausted,
@@ -48,9 +48,9 @@ impl From<TlsError> for TlsStreamError {
     }
 }
 
-impl From<Errno> for TlsStreamError {
+impl From<OsError> for TlsStreamError {
     #[inline]
-    fn from(e: Errno) -> Self {
+    fn from(e: OsError) -> Self {
         Self::Io(e)
     }
 }
@@ -274,8 +274,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                         {
                             let (res, _buf) = ctx.send_all(&stream.conn, tx_buf, deadline).await;
                             if let Err(send_err) = res {
-                                break 'hs pending_err
-                                    .unwrap_or(TlsStreamError::Io(send_err.errno));
+                                break 'hs pending_err.unwrap_or(TlsStreamError::Io(send_err.err));
                             }
                         }
 
@@ -351,7 +350,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                     {
                         let (res, _buf) = ctx.send_all(&stream.conn, tx_buf, deadline).await;
                         if let Err(send_err) = res {
-                            break 'hs pending_err.unwrap_or(TlsStreamError::Io(send_err.errno));
+                            break 'hs pending_err.unwrap_or(TlsStreamError::Io(send_err.err));
                         }
                     }
 
@@ -414,7 +413,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                 } {
                     let (res, _buf) = ctx.send_all(&stream.conn, tx_buf, deadline).await;
                     if let Err(send_err) = res {
-                        break 'hs pending_err.unwrap_or(TlsStreamError::Io(send_err.errno));
+                        break 'hs pending_err.unwrap_or(TlsStreamError::Io(send_err.err));
                     }
                 }
 
@@ -481,7 +480,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
             } {
                 let (res, _buf) = ctx.send_all(&stream.conn, tx_buf, deadline).await;
                 if let Err(send_err) = res {
-                    break 'hs pending_err.unwrap_or(TlsStreamError::Io(send_err.errno));
+                    break 'hs pending_err.unwrap_or(TlsStreamError::Io(send_err.err));
                 }
             }
 
@@ -560,7 +559,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
     fn consume_hs_rx_client(
         &mut self,
         hs: &mut TlsHandshakeScratchWith<C>,
-        res: Result<usize, Errno>,
+        res: Result<usize, OsError>,
         buf: IoBuf<'_>,
         cfg: &ClientConfig<'_>,
         now: UnixTimestamp,
@@ -589,7 +588,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
     fn consume_hs_rx_server(
         &mut self,
         hs: &mut TlsHandshakeScratchWith<C>,
-        res: Result<usize, Errno>,
+        res: Result<usize, OsError>,
         buf: IoBuf<'_>,
         cfg: &ServerConfigWith<'_, C>,
         now: UnixTimestamp,
@@ -765,7 +764,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         while let Some(buf) = self.prepare_control_buf(io_pool)? {
             let (res, _buf) = ctx.send_all(&self.conn, buf, deadline).await;
             if let Err(err) = res {
-                return Err(TlsStreamError::Io(err.errno));
+                return Err(TlsStreamError::Io(err.err));
             }
         }
 
@@ -831,7 +830,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         while let Some((buf, take)) = self.next_write_or_control_buf(io_pool, data)? {
             let (res, _buf) = ctx.send_all(&self.conn, buf, deadline).await;
             if let Err(err) = res {
-                return Err(TlsStreamError::Io(err.errno));
+                return Err(TlsStreamError::Io(err.err));
             }
 
             data = data.get(take..).unwrap_or(&[]);
@@ -897,7 +896,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
     #[allow(clippy::too_many_lines)]
     fn consume_connected_rx_into_slice(
         &mut self,
-        res: Result<usize, Errno>,
+        res: Result<usize, OsError>,
         mut buf: IoBuf<'_>,
         into_scratch: bool,
         dst: &mut [u8],
@@ -1057,7 +1056,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                         return Err(err);
                     }
 
-                    return Err(TlsStreamError::Io(send_err.errno));
+                    return Err(TlsStreamError::Io(send_err.err));
                 }
             }
 
@@ -1157,7 +1156,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
     #[allow(clippy::too_many_lines)]
     fn consume_connected_rx_into_stream(
         &mut self,
-        res: Result<usize, Errno>,
+        res: Result<usize, OsError>,
         mut buf: IoBuf<'_>,
         into_scratch: bool,
         out: &mut StreamBuf<'_>,
@@ -1321,7 +1320,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                         return Err(err);
                     }
 
-                    return Err(TlsStreamError::Io(send_err.errno));
+                    return Err(TlsStreamError::Io(send_err.err));
                 }
             }
 

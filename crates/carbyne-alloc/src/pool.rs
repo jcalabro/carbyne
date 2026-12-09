@@ -40,7 +40,7 @@ impl PoolFreeList<'_> {
             // SAFETY: `slot_ptr` was uniquely owned by the dropping `Lease`, whose `NonNull`
             // carries no active reference protector. Marks returned slot bytes `Uninit` in Miri.
             unsafe {
-                carbyne_sys::sys::miri_mark_uninit(slot_ptr.as_ptr(), self.slot_size);
+                carbyne_sys::os::mem::miri_mark_uninit(slot_ptr.as_ptr(), self.slot_size);
             }
         }
 
@@ -671,7 +671,7 @@ impl<'a, T> Pool<'a, T> {
                     if self.freelist.slot_size > 0 {
                         // SAFETY: `raw_ptr` was uniquely owned by `lease`.
                         unsafe {
-                            carbyne_sys::sys::miri_mark_uninit(
+                            carbyne_sys::os::mem::miri_mark_uninit(
                                 raw_ptr.as_ptr(),
                                 self.freelist.slot_size,
                             );

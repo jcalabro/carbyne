@@ -134,6 +134,14 @@ impl FutexWord {
 
     #[must_use]
     #[inline]
+    #[allow(unsafe_code)]
+    pub(crate) const fn from_atomic_ref(addr: &AtomicU32) -> &Self {
+        // SAFETY: `FutexWord` is `#[repr(transparent)]` over `AtomicU32`.
+        unsafe { &*(ptr::from_ref(addr).cast::<Self>()) }
+    }
+
+    #[must_use]
+    #[inline]
     pub fn load(&self, order: Ordering) -> u32 {
         self.0.load(order)
     }
@@ -170,10 +178,14 @@ impl FutexWord {
     }
 
     /// Blocks in the kernel if `self == expected` (`FUTEX_WAIT_PRIVATE`), or until `timeout_nanos` elapses.
-    /// Returns `Ok(())` on wakeup, `Err(Errno::EAGAIN)` if `self != expected`, or `Err(Errno::ETIMEDOUT)`.
+    /// Returns `Ok(())` on wakeup, `WouldBlock` if `self != expected`, or `TimedOut`.
     #[inline]
-    pub fn wait_nanos(&self, expected: u32, timeout_nanos: Option<u64>) -> Result<(), Errno> {
-        raw_futex_wait(&self.0, expected, timeout_nanos, true)
+    pub fn wait_nanos(
+        &self,
+        expected: u32,
+        timeout_nanos: Option<u64>,
+    ) -> Result<(), crate::error::OsError> {
+        raw_futex_wait(&self.0, expected, timeout_nanos, true).map_err(crate::error::OsError::from)
     }
 
     /// Blocks using a shared (non-`FUTEX_PRIVATE_FLAG`) futex key.
@@ -187,20 +199,20 @@ impl FutexWord {
         &self,
         expected: u32,
         timeout_nanos: Option<u64>,
-    ) -> Result<(), Errno> {
-        raw_futex_wait(&self.0, expected, timeout_nanos, false)
+    ) -> Result<(), crate::error::OsError> {
+        raw_futex_wait(&self.0, expected, timeout_nanos, false).map_err(crate::error::OsError::from)
     }
 
-    /// Wakes at most `1` thread parked in [`Self::wait`] (`FUTEX_WAKE_PRIVATE`).
+    /// Wakes at most `1` thread parked in [`Self::wait_nanos`] (`FUTEX_WAKE_PRIVATE`).
     #[inline]
-    pub fn wake_one(&self) -> Result<usize, Errno> {
-        raw_futex_wake(&self.0, 1)
+    pub fn wake_one(&self) -> Result<usize, crate::error::OsError> {
+        raw_futex_wake(&self.0, 1).map_err(crate::error::OsError::from)
     }
 
-    /// Wakes all threads parked in [`Self::wait`] (`FUTEX_WAKE_PRIVATE` with `i32::MAX`).
+    /// Wakes all threads parked in [`Self::wait_nanos`] (`FUTEX_WAKE_PRIVATE` with `i32::MAX`).
     #[inline]
-    pub fn wake_all(&self) -> Result<usize, Errno> {
-        raw_futex_wake(&self.0, i32::MAX.cast_unsigned())
+    pub fn wake_all(&self) -> Result<usize, crate::error::OsError> {
+        raw_futex_wake(&self.0, i32::MAX.cast_unsigned()).map_err(crate::error::OsError::from)
     }
 }
 

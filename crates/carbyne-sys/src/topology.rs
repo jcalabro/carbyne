@@ -10,6 +10,13 @@ pub const MAX_SHARDS: usize = 64;
 /// Number of virtual partition slots in [`TopologyMap`]'s `O(1)` lookup ring.
 pub const HASH_RING_SLOTS: usize = 1024;
 
+/// Microarchitectural performance tier of a CPU core on hybrid systems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CoreClass {
+    Performance,
+    Efficiency,
+}
+
 /// Hardware topology and single-thread capacity descriptor for one selected shard core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoreInfo {
@@ -29,6 +36,18 @@ pub struct CoreInfo {
 
     /// `true` for P-cores (`capacity >= 896`), `false` for E-cores / dense efficiency cores.
     pub is_performance_core: bool,
+}
+
+impl CoreInfo {
+    #[must_use]
+    #[inline]
+    pub const fn core_class(self) -> CoreClass {
+        if self.is_performance_core {
+            CoreClass::Performance
+        } else {
+            CoreClass::Efficiency
+        }
+    }
 }
 
 /// Options controlling hardware [`TopologyMap`] discovery.
@@ -314,6 +333,27 @@ impl TopologyMap {
     #[inline]
     pub const fn num_shards(&self) -> u16 {
         self.num_shards
+    }
+
+    /// Number of performance (P) cores discovered in this topology map.
+    #[must_use]
+    #[inline]
+    pub fn performance_cores(&self) -> u16 {
+        let mut count = 0u16;
+        for core in self.cores_slice() {
+            if core.is_performance_core {
+                count = count.saturating_add(1);
+            }
+        }
+
+        count
+    }
+
+    /// Number of efficiency (E) cores discovered in this topology map.
+    #[must_use]
+    #[inline]
+    pub fn efficiency_cores(&self) -> u16 {
+        self.num_shards.saturating_sub(self.performance_cores())
     }
 
     #[must_use]

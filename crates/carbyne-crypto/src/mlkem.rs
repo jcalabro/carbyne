@@ -1375,6 +1375,7 @@ macro_rules! define_mlkem_variant {
             /// FIPS 203 `ML-KEM.Encaps_internal(ek, m)` (for KATs and deterministic testing).
             #[must_use]
             pub fn encapsulate_deterministic(&self, m: &[u8; 32]) -> ($ct_ty, MlKemSharedSecret) {
+                let _dit = crate::dit::DitGuard::enter();
                 let mut ct = [0u8; $ct_len];
                 let ss = mlkem_encaps_internal::<$k>(
                     KemCfg {
@@ -1476,6 +1477,7 @@ macro_rules! define_mlkem_variant {
             /// Generates a keypair from a 64-byte FIPS 203 seed `(d || z)`.
             #[must_use]
             pub fn from_seed(d: &[u8; 32], z: &[u8; 32]) -> (Self, $ek_ty) {
+                let _dit = crate::dit::DitGuard::enter();
                 let mut ek = [0u8; $ek_len];
                 let mut h_ek = [0u8; 32];
                 let mut dk_bytes = SecretBytes::<$dk_len>::zeroed();
@@ -1529,6 +1531,7 @@ macro_rules! define_mlkem_variant {
             /// Decapsulates `ct` in constant time (implicit rejection on tampered ciphertexts).
             #[must_use]
             pub fn decapsulate(&self, ct: &$ct_ty) -> MlKemSharedSecret {
+                let _dit = crate::dit::DitGuard::enter();
                 mlkem_decaps_internal::<$k, $ct_len>(
                     KemCfg {
                         eta1: $eta1,

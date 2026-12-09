@@ -32,8 +32,10 @@ mod linux_only {
     use carbyne_io::{IoPool, IoPoolConfig, bind_udp_socket, open_tcp_socket};
     use carbyne_net::{IpAddr, Ipv4Addr, ResolvConfig, SocketAddr};
     use carbyne_rand::{Rng, Seed};
-    use carbyne_runtime::{ShardConfig, UringReactor, UringReactorConfig};
-    use carbyne_sys::sys::{close_fd, getrandom_fill, openat2_raw, read_fd};
+    use carbyne_runtime::{ShardConfig, TimerPrecision, UringReactor, UringReactorConfig};
+    use carbyne_sys::os::entropy::fill as getrandom_fill;
+    use carbyne_sys::os::fs::{close as close_fd, read as read_fd};
+    use carbyne_sys::os::linux::openat2_raw;
     use carbyne_sys::{ProcessArgs, ShardId, write_stderr_all, write_stdout_all};
     use carbyne_time::{Clock, Duration, OsClock};
     use carbyne_tls::{
@@ -151,7 +153,9 @@ mod linux_only {
             };
 
             &*arena
-                .alloc_val(TlsClientConfig::new(ts).with_alpn(alpn))
+                .alloc_val(
+                    TlsClientConfig::new(carbyne_tls::TrustPolicy::Custom(ts)).with_alpn(alpn),
+                )
                 .unwrap()
         });
 
@@ -179,7 +183,10 @@ mod linux_only {
         let mut reactor = UringReactor::new_in(
             &mut arena,
             OsClock::from_args(args),
-            UringReactorConfig::new(ShardConfig::new(ShardId::ZERO, Seed::from_u64(0x4854_5450))),
+            UringReactorConfig::new(
+                ShardConfig::new(ShardId::ZERO, Seed::from_u64(0x4854_5450)),
+                TimerPrecision::Precise,
+            ),
         )
         .unwrap();
         let ctx = reactor.ctx();
@@ -342,7 +349,10 @@ mod linux_only {
             ts.add_der(ca_der).unwrap_or_else(|_| die("bad CA DER"));
             let ts_ref = &*arena.alloc_val(ts).unwrap();
             &*arena
-                .alloc_val(TlsClientConfig::new(ts_ref).with_alpn(&["http/1.1"]))
+                .alloc_val(
+                    TlsClientConfig::new(carbyne_tls::TrustPolicy::Custom(ts_ref))
+                        .with_alpn(&["http/1.1"]),
+                )
                 .unwrap()
         });
 
@@ -354,7 +364,10 @@ mod linux_only {
         let mut reactor = UringReactor::new_in(
             &mut arena,
             OsClock::from_args(args),
-            UringReactorConfig::new(ShardConfig::new(ShardId::ZERO, Seed::from_u64(0x5753_5F43))),
+            UringReactorConfig::new(
+                ShardConfig::new(ShardId::ZERO, Seed::from_u64(0x5753_5F43)),
+                TimerPrecision::Precise,
+            ),
         )
         .unwrap();
         let ctx = reactor.ctx();

@@ -264,6 +264,7 @@ impl Poly1305 {
         if data.is_empty() {
             return;
         }
+        let _dit = crate::dit::DitGuard::enter();
 
         if self.buf_len > 0 {
             let need = 16 - self.buf_len;
@@ -412,6 +413,7 @@ impl Poly1305 {
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn finalize(mut self) -> [u8; 16] {
+        let _dit = crate::dit::DitGuard::enter();
         if self.buf_len > 0 {
             let mut last = [0u8; 16];
             if let (Some(dst), Some(src)) =

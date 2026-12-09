@@ -2283,10 +2283,16 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
         trust_val.add_der(root_slice).map_err(|_| 767)?;
         let trust: &_ = arena.alloc_val(trust_val).map_err(|_| 768)?;
         let tls_cli_h2: &_ = arena
-            .alloc_val(TlsClientConfig::new(trust).with_alpn(&["h2", "http/1.1"]))
+            .alloc_val(
+                TlsClientConfig::new(carbyne_tls::TrustPolicy::Custom(trust))
+                    .with_alpn(&["h2", "http/1.1"]),
+            )
             .map_err(|_| 769)?;
         let tls_cli_ws: &_ = arena
-            .alloc_val(TlsClientConfig::new(trust).with_alpn(&["http/1.1"]))
+            .alloc_val(
+                TlsClientConfig::new(carbyne_tls::TrustPolicy::Custom(trust))
+                    .with_alpn(&["http/1.1"]),
+            )
             .map_err(|_| 770)?;
 
         // Node 0: Static DNS zone resolving `api.carbyne.internal` -> Node 1 IP!
@@ -2788,7 +2794,9 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
     trust_val.add_der(root_der).map_err(|_| 807)?;
     let trust: &_ = arena.alloc_val(trust_val).map_err(|_| 808)?;
     let tls_cli_cfg: &_ = arena
-        .alloc_val(TlsClientConfig::new(trust).with_alpn(&["http/1.1"]))
+        .alloc_val(
+            TlsClientConfig::new(carbyne_tls::TrustPolicy::Custom(trust)).with_alpn(&["http/1.1"]),
+        )
         .map_err(|_| 812)?;
 
     let ok_a: &_ = arena.alloc_val(Cell::new(false)).map_err(|_| 822)?;
@@ -3022,7 +3030,8 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
                     Ok(v) => v,
                     Err(e) => {
                         let code = match e {
-                            ClientError::Io(en) => 1000 + i32::from(en.as_raw()),
+                            #[allow(clippy::cast_possible_wrap)]
+                            ClientError::Io(en) => 1000 + (en.code() as i32),
                             ClientError::UnexpectedEof => 1200,
                             ClientError::PoolExhausted => 1201,
                             _ => 1299,
@@ -3494,8 +3503,10 @@ fn test_m6_audit_async_ws_h2_and_server_dst(args: &ProcessArgs) -> Result<(), i3
         fn open_tcp(
             &self,
             _version: carbyne_net::IpVersion,
-        ) -> Result<carbyne_io::TcpConn, carbyne_sys::Errno> {
-            self.q.borrow_mut().pop().ok_or(carbyne_sys::Errno::EMFILE)
+        ) -> Result<carbyne_io::TcpConn, carbyne_sys::OsError> {
+            self.q.borrow_mut().pop().ok_or_else(|| {
+                carbyne_sys::OsError::from_carbyne(carbyne_sys::ErrorKind::TooManyOpenFiles)
+            })
         }
     }
 
@@ -3982,17 +3993,19 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
     trust_val.add_der(root_der).map_err(|_| 980)?;
     let trust: &_ = arena.alloc_val(trust_val).map_err(|_| 980)?;
     let tls_cli_h2_pq: &_ = arena
-        .alloc_val(TlsClientConfig::new(trust).with_alpn(&["h2"]))
+        .alloc_val(TlsClientConfig::new(carbyne_tls::TrustPolicy::Custom(trust)).with_alpn(&["h2"]))
         .map_err(|_| 981)?;
     let tls_cli_h2_ec: &_ = arena
         .alloc_val(
-            TlsClientConfig::new(trust)
+            TlsClientConfig::new(carbyne_tls::TrustPolicy::Custom(trust))
                 .with_alpn(&["h2"])
                 .with_sig_algs(&[SignatureScheme::EcdsaSecp256r1Sha256]),
         )
         .map_err(|_| 981)?;
     let tls_cli_h1: &_ = arena
-        .alloc_val(TlsClientConfig::new(trust).with_alpn(&["http/1.1"]))
+        .alloc_val(
+            TlsClientConfig::new(carbyne_tls::TrustPolicy::Custom(trust)).with_alpn(&["http/1.1"]),
+        )
         .map_err(|_| 981)?;
 
     let done_bits: &_ = arena.alloc_val(Cell::new(0u8)).map_err(|_| 982)?;

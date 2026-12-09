@@ -1,0 +1,970 @@
+//! Target-specific runtime modules, OS reactor aliases, and Linux/Darwin extensions.
+//!
+//! All `target_os` / `target_vendor` / `target_arch` gating for `carbyne-runtime` is isolated
+//! inside this module so the rest of the crate remains OS-neutral.
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "thread/mod.rs"]
+pub mod thread;
+
+#[cfg(target_os = "linux")]
+#[path = "sharded.rs"]
+pub mod sharded;
+
+#[cfg(target_os = "linux")]
+#[path = "uring.rs"]
+pub mod uring;
+
+#[cfg(target_os = "linux")]
+#[path = "uring_reactor.rs"]
+pub mod uring_reactor;
+
+#[cfg(target_os = "linux")]
+pub use carbyne_sys::os::linux::{CpuSet, ReusePortSteer, attach_reuseport_cbpf, parse_cpu_list};
+#[cfg(target_os = "linux")]
+pub use sharded::{ShardRuntime, ShardedConfig, ShardedError, ShardedMaps, ShardedRuntime};
+#[cfg(target_os = "linux")]
+pub use uring_reactor::{UringReactor, UringReactorConfig};
+
+/// Active OS completion reactor for the current target (`UringReactor` on Linux;
+/// `KqueueReactor` on Darwin in Milestone 2).
+#[cfg(target_os = "linux")]
+pub type OsReactor<'a> = UringReactor<'a>;
+
+/// Configuration for [`OsReactor`].
+#[cfg(target_os = "linux")]
+pub type OsReactorConfig = UringReactorConfig;
+
+use carbyne_io::RawIoHandle;
+use carbyne_sys::signal::SignalInfo;
+use carbyne_sys::{Fd, OsError};
+use carbyne_time::Deadline;
+
+use crate::ShardCtx;
+use crate::process::ExitStatus;
+
+#[inline]
+#[allow(clippy::cast_possible_wrap, clippy::missing_const_for_fn)]
+pub(crate) fn decode_returned_os_fd(raw_val: u32) -> RawIoHandle {
+    #[cfg(target_os = "linux")]
+    {
+        use carbyne_sys::os::linux::FromRawFd as _;
+        RawIoHandle::OsFd(Fd::from_raw_fd(raw_val as i32))
+    }
+
+    #[cfg(target_vendor = "apple")]
+    {
+        use carbyne_sys::os::darwin::FromRawFd as _;
+        RawIoHandle::OsFd(Fd::from_raw_fd(raw_val as i32))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    {
+        RawIoHandle::unpack_virtual_u32(raw_val)
+    }
+}
+
+// =============================================================================
+// Thread Affinity Extensions (Linux-only; omitted on Darwin/iOS/wasm32)
+// =============================================================================
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlatformThreadAffinity {
+    mask: Option<CpuSet>,
+    strict: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl PlatformThreadAffinity {
+    #[must_use]
+    #[inline]
+    pub(crate) const fn none() -> Self {
+        Self {
+            mask: None,
+            strict: true,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn apply_thread_affinity(affinity: &PlatformThreadAffinity) -> Result<(), OsError> {
+    if let Some(mask) = &affinity.mask
+        && let Err(err) = carbyne_sys::os::linux::set_thread_affinity(mask)
+        && affinity.strict
+    {
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+impl thread::ThreadConfig {
+    /// Pins the worker thread strictly to logical core `cpu_id` via `sched_setaffinity(2)`.
+    #[must_use]
+    #[inline]
+    pub fn pinned(cpu_id: u16) -> Option<Self> {
+        let mask = CpuSet::single(cpu_id)?;
+        Some(Self {
+            affinity: PlatformThreadAffinity {
+                mask: Some(mask),
+                strict: true,
+            },
+        })
+    }
+
+    /// Pins the worker thread to an explicit Linux [`CpuSet`].
+    #[must_use]
+    #[inline]
+    pub const fn with_affinity(mut self, mask: CpuSet, strict: bool) -> Self {
+        self.affinity = PlatformThreadAffinity {
+            mask: Some(mask),
+            strict,
+        };
+        self
+    }
+}
+
+#[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlatformThreadAffinity;
+
+#[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+impl PlatformThreadAffinity {
+    #[must_use]
+    #[inline]
+    pub(crate) const fn none() -> Self {
+        Self
+    }
+}
+
+#[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+#[inline]
+#[allow(clippy::trivially_copy_pass_by_ref, clippy::unnecessary_wraps)]
+pub(crate) const fn apply_thread_affinity(
+    _affinity: &PlatformThreadAffinity,
+) -> Result<(), OsError> {
+    Ok(())
+}
+
+// =============================================================================
+// SMP Remote Wakeup & Linux io_uring Hooks
+// =============================================================================
+
+#[allow(unsafe_code, clippy::missing_const_for_fn)]
+pub(crate) unsafe fn wake_remote_handle(rw: *mut ()) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: Caller guarantees `rw` points to a registered `&RemoteWakeHandle`.
+        let handle = unsafe { &*rw.cast::<uring::RemoteWakeHandle>() };
+        handle.wake().is_ok()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = rw;
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod smp_linux {
+    use core::ptr;
+    use core::sync::atomic::Ordering;
+
+    use carbyne_io::ShardId;
+    use carbyne_sys::Fd;
+    use carbyne_sys::os::linux::{AsRawFd as _, FromRawFd as _};
+
+    use crate::sync::smp::{
+        STATE_SLEEPING, STATE_WAKING, SleepDecision, SmpEndpoint, SmpLocal, SmpMesh,
+    };
+    use crate::uring::{LinuxUring, RemoteWakeHandle};
+
+    impl<'a, M: Send + 'a> SmpMesh<'a, M> {
+        /// Fallback wake invoked when an asynchronous `IORING_OP_MSG_RING` CQE reports an error.
+        pub(crate) fn fallback_wake_peer(&self, dst: ShardId) {
+            if let Some(node) = self.shards.get(dst.as_usize()) {
+                self.force_wake_claimed_node(node);
+            }
+        }
+
+        pub(crate) fn wake_shard_via_ring(&self, dst: ShardId, sender_ring: &mut LinuxUring<'_>) {
+            let Some(node) = self.shards.get(dst.as_usize()) else {
+                return;
+            };
+
+            if node.sleep_state.load(Ordering::SeqCst) != STATE_SLEEPING {
+                return;
+            }
+
+            if node
+                .sleep_state
+                .compare_exchange(
+                    STATE_SLEEPING,
+                    STATE_WAKING,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                return;
+            }
+
+            let _ = node.wakeups_received.fetch_add(1, Ordering::Relaxed);
+
+            let rfd = node.ring_fd.load(Ordering::Acquire);
+            if rfd >= 0 && sender_ring.push_wakeup_msg_ring(Fd::from_raw_fd(rfd), dst.as_u16()) {
+                return;
+            }
+
+            self.force_wake_claimed_node(node);
+        }
+    }
+
+    impl<'a, M: Send + 'a> SmpEndpoint<'_, 'a, M> {
+        /// Registers this shard's `LinuxUring` descriptor and `Sync` `RemoteWakeHandle` so sleeping
+        /// wakeups use `IORING_OP_MSG_RING` or `eventfd`.
+        pub fn bind_uring_wakeup(&self, ring_fd: Fd, remote_wake: &'a RemoteWakeHandle) {
+            if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
+                node.remote_wake.store(
+                    ptr::from_ref(remote_wake).cast::<()>().cast_mut(),
+                    Ordering::Release,
+                );
+                node.ring_fd.store(ring_fd.as_raw_fd(), Ordering::Release);
+            }
+        }
+
+        /// Clears registered `io_uring` wakeup handles prior to ring teardown.
+        pub fn unbind_uring_wakeup(&self) {
+            if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
+                node.ring_fd.store(-1, Ordering::Release);
+                node.remote_wake.store(ptr::null_mut(), Ordering::Release);
+            }
+        }
+    }
+
+    impl<'a, M: Send + 'a> SmpLocal<'_, '_, 'a, M> {
+        /// Stage-4 flush variant staging in-ring `IORING_OP_MSG_RING` SQEs onto `ring` for
+        /// `SLEEPING` peers.
+        #[inline]
+        #[allow(clippy::cast_possible_truncation)]
+        pub fn flush_staged_with_ring(self, ring: &mut LinuxUring<'_>) -> usize {
+            let Some(my_node) = self.mesh.shards.get(self.shard.as_usize()) else {
+                return 0;
+            };
+
+            let mut dirty = my_node.dirty_outbound.replace(0);
+            if dirty == 0 {
+                return 0;
+            }
+
+            let mut committed_msgs = 0usize;
+            while dirty != 0 {
+                let dst_idx = dirty.trailing_zeros() as u16;
+                dirty &= dirty - 1;
+                committed_msgs = committed_msgs.wrapping_add(self.commit_peer_with_wake(
+                    ShardId::new(dst_idx),
+                    |mesh, dst| {
+                        mesh.wake_shard_via_ring(dst, ring);
+                    },
+                ));
+            }
+
+            committed_msgs
+        }
+    }
+
+    /// Stage 2 / Stage 4 / Stage 5 hooks binding an [`SmpEndpoint`] to a [`crate::UringReactor`].
+    pub trait SmpReactorHooks {
+        fn poll_inbound(&self) -> usize;
+        fn flush_outbound(&self, ring: &mut LinuxUring<'_>) -> usize;
+        fn has_pending_work(&self) -> bool;
+        fn is_shutdown(&self) -> bool;
+        fn on_msg_ring_error(&self, dst: ShardId);
+        fn prepare_sleep(&self) -> SleepDecision;
+        fn finish_sleep(&self);
+        fn attach(&self);
+        fn detach(&self);
+    }
+
+    impl<'a, M: Send + 'a> SmpReactorHooks for SmpEndpoint<'_, 'a, M> {
+        #[inline]
+        fn poll_inbound(&self) -> usize {
+            self.local().poll_inbound_waiters()
+        }
+
+        #[inline]
+        fn flush_outbound(&self, ring: &mut LinuxUring<'_>) -> usize {
+            self.local().flush_staged_with_ring(ring)
+        }
+
+        #[inline]
+        fn has_pending_work(&self) -> bool {
+            self.local().has_unflushed_or_inbound()
+        }
+
+        #[inline]
+        fn is_shutdown(&self) -> bool {
+            self.mesh.is_shutdown_requested()
+        }
+
+        #[inline]
+        fn on_msg_ring_error(&self, dst: ShardId) {
+            self.mesh.fallback_wake_peer(dst);
+        }
+
+        #[inline]
+        fn prepare_sleep(&self) -> SleepDecision {
+            self.local().prepare_sleep()
+        }
+
+        #[inline]
+        fn finish_sleep(&self) {
+            self.local().finish_sleep();
+        }
+
+        #[inline]
+        fn attach(&self) {
+            if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
+                node.auto_flush_bound.store(true, Ordering::Release);
+            }
+        }
+
+        #[inline]
+        fn detach(&self) {
+            if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
+                node.auto_flush_bound.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use smp_linux::SmpReactorHooks;
+
+// =============================================================================
+// Signal Decoding & Linux signalfd Extensions
+// =============================================================================
+
+#[inline]
+pub(crate) const fn decode_os_signal_record(
+    raw: &[u8; carbyne_sys::signal::SIGNAL_WIRE_BYTES],
+) -> Option<SignalInfo> {
+    #[cfg(target_os = "linux")]
+    {
+        match carbyne_sys::os::linux::LinuxSignalInfo::decode_raw(raw) {
+            Some(li) => Some(SignalInfo { signal: li.signal }),
+            None => None,
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = raw;
+        None
+    }
+}
+
+#[cfg(all(target_os = "linux", not(feature = "hosted")))]
+pub mod signal_ext {
+    use carbyne_io::RawIoHandle;
+    use carbyne_sys::os::linux::{
+        SigSet, block_signals, current_pid, current_tid, restore_sigmask, send_signal_pid,
+        send_signal_thread, signal_to_linux_signo, signalfd_open_or_update, sigset_from_signal_set,
+    };
+    use carbyne_sys::signal::{SIGNAL_WIRE_BYTES, Signal, SignalInfo};
+    use carbyne_sys::{ErrorKind, OsError};
+
+    use crate::signal::{SignalCap, SignalSet};
+
+    impl SignalCap {
+        /// Masks `mask` on the calling thread (`rt_sigprocmask(SIG_BLOCK)`) and opens a
+        /// non-blocking `O_CLOEXEC` `signalfd`, returning `(SignalCap, previous_sigmask)`.
+        pub fn open_masked(mask: SignalSet) -> Result<(Self, SigSet), OsError> {
+            if mask.is_empty() {
+                return Err(OsError::invalid_input());
+            }
+
+            let raw_mask = sigset_from_signal_set(mask.as_sys_set());
+            let prev = block_signals(raw_mask)?;
+            match signalfd_open_or_update(None, raw_mask) {
+                Ok(fd) => Ok((Self::from_raw(RawIoHandle::OsFd(fd), mask), prev)),
+                Err(err) => {
+                    let _ = restore_sigmask(prev);
+                    Err(err)
+                }
+            }
+        }
+
+        /// Updates the watched [`SignalSet`] on an existing OS `SignalCap`.
+        pub fn reconfigure(&mut self, new_mask: SignalSet) -> Result<(), OsError> {
+            if new_mask.is_empty() {
+                return Err(OsError::invalid_input());
+            }
+
+            let RawIoHandle::OsFd(fd) = self.handle else {
+                return Err(OsError::unsupported());
+            };
+
+            let raw_mask = sigset_from_signal_set(new_mask.as_sys_set());
+            let prev = block_signals(raw_mask)?;
+            if let Err(err) = signalfd_open_or_update(Some(fd), raw_mask) {
+                let _ = restore_sigmask(prev);
+                return Err(err);
+            }
+
+            self.mask = new_mask;
+            Ok(())
+        }
+
+        /// Synchronously drains up to `out.len()` already-pending signals without blocking.
+        pub fn try_recv_batch(&self, out: &mut [SignalInfo]) -> Result<usize, OsError> {
+            if out.is_empty() {
+                return Ok(0);
+            }
+
+            let RawIoHandle::OsFd(fd) = self.handle else {
+                return Err(OsError::unsupported());
+            };
+
+            let mut raw_buf = [0u8; SIGNAL_WIRE_BYTES * 8];
+            let mut total = 0usize;
+            while total < out.len() {
+                let rem_slots = (out.len() - total).min(8);
+                let req_bytes = rem_slots * SIGNAL_WIRE_BYTES;
+                let Some(win) = raw_buf.get_mut(..req_bytes) else {
+                    break;
+                };
+
+                match carbyne_sys::os::fs::read(fd, win) {
+                    Ok(n) if n >= SIGNAL_WIRE_BYTES => {
+                        if let (Some(src), Some(dst)) = (win.get(..n), out.get_mut(total..)) {
+                            let decoded = Self::decode_batch(src, dst);
+                            total += decoded;
+                        }
+
+                        if n < req_bytes {
+                            break;
+                        }
+                    }
+                    Ok(_) => break,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                    Err(err) => return Err(err),
+                }
+            }
+
+            Ok(total)
+        }
+    }
+
+    /// Sends `sig` to the calling thread (`tgkill(getpid(), gettid(), sig)`).
+    #[inline]
+    pub fn send_signal_to_calling_thread(sig: Signal) -> Result<(), OsError> {
+        send_signal_thread(current_pid(), current_tid(), signal_to_linux_signo(sig))
+    }
+
+    /// Sends `sig` to process `pid` (`kill(pid, sig)`).
+    #[inline]
+    pub fn send_signal_to_pid(pid: u32, sig: Signal) -> Result<(), OsError> {
+        send_signal_pid(pid, signal_to_linux_signo(sig))
+    }
+}
+
+#[cfg(not(all(target_os = "linux", not(feature = "hosted"))))]
+pub mod signal_ext {}
+
+// =============================================================================
+// Child Process OS Hooks (Linux pidfd/execveat)
+// =============================================================================
+
+#[inline]
+pub(crate) fn drop_os_child_fd(fd: Fd, already_reaped: bool) {
+    #[cfg(target_os = "linux")]
+    if !already_reaped {
+        let _ = carbyne_sys::os::linux::waitid_pidfd(fd, true);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    let _ = already_reaped;
+
+    let _ = carbyne_sys::os::fs::close(fd);
+}
+
+#[allow(clippy::future_not_send, clippy::unused_async)]
+pub(crate) async fn wait_os_child(
+    fd: Fd,
+    ctx: ShardCtx<'_>,
+    deadline: Option<Deadline>,
+) -> Result<ExitStatus, OsError> {
+    #[cfg(target_os = "linux")]
+    {
+        use carbyne_io::Interest;
+        loop {
+            if let Some(sys_st) = carbyne_sys::os::linux::waitid_pidfd(fd, true)? {
+                return Ok(exit_status_from_sys(sys_st));
+            }
+
+            let _ = ctx
+                .poll_ready(RawIoHandle::OsFd(fd), Interest::READABLE, deadline)
+                .await?;
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, ctx, deadline);
+        Err(OsError::unsupported())
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::cast_sign_loss)]
+const fn exit_status_from_sys(raw: carbyne_sys::process::ChildExitStatus) -> ExitStatus {
+    match raw {
+        carbyne_sys::process::ChildExitStatus::Exited(c) => ExitStatus::Exited(c),
+        carbyne_sys::process::ChildExitStatus::Signaled(s) => {
+            if s > 0
+                && let Some(sig) = carbyne_sys::os::linux::signal_from_linux_signo(s as u32)
+            {
+                ExitStatus::Signaled(sig)
+            } else {
+                ExitStatus::Signaled(crate::signal::Signal::SIGTERM)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod process_linux {
+    use core::future::Future;
+
+    use carbyne_alloc::Arena;
+    use carbyne_io::{IoBuf, RawIoHandle};
+    use carbyne_sys::os::linux::{
+        AsRawFd as _, CStrPtr, RawProcessSpawnSpec, pidfd_send_signal, signal_to_linux_signo,
+        sigset_from_signal_set, spawn_execveat_pidfd, waitid_pidfd,
+    };
+    use carbyne_sys::{ErrorKind, Fd, OsError};
+    use carbyne_time::Deadline;
+
+    use super::exit_status_from_sys;
+    use crate::ShardCtx;
+    use crate::process::{
+        ChildProcess, ExecutableSpec, ExitStatus, PipeReadCap, PipeWriteCap, ProcessCommand,
+        SpawnError, SpawnedChild, StdioSpec, pipe_pair,
+    };
+    use crate::signal::Signal;
+
+    const AT_EMPTY_PATH: u32 = 0x1000;
+    const AT_FDCWD_RAW: i32 = -100;
+
+    type ChildStdioTriplet = (Option<Fd>, Option<Fd>, Option<Fd>);
+
+    impl ProcessCommand<'_> {
+        /// Spawns the child process using `scratch` to stage NUL-terminated `argv`/`envp` pointer
+        /// arrays, waiting synchronously on the 2-byte `O_CLOEXEC` exec-status pipe.
+        pub fn spawn_in(&self, scratch: &mut Arena<'_>) -> Result<SpawnedChild, SpawnError> {
+            let (mut pending, err_rx) = self.launch_with_status_pipe(scratch)?;
+            let mut code_buf = [0u8; 2];
+            let mut got = 0usize;
+
+            while got < 2 {
+                let Some(dst) = code_buf.get_mut(got..) else {
+                    break;
+                };
+
+                match carbyne_sys::os::fs::read(err_rx, dst) {
+                    Ok(0) => break,
+                    Ok(n) => got = got.saturating_add(n),
+                    Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                    Err(err) => {
+                        let _ = carbyne_sys::os::fs::close(err_rx);
+                        let _ = pending.child.send_signal(Signal::SIGKILL);
+                        let _ = pending.child.reap_after_exec_failure_sync();
+                        return Err(SpawnError::Os(err));
+                    }
+                }
+            }
+
+            let _ = carbyne_sys::os::fs::close(err_rx);
+            if got >= 2 {
+                let raw_err = u16::from_le_bytes(code_buf);
+                let _ = pending.child.reap_after_exec_failure_sync();
+                return Err(SpawnError::Os(OsError::from_linux(i32::from(raw_err))));
+            }
+
+            Ok(pending)
+        }
+
+        /// Spawns the child process and reads the 2-byte `O_CLOEXEC` `execveat` status pipe
+        /// asynchronously via `ctx`.
+        #[allow(clippy::future_not_send)]
+        pub fn spawn_async_in<'b>(
+            &self,
+            ctx: ShardCtx<'b>,
+            scratch: &mut Arena<'_>,
+            buf: IoBuf<'b>,
+            deadline: Option<Deadline>,
+        ) -> impl Future<Output = (Result<SpawnedChild, SpawnError>, IoBuf<'b>)> + use<'b> {
+            struct PendingSpawnGuard {
+                pending: Option<SpawnedChild>,
+                err_rx: Option<Fd>,
+            }
+
+            impl Drop for PendingSpawnGuard {
+                fn drop(&mut self) {
+                    if let Some(rx) = self.err_rx.take() {
+                        let _ = carbyne_sys::os::fs::close(rx);
+                    }
+
+                    if let Some(mut p) = self.pending.take() {
+                        let _ = p.child.send_signal(Signal::SIGKILL);
+                        let _ = p.child.reap_after_exec_failure_sync();
+                    }
+                }
+            }
+
+            let launch_res = if buf.capacity() < 2 {
+                Err(SpawnError::Os(OsError::invalid_input()))
+            } else {
+                self.launch_with_status_pipe(scratch)
+                    .map(|(pending, err_rx)| PendingSpawnGuard {
+                        pending: Some(pending),
+                        err_rx: Some(err_rx),
+                    })
+            };
+
+            async move {
+                let mut guard = match launch_res {
+                    Ok(g) => g,
+                    Err(err) => return (Err(err), buf),
+                };
+
+                let Some(rx_fd) = guard.err_rx else {
+                    return (Err(SpawnError::Os(OsError::bad_handle())), buf);
+                };
+
+                let (read_res, out_buf) = ctx
+                    .read_stream(RawIoHandle::OsFd(rx_fd), buf, 2, deadline)
+                    .await;
+                if let Some(rx) = guard.err_rx.take() {
+                    let _ = carbyne_sys::os::fs::close(rx);
+                }
+
+                let Some(mut pending) = guard.pending.take() else {
+                    return (Err(SpawnError::Os(OsError::bad_handle())), out_buf);
+                };
+
+                match read_res {
+                    Ok(0) => (Ok(pending), out_buf),
+                    Ok(n) if n >= 2 => {
+                        let b = out_buf.as_slice();
+                        let raw_err = u16::from_le_bytes([
+                            b.first().copied().unwrap_or(22),
+                            b.get(1).copied().unwrap_or(0),
+                        ]);
+
+                        let _ = pending.child.wait(ctx, None).await;
+                        (
+                            Err(SpawnError::Os(OsError::from_linux(i32::from(raw_err)))),
+                            out_buf,
+                        )
+                    }
+                    Ok(_) => {
+                        let _ = pending.child.send_signal(Signal::SIGKILL);
+                        let _ = pending.child.wait(ctx, None).await;
+                        (Err(SpawnError::Os(OsError::protocol())), out_buf)
+                    }
+                    Err(err) => {
+                        let _ = pending.child.send_signal(Signal::SIGKILL);
+                        let _ = pending.child.wait(ctx, None).await;
+                        (Err(SpawnError::Os(err)), out_buf)
+                    }
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_lines)]
+        fn launch_with_status_pipe(
+            &self,
+            scratch: &mut Arena<'_>,
+        ) -> Result<(SpawnedChild, Fd), SpawnError> {
+            let (exec_dfd, exec_path, exec_flags): (i32, &core::ffi::CStr, u32) =
+                match self.executable {
+                    ExecutableSpec::File(fcap) => {
+                        let RawIoHandle::OsFd(fd) = fcap.raw_handle() else {
+                            return Err(SpawnError::Os(OsError::bad_handle()));
+                        };
+
+                        (fd.as_raw_fd(), c"", AT_EMPTY_PATH)
+                    }
+                    ExecutableSpec::AtDir { dir, path } => {
+                        let RawIoHandle::OsFd(dfd) = dir.raw_handle() else {
+                            return Err(SpawnError::Os(OsError::bad_handle()));
+                        };
+
+                        let c_path = stage_cstr_in(scratch, path)?;
+                        (dfd.as_raw_fd(), c_path, 0)
+                    }
+                    ExecutableSpec::Path(path) => {
+                        let c_path = stage_cstr_in(scratch, path)?;
+                        (AT_FDCWD_RAW, c_path, 0)
+                    }
+                };
+
+            let cwd_fd = match self.current_dir {
+                Some(d) => match d.raw_handle() {
+                    RawIoHandle::OsFd(fd) => Some(fd),
+                    _ => return Err(SpawnError::Os(OsError::bad_handle())),
+                },
+                None => None,
+            };
+
+            let default_argv: &[&[u8]] = &[b"proc"];
+            let use_argv = if self.argv.is_empty() {
+                default_argv
+            } else {
+                self.argv
+            };
+
+            let argv_ptrs = stage_cstr_table_in(scratch, use_argv)?;
+
+            let envp_ptrs: &[CStrPtr<'_>] = if let Some(p_args) = self.inherit_from {
+                let env_count = p_args.envs().len().saturating_add(self.envp.len());
+                let extra_ptrs = if self.envp.is_empty() {
+                    &[][..]
+                } else {
+                    let ep = stage_cstr_table_in(scratch, self.envp)?;
+                    ep.get(..ep.len().saturating_sub(1)).unwrap_or(&[])
+                };
+
+                let ptrs = scratch.alloc_with(env_count + 1, |_| CStrPtr::NULL)?;
+                let mut idx = 0usize;
+                for entry in p_args.envs() {
+                    let entry_bytes = entry.as_bytes();
+                    let entry_key = entry_bytes
+                        .split(|&b| b == b'=')
+                        .next()
+                        .unwrap_or(entry_bytes);
+                    let overridden = self.envp.iter().any(|&ov| {
+                        let ov_key = ov.split(|&b| b == b'=').next().unwrap_or(ov);
+                        ov_key == entry_key
+                    });
+
+                    if overridden {
+                        continue;
+                    }
+
+                    let c = stage_cstr_in(scratch, entry_bytes)?;
+                    if let Some(slot) = ptrs.get_mut(idx) {
+                        *slot = CStrPtr::from_cstr(c);
+                        idx += 1;
+                    }
+                }
+
+                for &ep in extra_ptrs {
+                    if let Some(slot) = ptrs.get_mut(idx) {
+                        *slot = ep;
+                        idx += 1;
+                    }
+                }
+
+                if let Some(term) = ptrs.get_mut(idx) {
+                    *term = CStrPtr::NULL;
+                }
+
+                ptrs.get(..=idx).unwrap_or(&[])
+            } else {
+                stage_cstr_table_in(scratch, self.envp)?
+            };
+
+            let mut dev_null_fd: Option<Fd> = None;
+            let mut parent_stdin: Option<PipeWriteCap> = None;
+            let mut child_stdin_pipe: Option<PipeReadCap> = None;
+            let mut parent_stdout: Option<PipeReadCap> = None;
+            let mut child_stdout_pipe: Option<PipeWriteCap> = None;
+            let mut parent_stderr: Option<PipeReadCap> = None;
+            let mut child_stderr_pipe: Option<PipeWriteCap> = None;
+
+            let setup_res = (|| -> Result<ChildStdioTriplet, OsError> {
+                let need_null = matches!(self.stdin, StdioSpec::Null)
+                    || matches!(self.stdout, StdioSpec::Null)
+                    || matches!(self.stderr, StdioSpec::Null);
+                if need_null {
+                    dev_null_fd = Some(carbyne_sys::os::fs::open_dev_null()?);
+                }
+
+                let in_fd = match self.stdin {
+                    StdioSpec::Inherit => None,
+                    StdioSpec::Null => dev_null_fd,
+                    StdioSpec::Fd(fd) => Some(fd),
+                    StdioSpec::Piped => {
+                        let (r, w) = pipe_pair()?;
+                        let RawIoHandle::OsFd(r_fd) = r.raw_handle() else {
+                            return Err(OsError::bad_handle());
+                        };
+
+                        child_stdin_pipe = Some(r);
+                        parent_stdin = Some(w);
+                        Some(r_fd)
+                    }
+                };
+
+                let out_fd = match self.stdout {
+                    StdioSpec::Inherit => None,
+                    StdioSpec::Null => dev_null_fd,
+                    StdioSpec::Fd(fd) => Some(fd),
+                    StdioSpec::Piped => {
+                        let (r, w) = pipe_pair()?;
+                        let RawIoHandle::OsFd(w_fd) = w.raw_handle() else {
+                            return Err(OsError::bad_handle());
+                        };
+
+                        parent_stdout = Some(r);
+                        child_stdout_pipe = Some(w);
+                        Some(w_fd)
+                    }
+                };
+
+                let err_fd = match self.stderr {
+                    StdioSpec::Inherit => None,
+                    StdioSpec::Null => dev_null_fd,
+                    StdioSpec::Fd(fd) => Some(fd),
+                    StdioSpec::Piped => {
+                        let (r, w) = pipe_pair()?;
+                        let RawIoHandle::OsFd(w_fd) = w.raw_handle() else {
+                            return Err(OsError::bad_handle());
+                        };
+
+                        parent_stderr = Some(r);
+                        child_stderr_pipe = Some(w);
+                        Some(w_fd)
+                    }
+                };
+
+                Ok((in_fd, out_fd, err_fd))
+            })();
+
+            let (stdin_fd, stdout_fd, stderr_fd) = match setup_res {
+                Ok(triple) => triple,
+                Err(err) => {
+                    if let Some(nfd) = dev_null_fd {
+                        let _ = carbyne_sys::os::fs::close(nfd);
+                    }
+
+                    return Err(SpawnError::Os(err));
+                }
+            };
+
+            let raw_spec = RawProcessSpawnSpec {
+                exec_dfd,
+                exec_path,
+                exec_flags,
+                argv_ptrs,
+                envp_ptrs,
+                stdin_fd,
+                stdout_fd,
+                stderr_fd,
+                cwd_fd,
+                child_sigmask: sigset_from_signal_set(self.child_sigmask.as_sys_set()),
+                pdeathsig: self.kill_on_parent_death.map(signal_to_linux_signo),
+            };
+
+            let spawn_res = spawn_execveat_pidfd(&raw_spec);
+
+            drop(child_stdin_pipe);
+            drop(child_stdout_pipe);
+            drop(child_stderr_pipe);
+            if let Some(nfd) = dev_null_fd {
+                let _ = carbyne_sys::os::fs::close(nfd);
+            }
+
+            let (pid, pidfd, err_rx) = spawn_res?;
+            Ok((
+                SpawnedChild {
+                    child: ChildProcess::from_raw(pid, RawIoHandle::OsFd(pidfd)),
+                    stdin: parent_stdin,
+                    stdout: parent_stdout,
+                    stderr: parent_stderr,
+                },
+                err_rx,
+            ))
+        }
+    }
+
+    impl ChildProcess {
+        /// Sends `sig` to this child via `pidfd_send_signal(2)`.
+        pub fn send_signal(&self, sig: Signal) -> Result<(), OsError> {
+            let RawIoHandle::OsFd(fd) = self.pidfd else {
+                return Err(OsError::unsupported());
+            };
+
+            pidfd_send_signal(fd, signal_to_linux_signo(sig))
+        }
+
+        /// Polls non-blockingly (`waitid(P_PIDFD, ..., WNOHANG)`) whether the child has exited.
+        pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, OsError> {
+            if let Some(status) = self.reaped_status {
+                return Ok(Some(status));
+            }
+
+            let RawIoHandle::OsFd(fd) = self.pidfd else {
+                return Err(OsError::unsupported());
+            };
+
+            if let Some(sys_st) = waitid_pidfd(fd, true)? {
+                let status = exit_status_from_sys(sys_st);
+                self.reaped_status = Some(status);
+                Ok(Some(status))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn reap_after_exec_failure_sync(&mut self) -> Result<Option<ExitStatus>, OsError> {
+            let RawIoHandle::OsFd(fd) = self.pidfd else {
+                return Ok(None);
+            };
+
+            let sys_st = waitid_pidfd(fd, false)?;
+            let st = sys_st.map(exit_status_from_sys);
+            self.reaped_status = st;
+            Ok(st)
+        }
+    }
+
+    fn stage_cstr_in<'s>(
+        scratch: &mut Arena<'s>,
+        raw: &[u8],
+    ) -> Result<&'s core::ffi::CStr, SpawnError> {
+        if raw.contains(&0) {
+            return Err(SpawnError::InteriorNul);
+        }
+
+        let buf = scratch.alloc_with(raw.len() + 1, |i| raw.get(i).copied().unwrap_or(0))?;
+        core::ffi::CStr::from_bytes_with_nul(buf).map_err(|_| SpawnError::InteriorNul)
+    }
+
+    fn stage_cstr_table_in<'s>(
+        scratch: &mut Arena<'s>,
+        items: &[&[u8]],
+    ) -> Result<&'s [CStrPtr<'s>], SpawnError> {
+        let staged_slices = scratch.alloc_with(items.len() + 1, |_| CStrPtr::NULL)?;
+        for (idx, &item) in items.iter().enumerate() {
+            let c = stage_cstr_in(scratch, item)?;
+            if let Some(slot) = staged_slices.get_mut(idx) {
+                *slot = CStrPtr::from_cstr(c);
+            }
+        }
+
+        if let Some(last) = staged_slices.last_mut() {
+            *last = CStrPtr::NULL;
+        }
+
+        Ok(staged_slices)
+    }
+}

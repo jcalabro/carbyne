@@ -28,11 +28,11 @@ use carbyne_tls::{
     KeyExchangePolicy, KeySchedule, NamedGroup, OcspCertStatus, OcspResponderCertParams,
     OcspResponseBuilderParams, RecordCipher, RecordError, RevocationPolicy, ServerConfig,
     ServerName, SignatureScheme, TlsConn, TlsError, TlsHandshakeScratch, TlsIdentity, TlsRxScratch,
-    TlsSigningKey, TrafficKeyMaterial, TranscriptHash, TrustStore, VerifyPurpose, X509Error,
-    build_cert_der, build_crl_der, build_ocsp_responder_cert_der, build_ocsp_response_der,
-    canonical_name_hash, compute_finished_verify_data, next_traffic_secret, parse_cert_der,
-    parse_crl_der_in, parse_pem_block, validate_punycode_alabel, verify_cert_chain,
-    verify_finished_data, x509_names_equal,
+    TlsSigningKey, TrafficKeyMaterial, TranscriptHash, TrustPolicy, TrustStore, VerifyPurpose,
+    X509Error, build_cert_der, build_crl_der, build_ocsp_responder_cert_der,
+    build_ocsp_response_der, canonical_name_hash, compute_finished_verify_data,
+    next_traffic_secret, parse_cert_der, parse_crl_der_in, parse_pem_block,
+    validate_punycode_alabel, verify_cert_chain, verify_finished_data, x509_names_equal,
 };
 
 carbyne_sys::entry!(main);
@@ -769,7 +769,7 @@ fn test_sans_io_classical_and_features(arena: &mut Arena<'_>) {
     for &(cp, expected_suite) in suites {
         cli_rx.clear();
         srv_rx.clear();
-        let ccfg = ClientConfig::new(&trust)
+        let ccfg = ClientConfig::new(TrustPolicy::Custom(&trust))
             .with_kex(KeyExchangePolicy::X25519Only)
             .with_ciphers(cp)
             .with_alpn(&["h2", "http/1.1"]);
@@ -830,7 +830,7 @@ fn test_sans_io_classical_and_features(arena: &mut Arena<'_>) {
     // IPv6 IP-SAN (omits SNI per RFC 6066 §3!) + mTLS!
     #[cfg(not(miri))]
     {
-        let ccfg = ClientConfig::new(&trust)
+        let ccfg = ClientConfig::new(TrustPolicy::Custom(&trust))
             .with_kex(KeyExchangePolicy::X25519Only)
             .with_client_identity(&cli_id);
         let scfg = ServerConfig::new(&srv_id)
@@ -859,7 +859,8 @@ fn test_sans_io_classical_and_features(arena: &mut Arena<'_>) {
     // mTLS server rejects unauthenticated client!
     #[cfg(not(miri))]
     {
-        let ccfg = ClientConfig::new(&trust).with_kex(KeyExchangePolicy::X25519Only);
+        let ccfg =
+            ClientConfig::new(TrustPolicy::Custom(&trust)).with_kex(KeyExchangePolicy::X25519Only);
         let scfg = ServerConfig::new(&srv_id)
             .with_kex(KeyExchangePolicy::X25519Only)
             .with_client_auth(&trust);
@@ -885,7 +886,8 @@ fn test_sans_io_classical_and_features(arena: &mut Arena<'_>) {
     #[cfg(not(miri))]
     {
         srv_rx.clear();
-        let ccfg = ClientConfig::new(&trust).with_kex(KeyExchangePolicy::X25519Only);
+        let ccfg =
+            ClientConfig::new(TrustPolicy::Custom(&trust)).with_kex(KeyExchangePolicy::X25519Only);
         let scfg = ServerConfig::new(&srv_id).with_kex(KeyExchangePolicy::X25519Only);
         let sni = ServerName::parse("api.carbyne.internal").expect("sni");
         drive_sans_io_handshake(
@@ -971,7 +973,7 @@ fn test_pq_handshakes_and_hrr(arena: &mut Arena<'_>) {
         let mut trust = TrustStore::new();
         trust.add_der(chain.root()).expect("trust");
         let srv_id = TlsIdentity::new(&[chain.leaf(), chain.inter()], &leaf_k).expect("srv_id");
-        let ccfg = ClientConfig::new(&trust).with_alpn(&["h2", "http/1.1"]);
+        let ccfg = ClientConfig::new(TrustPolicy::Custom(&trust)).with_alpn(&["h2", "http/1.1"]);
         let scfg = ServerConfig::new(&srv_id).with_alpn(&["h2", "http/1.1"]);
         let sni = ServerName::parse("pq.carbyne.internal").expect("sni");
 
@@ -1038,7 +1040,8 @@ fn test_pq_handshakes_and_hrr(arena: &mut Arena<'_>) {
         invariant!(ci_cnsa.used_hello_retry);
 
         // Policy rejection: Client X25519Only vs Server PqOnly -> HandshakeFailure!
-        let ccfg_x = ClientConfig::new(&trust).with_kex(KeyExchangePolicy::X25519Only);
+        let ccfg_x =
+            ClientConfig::new(TrustPolicy::Custom(&trust)).with_kex(KeyExchangePolicy::X25519Only);
         let scfg_pq = ServerConfig::new(&srv_id).with_kex(KeyExchangePolicy::PqOnly);
         let res = drive_sans_io_handshake(
             cli,
@@ -1109,7 +1112,7 @@ fn test_pq_handshakes_and_hrr(arena: &mut Arena<'_>) {
         let mut trust = TrustStore::new();
         trust.add_der(&root_der[..rlen]).expect("trust");
         let srv_id = TlsIdentity::new(&[&leaf_der[..llen]], &leaf_k).expect("srv_id");
-        let ccfg = ClientConfig::cnsa20(&trust);
+        let ccfg = ClientConfig::cnsa20(TrustPolicy::Custom(&trust));
         let scfg = ServerConfig::new(&srv_id)
             .with_kex(KeyExchangePolicy::Cnsa20)
             .with_ciphers(CipherPolicy::Aes256Only);
@@ -1165,7 +1168,8 @@ fn test_pq_handshakes_and_hrr(arena: &mut Arena<'_>) {
         let mut trust = TrustStore::new();
         trust.add_der(&cert_der[..clen]).expect("trust");
         let srv_id = TlsIdentity::new(&[&cert_der[..clen]], &k).expect("srv_id");
-        let ccfg = ClientConfig::new(&trust).with_ciphers(CipherPolicy::ChaCha20Only);
+        let ccfg =
+            ClientConfig::new(TrustPolicy::Custom(&trust)).with_ciphers(CipherPolicy::ChaCha20Only);
         let scfg = ServerConfig::new(&srv_id).with_ciphers(CipherPolicy::ChaCha20Only);
         let sni = ServerName::parse("d44.carbyne.internal").expect("sni");
 
@@ -1545,7 +1549,8 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
         let (cli, cli_hs, cli_rx) = arena.carve_tls_workspace().expect("cli");
         let (srv, srv_hs, srv_rx) = arena.carve_tls_workspace().expect("srv");
         let srv_id = TlsIdentity::new(&[chain.leaf(), chain.inter()], &leaf_k).expect("srv_id");
-        let ccfg = ClientConfig::new(&trust).with_kex(KeyExchangePolicy::X25519Only);
+        let ccfg =
+            ClientConfig::new(TrustPolicy::Custom(&trust)).with_kex(KeyExchangePolicy::X25519Only);
         let scfg = ServerConfig::new(&srv_id).with_kex(KeyExchangePolicy::X25519Only);
         cli.reset_client(cli_hs, &ccfg, &sn_ok, &mut rng)
             .expect("rc");
@@ -1798,7 +1803,7 @@ fn test_fuzz_and_guard_pages(arena: &mut Arena<'_>, page_size: usize) {
         CipherPolicy::Default
     };
 
-    let ccfg = ClientConfig::new(&trust)
+    let ccfg = ClientConfig::new(TrustPolicy::Custom(&trust))
         .with_kex(KeyExchangePolicy::X25519Only)
         .with_ciphers(miri_fast_ciphers);
     let scfg = ServerConfig::new(&srv_id)
@@ -1891,8 +1896,8 @@ mod async_tests {
     use super::{
         ArenaTlsExt, CertBuilderParams, CipherSuite, ClientConfig, KeyExchangePolicy,
         MlDsa65SigningKey, NOT_AFTER, NOT_BEFORE, NamedGroup, Seed, ServerConfig, ServerName,
-        TlsIdentity, TlsSigningKey, TrustStore, UnixTimestamp, build_cert_into, invariant,
-        invariant_eq, now_ts, rng_u64,
+        TlsIdentity, TlsSigningKey, TrustPolicy, TrustStore, UnixTimestamp, build_cert_into,
+        invariant, invariant_eq, now_ts, rng_u64,
     };
     use carbyne_io::StreamBuf;
     use carbyne_sim::{LinkState, SimConfig, SimEngine, SwarmProfile};
@@ -2000,7 +2005,7 @@ mod async_tests {
         let trust: &_ = arena.alloc_val(trust_val).expect("t");
         let ccfg: &_ = arena
             .alloc_val(
-                ClientConfig::new(trust)
+                ClientConfig::new(TrustPolicy::Custom(trust))
                     .with_kex(kex)
                     .with_alpn(&["h2", "http/1.1"]),
             )
@@ -2316,7 +2321,9 @@ mod async_tests {
         let mut trust_val = TrustStore::new();
         trust_val.add_der(root_slice).expect("trust");
         let trust: &_ = arena.alloc_val(trust_val).expect("t");
-        let ccfg: &_ = arena.alloc_val(ClientConfig::new(trust)).expect("ccfg");
+        let ccfg: &_ = arena
+            .alloc_val(ClientConfig::new(TrustPolicy::Custom(trust)))
+            .expect("ccfg");
         let (cli_tls, cli_hs, cli_rx) = arena.carve_tls_workspace().expect("ct");
         let (srv_tls, srv_hs, srv_rx) = arena.carve_tls_workspace().expect("st");
         let trunc_detected: &_ = arena.alloc_val(Cell::new(false)).expect("flag");
@@ -2477,7 +2484,10 @@ mod async_tests {
         trust_val.add_der(root_slice).expect("trust");
         let trust: &_ = arena.alloc_val(trust_val).expect("t");
         let ccfg: &_ = arena
-            .alloc_val(ClientConfig::new(trust).with_kex(KeyExchangePolicy::X25519Only))
+            .alloc_val(
+                ClientConfig::new(TrustPolicy::Custom(trust))
+                    .with_kex(KeyExchangePolicy::X25519Only),
+            )
             .expect("ccfg");
         let sni: &_ = arena
             .alloc_val(ServerName::parse("bp.local").expect("sni"))
@@ -2751,7 +2761,7 @@ mod async_tests {
             .expect("scfg");
         let ccfg: &_ = arena
             .alloc_val(
-                ClientConfig::new(trust)
+                ClientConfig::new(TrustPolicy::Custom(trust))
                     .with_session_cache(cli_cache)
                     .with_session_cache_port(9445),
             )
@@ -3039,7 +3049,7 @@ fTH7bGARBbrmX19Cem5e7oi8Qb0cQ5TVyZmyXIpIOVdE74Sm78E5mZk=\n\
     let sni = ServerName::parse("ecdsa.carbyne.test").expect("sni");
 
     // 2a. PqFirst client (`X25519MLKEM768` initial share) vs `Secp256r1Only` server (HRR -> `secp256r1`) + ECDSA mTLS!
-    let ccfg = ClientConfig::new(&trust)
+    let ccfg = ClientConfig::new(TrustPolicy::Custom(&trust))
         .with_client_identity(&cli_id)
         .with_alpn(&["h2"]);
     let scfg_p256 = ServerConfig::new(&srv_id)
@@ -3098,7 +3108,8 @@ fTH7bGARBbrmX19Cem5e7oi8Qb0cQ5TVyZmyXIpIOVdE74Sm78E5mZk=\n\
     );
 
     let srv384_id = TlsIdentity::new(&[&srv384_der[..s384_len]], &k384_b).expect("srv384 id");
-    let ccfg_384 = ClientConfig::new(&trust).with_kex(KeyExchangePolicy::Secp384r1Only);
+    let ccfg_384 =
+        ClientConfig::new(TrustPolicy::Custom(&trust)).with_kex(KeyExchangePolicy::Secp384r1Only);
     let scfg_384 = ServerConfig::new(&srv384_id).with_kex(KeyExchangePolicy::Secp384r1Only);
     drive_sans_io_handshake(
         cli,
@@ -3202,7 +3213,7 @@ fn test_psk_resumption_and_stek_rotation(arena: &mut Arena<'_>, sub_part: u8) {
     if sub_part == 0 || sub_part == 1 {
         for &(cpol, target_name, chunk_sz) in psk_matrix {
             cache.borrow_mut().clear();
-            let ccfg = ClientConfig::new(&trust)
+            let ccfg = ClientConfig::new(TrustPolicy::Custom(&trust))
                 .with_kex(kex_default)
                 .with_ciphers(cpol)
                 .with_alpn(&["h2", "http/1.1"])
@@ -3280,7 +3291,7 @@ fn test_psk_resumption_and_stek_rotation(arena: &mut Arena<'_>, sub_part: u8) {
         //    recomputed PSK binder over `message_hash(CH1) || HRR || Truncated(CH2)`).
         if !cfg!(miri) {
             cache.borrow_mut().clear();
-            let ccfg_pq = ClientConfig::new(&trust)
+            let ccfg_pq = ClientConfig::new(TrustPolicy::Custom(&trust))
                 .with_kex(KeyExchangePolicy::PqFirst)
                 .with_ciphers(CipherPolicy::Aes256Only)
                 .with_session_cache(&cache);
@@ -3331,7 +3342,7 @@ fn test_psk_resumption_and_stek_rotation(arena: &mut Arena<'_>, sub_part: u8) {
         //  - 3b: `pre_shared_key` NOT the final extension -> fatal `AlertDescription::IllegalParameter` (47)
         //  - 3c: `psk_ke` (0x00) without `psk_dhe_ke` (0x01) -> server omits `PRE_SHARED_KEY`
         cache.borrow_mut().clear();
-        let ccfg = ClientConfig::new(&trust)
+        let ccfg = ClientConfig::new(TrustPolicy::Custom(&trust))
             .with_kex(KeyExchangePolicy::X25519Only)
             .with_ciphers(CipherPolicy::ChaCha20Only)
             .with_session_cache(&cache);
@@ -3427,7 +3438,7 @@ fn test_psk_resumption_and_stek_rotation(arena: &mut Arena<'_>, sub_part: u8) {
         // 3d & 3f. Single-use client ticket pop semantics + cross-SNI ticket reuse rejection.
         let rot_ring = RefCell::new(TicketKeyRing::with_intervals(t0, &mut rng, 3600, 7200));
         cache.borrow_mut().clear();
-        let ccfg = ClientConfig::new(&trust)
+        let ccfg = ClientConfig::new(TrustPolicy::Custom(&trust))
             .with_kex(KeyExchangePolicy::X25519Only)
             .with_ciphers(miri_fast_ciphers)
             .with_session_cache(&cache);
@@ -3514,7 +3525,7 @@ fn test_psk_resumption_and_stek_rotation(arena: &mut Arena<'_>, sub_part: u8) {
         //     rotates out epoch-0 STEK so server omits `PRE_SHARED_KEY` and falls back cleanly!
         let rot_ring = RefCell::new(TicketKeyRing::with_intervals(t0, &mut rng, 1800, 7200));
         cache.borrow_mut().clear();
-        let ccfg = ClientConfig::new(&trust)
+        let ccfg = ClientConfig::new(TrustPolicy::Custom(&trust))
             .with_kex(KeyExchangePolicy::X25519Only)
             .with_ciphers(miri_fast_ciphers)
             .with_session_cache(&cache);
@@ -3779,7 +3790,7 @@ fn test_custom_crypto_provider_and_signer(page_size: usize) {
         .expect("cli ws");
     let (srv, srv_hs, _) = arena.carve_tls_workspace().expect("srv ws");
 
-    let ccfg = ClientConfig::new(&roots);
+    let ccfg = ClientConfig::new(TrustPolicy::Custom(&roots));
     let ticket_ring = core::cell::RefCell::new(TicketKeyRing::new(now, &mut rng));
     let scfg = ServerConfig::new(&identity).with_ticket_keys(&ticket_ring);
 
@@ -3953,7 +3964,7 @@ fn test_c10k_arena_memory_density(page_size: usize) {
         CipherPolicy::Default
     };
 
-    let ccfg = ClientConfig::new(&trust)
+    let ccfg = ClientConfig::new(TrustPolicy::Custom(&trust))
         .with_kex(KeyExchangePolicy::X25519Only)
         .with_ciphers(miri_fast_ciphers);
     let scfg = ServerConfig::new(&srv_id)
@@ -4376,7 +4387,8 @@ fn test_sni_virtual_hosting_and_dual_identities(arena: &mut Arena<'_>) {
 
     // A) PQ client connecting to `foo.example.test` negotiates `ML-DSA-65`.
     let foo_sn = ServerName::parse("foo.example.test").expect("sn");
-    let ccfg_pq = ClientConfig::new(&trust).with_kex(KeyExchangePolicy::X25519Only);
+    let ccfg_pq =
+        ClientConfig::new(TrustPolicy::Custom(&trust)).with_kex(KeyExchangePolicy::X25519Only);
     drive_sans_io_handshake(
         cli, cli_hs, srv, srv_hs, &ccfg_pq, &scfg, &foo_sn, t0, &mut rng, 4096,
     )
@@ -4394,7 +4406,7 @@ fn test_sni_virtual_hosting_and_dual_identities(arena: &mut Arena<'_>) {
 
     // B) Classical-only client (`ECDSA-P256` + `RSA-PSS`) connecting to `foo.example.test`
     //    automatically negotiates `ECDSA-P256` on the exact same `ServerConfig`!
-    let ccfg_classical = ClientConfig::new(&trust)
+    let ccfg_classical = ClientConfig::new(TrustPolicy::Custom(&trust))
         .with_kex(KeyExchangePolicy::X25519Only)
         .with_sig_algs(&[
             SignatureScheme::EcdsaSecp256r1Sha256,
@@ -4481,7 +4493,7 @@ fn test_sni_virtual_hosting_and_dual_identities(arena: &mut Arena<'_>) {
     invariant!(!scfg.authorize_http_authority(srv, &other_bar_sn, "other.bar.example.test"));
     invariant!(!scfg.authorize_http_authority(srv, &foo_sn, "foo.example.test"));
 
-    let ccfg_p384 = ClientConfig::new(&trust)
+    let ccfg_p384 = ClientConfig::new(TrustPolicy::Custom(&trust))
         .with_kex(KeyExchangePolicy::X25519Only)
         .with_sig_algs(&[SignatureScheme::EcdsaSecp384r1Sha384])
         .with_cert_sig_algs(Some(&[
@@ -5321,7 +5333,7 @@ fn test_ocsp_stapling_and_crl_revocation(sub_part: u8, page_size: usize) {
         CipherPolicy::Default
     };
 
-    let ccfg_optional = ClientConfig::new(&trust)
+    let ccfg_optional = ClientConfig::new(TrustPolicy::Custom(&trust))
         .with_kex(KeyExchangePolicy::X25519Only)
         .with_ciphers(miri_fast_ciphers);
     let unstapled_id = TlsIdentity::new(&[leaf_der, inter_der], &leaf_sk).expect("unstapled");
@@ -5363,7 +5375,7 @@ fn test_ocsp_stapling_and_crl_revocation(sub_part: u8, page_size: usize) {
             let scfg = ServerConfig::new(&srv_id)
                 .with_kex(KeyExchangePolicy::X25519Only)
                 .with_ciphers(miri_fast_ciphers);
-            let ccfg = ClientConfig::new(&trust)
+            let ccfg = ClientConfig::new(TrustPolicy::Custom(&trust))
                 .with_kex(KeyExchangePolicy::X25519Only)
                 .with_ciphers(miri_fast_ciphers)
                 .with_revocation_policy(RevocationPolicy::RequireValidOcspStaple);
@@ -5422,7 +5434,7 @@ fn test_ocsp_stapling_and_crl_revocation(sub_part: u8, page_size: usize) {
             let scfg = ServerConfig::new(&srv_id)
                 .with_kex(KeyExchangePolicy::X25519Only)
                 .with_ciphers(miri_fast_ciphers);
-            let ccfg = ClientConfig::new(&trust)
+            let ccfg = ClientConfig::new(TrustPolicy::Custom(&trust))
                 .with_kex(KeyExchangePolicy::X25519Only)
                 .with_ciphers(miri_fast_ciphers)
                 .with_revocation_policy(RevocationPolicy::RequireValidOcspStaple);
@@ -5612,7 +5624,7 @@ fn test_ocsp_stapling_and_crl_revocation(sub_part: u8, page_size: usize) {
             invariant!(!cli.handshake_info().expect("info").ocsp_stapled_verified);
         }
 
-        let ccfg_require = ClientConfig::new(&trust)
+        let ccfg_require = ClientConfig::new(TrustPolicy::Custom(&trust))
             .with_kex(KeyExchangePolicy::X25519Only)
             .with_ciphers(miri_fast_ciphers)
             .with_revocation_policy(RevocationPolicy::RequireValidOcspStaple);
@@ -5662,7 +5674,7 @@ fn test_ocsp_stapling_and_crl_revocation(sub_part: u8, page_size: usize) {
         invariant!(crl_set.is_der_revoked(leaf_der).expect("revoked"));
         invariant!(!crl_set.is_der_revoked(other_leaf_der).expect("not revoked"));
 
-        let ccfg_crl = ClientConfig::new(&trust)
+        let ccfg_crl = ClientConfig::new(TrustPolicy::Custom(&trust))
             .with_kex(KeyExchangePolicy::X25519Only)
             .with_ciphers(miri_fast_ciphers)
             .with_revocation_policy(RevocationPolicy::EnforceCrl(&crl_set));
@@ -5760,7 +5772,7 @@ fn test_ocsp_stapling_and_crl_revocation(sub_part: u8, page_size: usize) {
         )
         .expect("parse root crl");
 
-        let ccfg_root_crl = ClientConfig::new(&trust)
+        let ccfg_root_crl = ClientConfig::new(TrustPolicy::Custom(&trust))
             .with_kex(KeyExchangePolicy::X25519Only)
             .with_ciphers(miri_fast_ciphers)
             .with_revocation_policy(RevocationPolicy::EnforceCrl(&root_crl));
@@ -5781,7 +5793,7 @@ fn test_ocsp_stapling_and_crl_revocation(sub_part: u8, page_size: usize) {
         );
 
         let cli_id = TlsIdentity::new(&[cli_der], &cli_sk).expect("cli id");
-        let ccfg_mtls = ClientConfig::new(&trust)
+        let ccfg_mtls = ClientConfig::new(TrustPolicy::Custom(&trust))
             .with_kex(KeyExchangePolicy::X25519Only)
             .with_ciphers(miri_fast_ciphers)
             .with_client_identity(&cli_id);
@@ -6009,7 +6021,7 @@ fn test_rfc8879_compressed_certificates_and_zip_bombs(page_size: usize) {
     let scfg_base = ServerConfig::new(&srv_id)
         .with_kex(KeyExchangePolicy::X25519Only)
         .with_client_auth(&trust);
-    let ccfg_nocomp = ClientConfig::new(&trust)
+    let ccfg_nocomp = ClientConfig::new(TrustPolicy::Custom(&trust))
         .with_kex(KeyExchangePolicy::X25519Only)
         .with_client_identity(&cli_id)
         .without_cert_compression();
@@ -6030,7 +6042,7 @@ fn test_rfc8879_compressed_certificates_and_zip_bombs(page_size: usize) {
         CertificateCompressionAlgorithm::Zlib,
     ] {
         let alg_slice = [alg];
-        let ccfg_c = ClientConfig::new(&trust)
+        let ccfg_c = ClientConfig::new(TrustPolicy::Custom(&trust))
             .with_kex(KeyExchangePolicy::X25519Only)
             .with_client_identity(&cli_id)
             .with_cert_compression(&alg_slice)
@@ -6194,7 +6206,7 @@ fn test_rfc8879_compressed_certificates_and_zip_bombs(page_size: usize) {
 
     // (a) 64-byte payload claiming `uncompressed_length = 16 MiB - 256` (`0xFF_FF00`) ->
     //     rejected immediately with `BadCertificate` (42) in O(1) before touching decompression!
-    let ccfg_both = ClientConfig::new(&trust)
+    let ccfg_both = ClientConfig::new(TrustPolicy::Custom(&trust))
         .with_kex(KeyExchangePolicy::X25519Only)
         .without_psk();
     let (res_16m, _dt_16m) = inject_crafted_compressed_cert(
@@ -6285,7 +6297,7 @@ fn test_rfc8879_compressed_certificates_and_zip_bombs(page_size: usize) {
 
     // (c) Unadvertised algorithm (`Zlib` sent when client only advertised `[Zstd]`) -> `IllegalParameter` (47)!
     let zstd_only = [CertificateCompressionAlgorithm::Zstd];
-    let ccfg_zstd_only = ClientConfig::new(&trust)
+    let ccfg_zstd_only = ClientConfig::new(TrustPolicy::Custom(&trust))
         .with_kex(KeyExchangePolicy::X25519Only)
         .without_psk()
         .with_cert_compression(&zstd_only);
@@ -6306,7 +6318,7 @@ fn test_rfc8879_compressed_certificates_and_zip_bombs(page_size: usize) {
     );
 
     // (d) Unsolicited `CompressedCertificate` when client disabled `compress_certificate` -> `UnexpectedMessage` (10)!
-    let ccfg_disabled = ClientConfig::new(&trust)
+    let ccfg_disabled = ClientConfig::new(TrustPolicy::Custom(&trust))
         .with_kex(KeyExchangePolicy::X25519Only)
         .without_psk()
         .without_cert_compression();
@@ -6441,7 +6453,7 @@ fn test_task7_fuzzer_regressions(page_size: usize) {
         CipherPolicy::Default
     };
 
-    let ccfg = ClientConfig::new(&trust)
+    let ccfg = ClientConfig::new(TrustPolicy::Custom(&trust))
         .with_kex(KeyExchangePolicy::X25519Only)
         .with_ciphers(miri_fast_ciphers);
     let scfg = ServerConfig::new(&srv_id)

@@ -16,7 +16,7 @@ use carbyne_storage::{
     checkpoint_total_bytes, decode_checkpoint_header, decode_sector, encode_checkpoint_into,
     encode_sector, is_valid_later_sector, verify_checkpoint_bytes,
 };
-use carbyne_sys::{Errno, ProcessArgs};
+use carbyne_sys::{ErrorKind, ProcessArgs};
 
 fn fail(code: i32, msg: &[u8]) -> ! {
     let _ = carbyne_sys::write_stderr_all(b"storage_suite FAIL: ");
@@ -256,17 +256,18 @@ fn verify_checkpoint_codec_exhaustive() {
         }
     }
 
-    // Error -> Errno mapping check.
-    if StorageError::PayloadTooLarge.to_errno() != Errno::EINVAL
-        || StorageError::BufferTooSmall.to_errno() != Errno::ENOMEM
+    // Error -> OsError mapping check.
+    if StorageError::PayloadTooLarge.to_os_error().kind() != ErrorKind::InvalidInput
+        || StorageError::BufferTooSmall.to_os_error().kind() != ErrorKind::OutOfMemory
         || (StorageError::MidLogCorruption {
             offset: 0,
             expected_lsn: 1,
         })
-        .to_errno()
-            != Errno::EIO
+        .to_os_error()
+        .kind()
+            != ErrorKind::Io
     {
-        fail(40, b"StorageError::to_errno mismatch");
+        fail(40, b"StorageError::to_os_error mismatch");
     }
 }
 

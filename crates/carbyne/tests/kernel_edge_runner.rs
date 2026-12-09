@@ -25,8 +25,9 @@ mod linux_only {
     use carbyne::net::{
         IpAddr, Ipv4Addr, Ipv6Addr, SockAddrStorage, SocketAddr, SocketAddrV4, SocketAddrV6,
     };
-    use carbyne::path::{DirFd, FilePath, OpenHow, ResolveFlags};
-    use carbyne::{AuxKey, Errno, ProcessArgs};
+    use carbyne::os::linux::{AuxKey, aux_value};
+    use carbyne::path::{FilePath, OpenHow, ResolveFlags};
+    use carbyne::{ErrorKind, ProcessArgs};
     use core::cell::UnsafeCell;
     use core::ptr;
     use core::sync::atomic::{AtomicBool, Ordering};
@@ -653,66 +654,65 @@ mod linux_only {
             .with_resolve(ResolveFlags::NONE)
             .map_err(|_| 83)?;
         let root_path = FilePath::from_cstr(c"/");
-        let root_fd = carbyne::sys::openat2_raw(
-            DirFd::AT_FDCWD.as_raw(),
+        let root_fd = carbyne::os::fs::open_at(
+            None,
             root_path.as_cstr(),
-            root_how.flags(),
-            root_how.mode(),
-            root_how.resolve(),
+            root_how.open_flags().to_os(),
+            root_how.resolve_flags().to_os(),
+            root_how.file_mode().bits(),
         )
         .map_err(|_| 84)?;
-        let root_dir = DirFd::from_fd(root_fd);
 
         let beneath_how = OpenHow::open_dir();
         let cur_path = FilePath::from_cstr(c".");
-        let Ok(cur_fd) = carbyne::sys::openat2_raw(
-            root_dir.as_raw(),
+        let Ok(cur_fd) = carbyne::os::fs::open_at(
+            Some(root_fd),
             cur_path.as_cstr(),
-            beneath_how.flags(),
-            beneath_how.mode(),
-            beneath_how.resolve(),
+            beneath_how.open_flags().to_os(),
+            beneath_how.resolve_flags().to_os(),
+            beneath_how.file_mode().bits(),
         ) else {
-            let _ = carbyne::sys::close_fd(root_fd);
+            let _ = carbyne::os::fs::close(root_fd);
             return Err(85);
         };
 
-        let _ = carbyne::sys::close_fd(cur_fd);
+        let _ = carbyne::os::fs::close(cur_fd);
 
-        // Escape attempts (`".."` and `"/."`) under `RESOLVE_BENEATH` must fail with `EXDEV`.
+        // Escape attempts (`".."` and `"/."`) under `RESOLVE_BENEATH` must fail with `NotCapable`.
         for escape in [FilePath::from_cstr(c".."), FilePath::from_cstr(c"/.")] {
-            let esc_res = carbyne::sys::openat2_raw(
-                root_dir.as_raw(),
+            let esc_res = carbyne::os::fs::open_at(
+                Some(root_fd),
                 escape.as_cstr(),
-                beneath_how.flags(),
-                beneath_how.mode(),
-                beneath_how.resolve(),
+                beneath_how.open_flags().to_os(),
+                beneath_how.resolve_flags().to_os(),
+                beneath_how.file_mode().bits(),
             );
 
-            if esc_res != Err(Errno::EXDEV) {
+            if !esc_res.is_err_and(|e| e.kind() == ErrorKind::NotCapable) {
                 if let Ok(fd) = esc_res {
-                    let _ = carbyne::sys::close_fd(fd);
+                    let _ = carbyne::os::fs::close(fd);
                 }
 
-                let _ = carbyne::sys::close_fd(root_fd);
+                let _ = carbyne::os::fs::close(root_fd);
                 return Err(86);
             }
         }
 
-        let _ = carbyne::sys::close_fd(root_fd);
+        let _ = carbyne::os::fs::close(root_fd);
         Ok(())
     }
 
     /// Verifies `SockAddrStorage` against live `socket` + `bind` + `getsockname` for IPv4 and IPv6.
     fn test_sockaddr_kernel_abi() -> Result<(), i32> {
         // Live AF_INET (`2`) UDP (`2`) bind(`0.0.0.0:0`) + `getsockname` ABI check.
-        match carbyne::sys::socket_raw(2, 2 | 0o200_0000, 0) {
+        match carbyne::os::linux::socket_raw(2, 2 | 0o200_0000, 0) {
             Ok(s4) => {
                 let (st4, len4) =
                     SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).to_storage();
-                let b4 = carbyne::sys::bind_raw(s4, &st4.as_bytes()[..len4 as usize]);
+                let b4 = carbyne::os::linux::bind_raw(s4, &st4.as_bytes()[..len4 as usize]);
                 let mut out4 = SockAddrStorage::zeroed();
-                let g4 = carbyne::sys::getsockname_raw(s4, out4.as_mut_bytes());
-                let _ = carbyne::sys::close_fd(s4);
+                let g4 = carbyne::os::linux::getsockname_raw(s4, out4.as_mut_bytes());
+                let _ = carbyne::os::fs::close(s4);
                 if b4.is_err() {
                     return Err(87);
                 }
@@ -723,19 +723,23 @@ mod linux_only {
                     return Err(88);
                 }
             }
-            Err(Errno::EAFNOSUPPORT | Errno::EACCES) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::Unsupported | ErrorKind::PermissionDenied
+                ) => {}
             Err(_) => return Err(87),
         }
 
         // Live AF_INET6 (`10`) UDP (`2`) bind(`[::]:0`) + `getsockname` ABI check.
-        match carbyne::sys::socket_raw(10, 2 | 0o200_0000, 0) {
+        match carbyne::os::linux::socket_raw(10, 2 | 0o200_0000, 0) {
             Ok(s6) => {
                 let (st6, len6) =
                     SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)).to_storage();
-                let b6 = carbyne::sys::bind_raw(s6, &st6.as_bytes()[..len6 as usize]);
+                let b6 = carbyne::os::linux::bind_raw(s6, &st6.as_bytes()[..len6 as usize]);
                 let mut out6 = SockAddrStorage::zeroed();
-                let g6 = carbyne::sys::getsockname_raw(s6, out6.as_mut_bytes());
-                let _ = carbyne::sys::close_fd(s6);
+                let g6 = carbyne::os::linux::getsockname_raw(s6, out6.as_mut_bytes());
+                let _ = carbyne::os::fs::close(s6);
                 if b6.is_err() {
                     return Err(89);
                 }
@@ -746,7 +750,11 @@ mod linux_only {
                     return Err(90);
                 }
             }
-            Err(Errno::EAFNOSUPPORT | Errno::EACCES) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::Unsupported | ErrorKind::PermissionDenied
+                ) => {}
             Err(_) => return Err(89),
         }
 
@@ -802,7 +810,7 @@ mod linux_only {
             if mode == b"argc_zero" {
                 if args.argc() <= 1
                     && args.page_size() >= 4096
-                    && args.aux_value(AuxKey::ENTRY).is_some()
+                    && aux_value(&args.start_info(), AuxKey::ENTRY).is_some()
                 {
                     return 55;
                 }

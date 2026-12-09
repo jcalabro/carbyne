@@ -69,11 +69,19 @@ jobs:
         run: nix develop --no-write-lock-file --command just check-cross
 
   crypto:
-    name: Crypto (5-gate audit)
-    runs-on: ubuntu-24.04
+    name: Crypto (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64-linux (5-gate dual-ISA)
+            runner: ubuntu-24.04
+          - name: aarch64-darwin (4-gate + FEAT_DIT)
+            runner: macos-15
 
     steps:
       - name: Checkout
@@ -86,9 +94,9 @@ jobs:
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
-            sandbox = true
+            ${{ runner.os == 'Linux' && 'sandbox = true' || '' }}
 
-      - name: Run 5-gate cryptography audit
+      - name: Run cryptography audit
         run: nix develop --no-write-lock-file .#crypto --command just verify-crypto
 
   miri:

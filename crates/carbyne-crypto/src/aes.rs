@@ -1764,6 +1764,7 @@ impl Aes256 {
     /// Expands a 256-bit AES key with an explicit [`CpuFeatures`] mask.
     #[must_use]
     pub fn with_features(key: &[u8; 32], features: CpuFeatures) -> Self {
+        let _dit = crate::dit::DitGuard::enter();
         let features = features.intersection(CpuFeatures::cached());
         let rks = expand_aes256_keys(key);
         Self { rks, features }
@@ -1778,6 +1779,7 @@ impl Aes256 {
     #[must_use]
     #[inline]
     pub fn encrypt_block(&self, block: [u8; 16]) -> [u8; 16] {
+        let _dit = crate::dit::DitGuard::enter();
         #[cfg(all(not(miri), target_arch = "x86_64"))]
         if self.features.contains(CpuFeatures::X86_AES) {
             // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
@@ -1802,6 +1804,7 @@ impl Aes256 {
 
     /// Encrypts a batch of 16-byte blocks in-place.
     pub fn encrypt_blocks_in_place(&self, blocks: &mut [[u8; 16]]) {
+        let _dit = crate::dit::DitGuard::enter();
         if has_hw_aes(self.features) {
             for blk in blocks {
                 *blk = self.encrypt_block(*blk);
@@ -1843,6 +1846,7 @@ impl Aes256 {
         if buf.is_empty() {
             return;
         }
+        let _dit = crate::dit::DitGuard::enter();
 
         #[cfg(all(not(miri), target_arch = "x86_64"))]
         if buf.len() >= 256 && self.features.contains(AVX512_VAES) {
@@ -2030,6 +2034,7 @@ impl Aes128 {
     /// Expands a 128-bit AES key with an explicit [`CpuFeatures`] mask.
     #[must_use]
     pub fn with_features(key: &[u8; 16], features: CpuFeatures) -> Self {
+        let _dit = crate::dit::DitGuard::enter();
         let features = features.intersection(CpuFeatures::cached());
         let rks = expand_aes128_keys(key);
         Self { rks, features }
@@ -2044,6 +2049,7 @@ impl Aes128 {
     #[must_use]
     #[inline]
     pub fn encrypt_block(&self, block: [u8; 16]) -> [u8; 16] {
+        let _dit = crate::dit::DitGuard::enter();
         #[cfg(all(not(miri), target_arch = "x86_64"))]
         if self.features.contains(CpuFeatures::X86_AES) {
             // SAFETY: `self.features` is intersected with `CpuFeatures::cached()`.
@@ -2068,6 +2074,7 @@ impl Aes128 {
 
     /// Encrypts a batch of 16-byte blocks in-place.
     pub fn encrypt_blocks_in_place(&self, blocks: &mut [[u8; 16]]) {
+        let _dit = crate::dit::DitGuard::enter();
         if has_hw_aes(self.features) {
             for blk in blocks {
                 *blk = self.encrypt_block(*blk);
@@ -2109,6 +2116,7 @@ impl Aes128 {
         if buf.is_empty() {
             return;
         }
+        let _dit = crate::dit::DitGuard::enter();
 
         #[cfg(all(not(miri), target_arch = "x86_64"))]
         if buf.len() >= 256 && self.features.contains(AVX512_VAES) {

@@ -112,8 +112,8 @@ fn write_json_field_value(val: FieldValue<'_>, buf: &mut ByteBuf<'_>) -> Result<
             let _ = buf.put_dec_u64(d.as_nanos())?;
             Ok(())
         }
-        FieldValue::Errno(e) => {
-            let _ = buf.put_dec_i64(i64::from(e.as_raw()))?;
+        FieldValue::OsError(e) => {
+            let _ = buf.put_dec_u64(u64::from(e.code()))?;
             Ok(())
         }
     }
@@ -241,8 +241,8 @@ fn write_console_value(val: FieldValue<'_>, buf: &mut ByteBuf<'_>) -> Result<(),
             let _ = buf.put_slice(b"ns")?;
             Ok(())
         }
-        FieldValue::Errno(e) => {
-            let _ = buf.put_dec_i64(i64::from(e.as_raw()))?;
+        FieldValue::OsError(e) => {
+            let _ = buf.put_dec_u64(u64::from(e.code()))?;
             Ok(())
         }
     }

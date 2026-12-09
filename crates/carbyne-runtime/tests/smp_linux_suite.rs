@@ -25,15 +25,16 @@ mod linux_only {
     };
     #[cfg(not(miri))]
     use carbyne_runtime::{
-        ReusePortSteer, ShardedConfig, ShardedError, ShardedMaps, ShardedRuntime,
+        ReusePortSteer, ShardedConfig, ShardedError, ShardedMaps, ShardedRuntime, TimerPrecision,
         UringReactorConfig, attach_reuseport_cbpf,
     };
+    use carbyne_sys::os::linux::{FutexWaitv, FutexWord, futex_waitv_nanos};
     #[cfg(not(miri))]
-    use carbyne_sys::sys::clone::{
-        ChildExitStatus, mask_async_signals, restore_sigmask, run_in_child_process,
-    };
-    use carbyne_sys::sys::futex::{FutexBarrier, FutexWaitv, FutexWord, futex_waitv_nanos};
-    use carbyne_sys::{Errno, ProcessArgs};
+    use carbyne_sys::os::linux::{mask_async_signals, restore_sigmask, run_in_child_process};
+    use carbyne_sys::os::wait::WaitBarrier;
+    #[cfg(not(miri))]
+    use carbyne_sys::process::ChildExitStatus;
+    use carbyne_sys::{ErrorKind, OsError, ProcessArgs};
     #[cfg(not(miri))]
     use carbyne_time::OsClock;
     use carbyne_time::{Deadline, Duration, Instant};
@@ -89,7 +90,7 @@ mod linux_only {
             let Ok(handle) = thread::spawn(stack, ThreadConfig::new(), move || {
                 let aligned_addr = check_child_stack_alignment();
                 if (aligned_addr & 15) != 0 {
-                    return Err(Errno::EFAULT);
+                    return Err(OsError::invalid_input());
                 }
 
                 Ok(i.wrapping_mul(17).wrapping_add(3))
@@ -296,7 +297,7 @@ mod linux_only {
 
         #[cfg(not(miri))]
         {
-            let mask_def = carbyne_sys::sys::clone::SigSet::all_async_signals();
+            let mask_def = carbyne_sys::os::linux::SigSet::all_async_signals();
             if mask_def.contains(11)
                 || mask_def.contains(4)
                 || mask_def.contains(7)
@@ -357,7 +358,14 @@ mod linux_only {
             0
         }) {
             Ok(s) => s,
-            Err(Errno::ENOSYS | Errno::EPERM) => return,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::Unsupported | ErrorKind::PermissionDenied
+                ) =>
+            {
+                return;
+            }
             Err(_) => fail(40, b"run_in_child_process failed"),
         };
 
@@ -375,20 +383,22 @@ mod linux_only {
 
     fn verify_futex_and_waitv(page_size: usize) {
         let word = FutexWord::new(7);
-        if word.wait_nanos(8, Some(Duration::from_millis_saturating(5).as_nanos()))
-            != Err(Errno::EAGAIN)
-        {
+        if !matches!(
+            word.wait_nanos(8, Some(Duration::from_millis_saturating(5).as_nanos())),
+            Err(e) if e.kind() == ErrorKind::WouldBlock
+        ) {
             fail(
                 45,
-                b"FutexWord::wait on mismatched value must return EAGAIN",
+                b"FutexWord::wait on mismatched value must return WouldBlock",
             );
         }
 
         #[cfg(not(miri))]
-        if word.wait_nanos(7, Some(Duration::from_micros_saturating(200).as_nanos()))
-            != Err(Errno::ETIMEDOUT)
-        {
-            fail(46, b"FutexWord::wait short timeout must return ETIMEDOUT");
+        if !matches!(
+            word.wait_nanos(7, Some(Duration::from_micros_saturating(200).as_nanos())),
+            Err(e) if e.kind() == ErrorKind::TimedOut
+        ) {
+            fail(46, b"FutexWord::wait short timeout must return TimedOut");
         }
 
         let Ok(mut st1) = ThreadStack::new(64 * 1024, page_size) else {
@@ -399,7 +409,7 @@ mod linux_only {
             fail(48, b"futex stack 2 failed");
         };
 
-        let barrier = FutexBarrier::new(3);
+        let barrier = WaitBarrier::new(3);
         let words = [
             FutexWord::new(10),
             FutexWord::new(20),
@@ -460,8 +470,12 @@ mod linux_only {
 
                             break;
                         }
-                        Err(Errno::EAGAIN | Errno::EINTR) => {}
-                        Err(Errno::ENOSYS) => break,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::WouldBlock | ErrorKind::Interrupted
+                            ) => {}
+                        Err(e) if e.kind() == ErrorKind::Unsupported => break,
                         Err(_) => fail(52, b"futex_waitv returned unexpected error"),
                     }
                 }
@@ -621,8 +635,7 @@ mod linux_only {
 
                     if let Err(err) =
                         attach_reuseport_cbpf(raw_fd0, ReusePortSteer::ByRxHash { num_sockets: 2 })
-                        && err != Errno::ENOPROTOOPT
-                        && err != Errno::ENOSYS
+                        && err.kind() != ErrorKind::Unsupported
                     {
                         fail(
                             73,
@@ -631,12 +644,12 @@ mod linux_only {
                     }
 
                     if let carbyne_io::RawIoHandle::OsFd(fd1) = l1.into_raw() {
-                        let _ = carbyne_sys::sys::close_fd(fd1);
+                        let _ = carbyne_sys::os::fs::close(fd1);
                     }
                 }
 
                 if let carbyne_io::RawIoHandle::OsFd(fd0) = l0.into_raw() {
-                    let _ = carbyne_sys::sys::close_fd(fd0);
+                    let _ = carbyne_sys::os::fs::close(fd0);
                 }
             }
         }
@@ -732,8 +745,8 @@ mod linux_only {
             *slot = Some(st);
         }
 
-        let start_barrier = FutexBarrier::new(u32::from(num_shards));
-        let done_exchange_barrier = FutexBarrier::new(u32::from(num_shards));
+        let start_barrier = WaitBarrier::new(u32::from(num_shards));
+        let done_exchange_barrier = WaitBarrier::new(u32::from(num_shards));
         let total_received = AtomicU64::new(0);
         let total_checksum = AtomicU64::new(0);
 
@@ -1051,8 +1064,8 @@ mod linux_only {
 
                 let dl2 = Deadline::at(Instant::from_nanos(3_000_000));
                 let recv_res = smp.recv(ctx, ShardId::new(1), Some(dl2)).await;
-                if recv_res != Err(Errno::ETIMEDOUT) {
-                    fail(112, b"expected ETIMEDOUT on empty SmpRecvFuture");
+                if !matches!(recv_res, Err(e) if e.kind() == ErrorKind::TimedOut) {
+                    fail(112, b"expected TimedOut on empty SmpRecvFuture");
                 }
 
                 ok_flag.set(true);
@@ -1369,14 +1382,18 @@ mod linux_only {
         let n_shards = use_topo.num_shards();
 
         let base_seed = Seed::from_u64(0x6006_2026);
-        let rcfg = UringReactorConfig::new(ShardConfig::new(ShardId::ZERO, base_seed))
-            .with_cap_mask(cap_mask);
-        let scfg = ShardedConfig::with_page_size(page_size, base_seed)
-            .with_topology(use_topo)
-            .with_shard_arena_bytes(4 * 1024 * 1024)
-            .with_smp_capacity(128)
-            .with_io_pool(Some(IoPoolConfig::page_4k(32, 4096)))
-            .with_pinning(pin);
+        let rcfg = UringReactorConfig::new(
+            ShardConfig::new(ShardId::ZERO, base_seed),
+            TimerPrecision::Precise,
+        )
+        .with_cap_mask(cap_mask);
+        let scfg =
+            ShardedConfig::with_page_size(page_size, n_shards, base_seed, TimerPrecision::Precise)
+                .with_topology(use_topo)
+                .with_shard_arena_bytes(4 * 1024 * 1024)
+                .with_smp_capacity(128)
+                .with_io_pool(Some(IoPoolConfig::page_4k(32, 4096)))
+                .with_pinning(pin);
 
         let scfg = ShardedConfig {
             reactor: rcfg,
@@ -1388,7 +1405,7 @@ mod linux_only {
         };
 
         let rpcs_per_client: u64 = if quick { 64 } else { 512 };
-        let fault_barrier = FutexBarrier::new(u32::from(n_shards));
+        let fault_barrier = WaitBarrier::new(u32::from(n_shards));
 
         let run_res =
             ShardedRuntime::run_with_maps::<RpcWire<'_>, u64, _>(&mut maps, clock, &scfg, |rt| {
@@ -1396,12 +1413,12 @@ mod linux_only {
                 let ctx = rt.ctx();
                 let smp = rt.smp();
                 let Some(pool) = rt.io_pool() else {
-                    return Err(Errno::ENOMEM);
+                    return Err(OsError::out_of_memory());
                 };
 
                 // Verify `ctx.topology()` matches `rt.topology()`!
                 if ctx.topology().num_shards() != n_shards {
-                    return Err(Errno::EINVAL);
+                    return Err(OsError::invalid_input());
                 }
 
                 // Synchronize all shards AFTER startup `MemoryMap` pre-faulting so we can assert
@@ -1418,7 +1435,7 @@ mod linux_only {
                     // bounded SPSC rings never deadlock when `n_shards == 2` (`rpcs_per_client > ring_cap`).
                     let done_sum: &_ = rt
                         .alloc_local(core::cell::Cell::new(0u64))
-                        .map_err(|_| Errno::ENOMEM)?;
+                        .map_err(|_| OsError::out_of_memory())?;
                     let _ = rt.spawn(async move {
                         // Pause 2ms first so Shards 1..N park in `STATE_SLEEPING`, exercising real
                         // `IORING_OP_MSG_RING` (and Tier-3 `eventfd`) wakeups.
@@ -1526,7 +1543,7 @@ mod linux_only {
                     // execute an `io_uring` NOP per request, and reply over SPSC!
                     let served: &_ = rt
                         .alloc_local(core::cell::Cell::new(0u64))
-                        .map_err(|_| Errno::ENOMEM)?;
+                        .map_err(|_| OsError::out_of_memory())?;
                     let _ = rt.spawn(async move {
                         let mut count = 0u64;
                         while let Ok((_src, req)) = smp.recv_any(ctx, None).await {
@@ -1612,12 +1629,17 @@ mod linux_only {
         };
 
         let mut out_arena = out_map.arena();
-        let scfg = ShardedConfig::with_page_size(page_size, Seed::from_u64(0x6006_7777))
-            .with_topology(TopologyMap::uniform(2))
-            .with_shard_arena_bytes(2 * 1024 * 1024)
-            .with_smp_capacity(64)
-            .with_io_pool(None)
-            .with_pinning(false);
+        let scfg = ShardedConfig::with_page_size(
+            page_size,
+            2,
+            Seed::from_u64(0x6006_7777),
+            TimerPrecision::Precise,
+        )
+        .with_topology(TopologyMap::uniform(2))
+        .with_shard_arena_bytes(2 * 1024 * 1024)
+        .with_smp_capacity(64)
+        .with_io_pool(None)
+        .with_pinning(false);
 
         // Regression (`M4` + `M5`): `ShardedRuntime::run` with Shard 1 having `active_tasks == 0`
         // (pure idle worker sleeping in `run_until_mesh_shutdown` at 0% CPU until `request_shutdown()`).
@@ -1687,8 +1709,8 @@ mod linux_only {
             fail(139, b"zero-fault stack failed");
         };
 
-        let b_ready = FutexBarrier::new(2);
-        let b_done = FutexBarrier::new(2);
+        let b_ready = WaitBarrier::new(2);
+        let b_done = WaitBarrier::new(2);
         let total = 200_000usize;
 
         thread::scope(|s| {

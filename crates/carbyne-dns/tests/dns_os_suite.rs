@@ -33,7 +33,9 @@ mod linux_os {
     #[cfg(not(miri))]
     use carbyne_rand::{Rng, Seed};
     #[cfg(not(miri))]
-    use carbyne_runtime::{RuntimeError, ShardConfig, UringReactor, UringReactorConfig};
+    use carbyne_runtime::{
+        RuntimeError, ShardConfig, TimerPrecision, UringReactor, UringReactorConfig,
+    };
     #[cfg(not(miri))]
     use carbyne_sim::SimNet;
     use carbyne_sys::ProcessArgs;
@@ -67,7 +69,7 @@ mod linux_os {
         shard_cfg.max_tasks = 16;
         shard_cfg.max_timers = 16;
         shard_cfg.max_inflight_io = 32;
-        let rcfg_u = UringReactorConfig::new(shard_cfg);
+        let rcfg_u = UringReactorConfig::new(shard_cfg, TimerPrecision::Precise);
 
         let mut reactor = match UringReactor::new_in(&mut arena, OsClock::from_args(*args), rcfg_u)
         {

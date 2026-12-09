@@ -249,6 +249,7 @@ pub fn argon2_with_workspace(
     let Some(mem) = workspace.get_mut(..m_prime) else {
         return Err(Argon2Error::WorkspaceTooSmall);
     };
+    let _dit = crate::dit::DitGuard::enter();
 
     let lanes = params.lanes as usize;
     let lane_len = m_prime / lanes;

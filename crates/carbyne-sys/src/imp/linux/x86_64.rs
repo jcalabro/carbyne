@@ -156,6 +156,15 @@ pub(super) const SYS_CLONE3: usize = 435;
 pub(super) const SYS_OPENAT2: usize = 437;
 
 #[cfg(not(miri))]
+pub(super) const SYS_SCHED_YIELD: usize = 24;
+
+#[cfg(not(miri))]
+pub(super) const SYS_RENAMEAT2: usize = 316;
+
+#[cfg(not(miri))]
+pub(super) const SYS_STATX: usize = 332;
+
+#[cfg(not(miri))]
 pub(super) const SYS_FUTEX_WAITV: usize = 449;
 
 #[cfg(all(not(test), not(miri), not(feature = "hosted")))]

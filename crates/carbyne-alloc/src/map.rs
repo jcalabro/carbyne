@@ -3,7 +3,12 @@ use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr::NonNull;
 use core::slice;
 
-use carbyne_sys::{Errno, ProcessArgs};
+#[cfg(not(miri))]
+use carbyne_sys::ErrorKind;
+use carbyne_sys::os::mem;
+#[cfg(not(miri))]
+use carbyne_sys::os::mem::{MemAdvice, MemProt};
+use carbyne_sys::{OsError, ProcessArgs};
 
 use super::{Align, Arena, MAX_ALLOC_BYTES, MapError, round_up_pow2};
 
@@ -18,20 +23,18 @@ pub enum GuardPolicy {
     Pages(usize),
 }
 
-/// Kernel huge-page backing policy for a `MemoryMap`.
+/// Portable huge-page backing policy for a `MemoryMap`.
+///
+/// Explicit Linux `MAP_HUGETLB` (`2 MiB` / `1 GiB`) reservations live in
+/// `MemoryMap::with_linux_hugetlb` on Linux targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HugePagePolicy {
-    /// Use normal kernel page-table behavior without `MADV_HUGEPAGE` or `MAP_HUGETLB`.
+    /// Use normal kernel page-table behavior without `MADV_HUGEPAGE`.
     None,
 
-    /// Aligns mappings `>= 2 MiB` to `2 MiB` and applies best-effort `MADV_HUGEPAGE`.
+    /// Aligns mappings `>= 2 MiB` to `2 MiB` and applies a best-effort transparent huge-page hint
+    /// (`MADV_HUGEPAGE` on Linux; documented no-op on Darwin).
     Transparent,
-
-    /// Requests dedicated `2 MiB` `hugetlbfs` pages (`MAP_HUGETLB | MAP_HUGE_2MB`).
-    Explicit2Mb,
-
-    /// Requests dedicated `1 GiB` `hugetlbfs` pages (`MAP_HUGETLB | MAP_HUGE_1GB`).
-    Explicit1Gb,
 }
 
 /// Startup page pre-faulting policy for a `MemoryMap`.
@@ -60,9 +63,9 @@ pub struct MapConfig {
 impl MapConfig {
     /// Standard `TigerStyle` production configuration derived from kernel `ProcessArgs`:
     /// `1` hardware guard page on each end, `Transparent` huge pages, eager `PopulateWrite`
-    /// pre-faulting, and `MADV_DONTDUMP` enabled.
+    /// pre-faulting, and core-dump exclusion enabled.
     #[must_use]
-    pub fn for_args(args: &ProcessArgs) -> Self {
+    pub const fn for_args(args: &ProcessArgs) -> Self {
         Self::for_page_size(args.page_size())
     }
 
@@ -137,31 +140,18 @@ impl MemoryMap {
             return Err(MapError::InvalidPageSize);
         }
 
-        #[cfg(all(not(miri), not(target_arch = "x86_64")))]
+        #[cfg(not(miri))]
         if config.page_size < 65_536 {
-            match carbyne_sys::sys::ensure_os_page_aligned(config.page_size) {
+            match mem::ensure_page_aligned(config.page_size) {
                 Ok(()) => {}
-                Err(Errno::EINVAL) => return Err(MapError::InvalidPageSize),
+                Err(err) if err.kind() == ErrorKind::InvalidInput => {
+                    return Err(MapError::InvalidPageSize);
+                }
                 Err(err) => return Err(MapError::Sys(err)),
             }
         }
 
-        let (map_granularity, hugetlb_limit) = match config.huge_pages {
-            HugePagePolicy::None | HugePagePolicy::Transparent => (config.page_size, None),
-            HugePagePolicy::Explicit2Mb => {
-                (Align::HUGE_2M.as_usize(), Some(Align::HUGE_2M.as_usize()))
-            }
-            HugePagePolicy::Explicit1Gb => {
-                (Align::HUGE_1G.as_usize(), Some(Align::HUGE_1G.as_usize()))
-            }
-        };
-
-        if let Some(limit) = hugetlb_limit
-            && config.page_size > limit
-        {
-            return Err(MapError::InvalidConfig);
-        }
-
+        let map_granularity = config.page_size;
         let usable_len = round_up_pow2(size, map_granularity).ok_or(MapError::InvalidSize)?;
         if usable_len > MAX_ALLOC_BYTES {
             return Err(MapError::InvalidSize);
@@ -181,24 +171,59 @@ impl MemoryMap {
             GuardPolicy::Pages(n) => n,
         };
 
-        let is_explicit_hugetlb = hugetlb_limit.is_some();
-        if is_explicit_hugetlb && (guard_pages > 0 || target_align > map_granularity) {
-            // `hugetlbfs` mappings cannot split `PROT_NONE` base-page guards via `mprotect`
-            // or align beyond the kernel hugepage size without wasting physical hugepages.
-            return Err(MapError::InvalidConfig);
-        }
-
         let guard_bytes = guard_pages
             .checked_mul(config.page_size)
             .ok_or(MapError::InvalidConfig)?;
 
-        Self::map_platform(
+        Self::map_platform(usable_len, guard_bytes, base_align, config)
+    }
+
+    #[cfg(not(miri))]
+    #[allow(dead_code)]
+    pub(crate) const fn from_raw_mapped(
+        raw_ptr: NonNull<u8>,
+        raw_len: usize,
+        usable_ptr: NonNull<u8>,
+        usable_len: usize,
+        page_size: usize,
+        base_align: Align,
+        has_guard: bool,
+    ) -> Self {
+        Self {
+            raw_ptr,
+            raw_len,
+            usable_ptr,
             usable_len,
-            guard_bytes,
+            page_size,
             base_align,
-            is_explicit_hugetlb,
-            config,
-        )
+            has_guard,
+            virgin_zeroed: false,
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[allow(dead_code)]
+    pub(crate) const fn set_virgin_zeroed(&mut self, virgin: bool) {
+        self.virgin_zeroed = virgin;
+    }
+
+    #[cfg(miri)]
+    #[allow(dead_code)]
+    pub(crate) const fn from_miri_mapped(
+        usable_ptr: NonNull<u8>,
+        usable_len: usize,
+        page_size: usize,
+        base_align: Align,
+        has_guard: bool,
+    ) -> Self {
+        Self {
+            usable_ptr,
+            usable_len,
+            page_size,
+            base_align,
+            has_guard,
+            virgin_zeroed: true,
+        }
     }
 
     /// Total usable byte capacity rounded up to the mapping's page granularity.
@@ -242,7 +267,7 @@ impl MemoryMap {
             // Poison reused root mapping under Miri so stale reads across root resets fail fast.
             // SAFETY: `&mut self` guarantees exclusive access with zero live borrows.
             unsafe {
-                carbyne_sys::sys::miri_mark_uninit(self.usable_ptr.as_ptr(), self.usable_len);
+                mem::miri_mark_uninit(self.usable_ptr.as_ptr(), self.usable_len);
             }
         }
 
@@ -255,13 +280,10 @@ impl MemoryMap {
         Arena::from_raw_parts(slice, self.base_align, virgin)
     }
 
-    /// Internal raw `(usable_ptr, usable_len)` accessor for `ThreadStack` so thread stacks and
-    /// control blocks derive directly from the root allocation provenance without materializing
-    /// an intermediate `&mut [MaybeUninit<u8>]` slice across thread lifetimes.
-    #[inline]
-    #[allow(unsafe_code)]
     /// Returns the raw `(usable_ptr, usable_len)` span of this mapping for OS stack/ring setup.
     #[must_use]
+    #[inline]
+    #[allow(unsafe_code)]
     pub const fn raw_usable_region(&mut self) -> (NonNull<u8>, usize) {
         #[cfg(miri)]
         let virgin = self.virgin_zeroed;
@@ -271,7 +293,7 @@ impl MemoryMap {
         if !virgin {
             // SAFETY: `&mut self` guarantees exclusive ownership before a new thread is spawned.
             unsafe {
-                carbyne_sys::sys::miri_mark_uninit(self.usable_ptr.as_ptr(), self.usable_len);
+                mem::miri_mark_uninit(self.usable_ptr.as_ptr(), self.usable_len);
             }
         }
 
@@ -279,7 +301,7 @@ impl MemoryMap {
     }
 
     /// Explicitly unmaps the region and returns any OS error (`Drop` also unmaps if omitted).
-    pub fn unmap(self) -> Result<(), Errno> {
+    pub fn unmap(self) -> Result<(), OsError> {
         let mut this = ManuallyDrop::new(self);
         this.unmap_inner()
     }
@@ -290,11 +312,8 @@ impl MemoryMap {
         usable_len: usize,
         guard_bytes: usize,
         base_align: Align,
-        is_explicit_hugetlb: bool,
         config: MapConfig,
     ) -> Result<Self, MapError> {
-        use carbyne_sys::sys as imp;
-
         struct UnmapGuard {
             ptr: NonNull<u8>,
             len: usize,
@@ -303,31 +322,14 @@ impl MemoryMap {
         impl Drop for UnmapGuard {
             fn drop(&mut self) {
                 // SAFETY: `UnmapGuard` exclusively owns `[ptr..ptr + len]` until disarmed via `forget`.
-                let _ = unsafe { imp::munmap_region(self.ptr, self.len) };
+                let _ = unsafe { mem::unmap(self.ptr, self.len) };
             }
         }
 
         let target_align = base_align.as_usize();
 
-        let (guard, usable_ptr) = if is_explicit_hugetlb {
-            let extra = match config.huge_pages {
-                HugePagePolicy::Explicit2Mb => imp::MAP_HUGETLB | imp::MAP_HUGE_2MB,
-                HugePagePolicy::Explicit1Gb => imp::MAP_HUGETLB | imp::MAP_HUGE_1GB,
-                HugePagePolicy::None | HugePagePolicy::Transparent => 0,
-            };
-
-            let ptr = imp::mmap_anonymous(usable_len, imp::PROT_READ | imp::PROT_WRITE, extra)
-                .map_err(MapError::Sys)?;
-            (
-                UnmapGuard {
-                    ptr,
-                    len: usable_len,
-                },
-                ptr,
-            )
-        } else if guard_bytes == 0 && target_align <= 4096 {
-            let ptr = imp::mmap_anonymous(usable_len, imp::PROT_READ | imp::PROT_WRITE, 0)
-                .map_err(MapError::Sys)?;
+        let (guard, usable_ptr) = if guard_bytes == 0 && target_align <= 4096 {
+            let ptr = mem::reserve(usable_len, MemProt::READ_WRITE).map_err(MapError::Sys)?;
             (
                 UnmapGuard {
                     ptr,
@@ -336,8 +338,7 @@ impl MemoryMap {
                 ptr,
             )
         } else {
-            // Linux guarantees at least 4 KiB alignment from `mmap`; over-reserve assuming 4 KiB
-            // even when `config.page_size` is larger so `lead_pad + usable_len + guard_bytes`
+            // Over-reserve assuming 4 KiB minimum alignment so `lead_pad + usable_len + guard_bytes`
             // never exceeds `reserve_len`.
             let extra_align = target_align.saturating_sub(4096);
             let total_guards = guard_bytes.checked_mul(2).ok_or(MapError::InvalidConfig)?;
@@ -349,7 +350,7 @@ impl MemoryMap {
                 return Err(MapError::InvalidConfig);
             }
 
-            let raw = imp::mmap_anonymous(reserve_len, imp::PROT_NONE, 0).map_err(MapError::Sys)?;
+            let raw = mem::reserve(reserve_len, MemProt::NONE).map_err(MapError::Sys)?;
             let guard = UnmapGuard {
                 ptr: raw,
                 len: reserve_len,
@@ -372,7 +373,7 @@ impl MemoryMap {
             let usable = unsafe { raw.add(lead_pad) };
 
             // SAFETY: `[usable..usable + usable_len]` is page-aligned inside `raw`.
-            unsafe { imp::mprotect_region(usable, usable_len, imp::PROT_READ | imp::PROT_WRITE) }
+            unsafe { mem::protect(usable, usable_len, MemProt::READ_WRITE) }
                 .map_err(MapError::Sys)?;
 
             (guard, usable)
@@ -381,15 +382,15 @@ impl MemoryMap {
         if config.huge_pages == HugePagePolicy::Transparent
             && usable_len >= Align::HUGE_2M.as_usize()
         {
-            // Best-effort: kernels compiled without THP or user-mode emulators may return `EINVAL`.
-            // SAFETY: `MADV_HUGEPAGE` only provides a backing-page hint on owned `[usable_ptr..+usable_len]`.
-            let _ = unsafe { imp::madvise_region(usable_ptr, usable_len, imp::MADV_HUGEPAGE) };
+            // Best-effort transparent huge-page hint.
+            // SAFETY: Hint does not alter memory contents or permissions.
+            let _ = unsafe { mem::advise(usable_ptr, usable_len, MemAdvice::TransparentHugePage) };
         }
 
         if config.exclude_core_dump {
             // Best-effort core-dump exclusion hint.
-            // SAFETY: `MADV_DONTDUMP` does not alter memory contents or permissions.
-            let _ = unsafe { imp::madvise_region(usable_ptr, usable_len, imp::MADV_DONTDUMP) };
+            // SAFETY: Hint does not alter memory contents or permissions.
+            let _ = unsafe { mem::advise(usable_ptr, usable_len, MemAdvice::DontDump) };
         }
 
         if config.prefault == PrefaultPolicy::PopulateWrite {
@@ -399,8 +400,7 @@ impl MemoryMap {
         if config.lock_in_ram {
             let on_fault = config.prefault == PrefaultPolicy::Lazy;
             // SAFETY: `[usable_ptr..+usable_len]` is an owned writable mapping.
-            unsafe { imp::mlock_region(usable_ptr, usable_len, on_fault) }
-                .map_err(MapError::Sys)?;
+            unsafe { mem::lock(usable_ptr, usable_len, on_fault) }.map_err(MapError::Sys)?;
         }
 
         let raw_ptr = guard.ptr;
@@ -421,20 +421,24 @@ impl MemoryMap {
 
     #[cfg(not(miri))]
     #[allow(unsafe_code)]
-    fn prefault_writable(ptr: NonNull<u8>, len: usize) -> Result<(), Errno> {
-        use carbyne_sys::sys as imp;
-
+    pub(crate) fn prefault_writable(ptr: NonNull<u8>, len: usize) -> Result<(), OsError> {
         loop {
             // Try synchronous kernel pre-faulting (`MADV_POPULATE_WRITE`, Linux 5.14+),
-            // retrying automatically if interrupted by a signal (`EINTR`).
+            // retrying automatically if interrupted by a signal.
             // SAFETY: `[ptr..ptr + len]` is an owned writable anonymous mapping.
-            match unsafe { imp::madvise_region(ptr, len, imp::MADV_POPULATE_WRITE) } {
+            match unsafe { mem::advise(ptr, len, MemAdvice::PopulateWrite) } {
                 Ok(()) => return Ok(()),
-                Err(Errno::EINTR) => {}
-                Err(Errno::EINVAL | Errno::ENOSYS | Errno::EPERM | Errno::EOPNOTSUPP) => {
-                    // Fallback for kernels < 5.14, user-mode emulators, or strict seccomp filters:
-                    // write `0` once per 4 KiB page (minimum Linux page size) so every PTE/PMD is
-                    // faulted writable even if `config.page_size` exceeds the host OS page size.
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::InvalidInput
+                            | ErrorKind::Unsupported
+                            | ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    // Fallback for Darwin, older Linux kernels, or seccomp filters:
+                    // write `0` once per 4 KiB stride so every PTE/PMD is faulted writable.
                     // SAFETY: `[ptr..ptr + len]` is an exclusively owned writable mapping.
                     let pages = unsafe {
                         slice::from_raw_parts_mut(ptr.as_ptr().cast::<MaybeUninit<u8>>(), len)
@@ -461,11 +465,9 @@ impl MemoryMap {
         usable_len: usize,
         guard_bytes: usize,
         base_align: Align,
-        is_explicit_hugetlb: bool,
         config: MapConfig,
     ) -> Result<Self, MapError> {
-        // Mirror Linux address-space overflow checks identically under Miri.
-        if !is_explicit_hugetlb && (guard_bytes > 0 || base_align.as_usize() > 4096) {
+        if guard_bytes > 0 || base_align.as_usize() > 4096 {
             let extra_align = base_align.as_usize().saturating_sub(4096);
             let total_guards = guard_bytes.checked_mul(2).ok_or(MapError::InvalidConfig)?;
             let reserve_len = usable_len
@@ -477,8 +479,8 @@ impl MemoryMap {
             }
         }
 
-        let usable_ptr = carbyne_sys::sys::miri_map_zeroed(usable_len, base_align.as_usize())
-            .map_err(MapError::Sys)?;
+        let usable_ptr =
+            mem::miri_map_zeroed(usable_len, base_align.as_usize()).map_err(MapError::Sys)?;
 
         Ok(Self {
             usable_ptr,
@@ -491,23 +493,19 @@ impl MemoryMap {
     }
 
     #[allow(unsafe_code)]
-    fn unmap_inner(&mut self) -> Result<(), Errno> {
+    fn unmap_inner(&mut self) -> Result<(), OsError> {
         #[cfg(not(miri))]
         {
             // SAFETY: `MemoryMap` owns `[raw_ptr..raw_ptr + raw_len]`, and Rust's borrow checker
             // guarantees all `Arena`/`Scratch`/`Pool`/`Lease` borrows have ended before drop/unmap.
-            unsafe { carbyne_sys::sys::munmap_region(self.raw_ptr, self.raw_len) }
+            unsafe { mem::unmap(self.raw_ptr, self.raw_len) }
         }
 
         #[cfg(miri)]
         {
             // SAFETY: Matches `(usable_ptr, usable_len, base_align)` allocated by `miri_map_zeroed`.
             unsafe {
-                carbyne_sys::sys::miri_unmap(
-                    self.usable_ptr,
-                    self.usable_len,
-                    self.base_align.as_usize(),
-                );
+                mem::miri_unmap(self.usable_ptr, self.usable_len, self.base_align.as_usize());
             }
 
             Ok(())

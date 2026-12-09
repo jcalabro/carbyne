@@ -22,12 +22,12 @@ mod linux_only {
     use carbyne_io::{IoPoolConfig, bind_tcp_listener, open_tcp_socket};
     use carbyne_net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
     use carbyne_rand::{Rng, Seed};
-    use carbyne_runtime::{InlineSlabConfig, ShardedConfig, ShardedRuntime};
-    use carbyne_sys::ProcessArgs;
+    use carbyne_runtime::{InlineSlabConfig, ShardedConfig, ShardedRuntime, TimerPrecision};
+    use carbyne_sys::{OsError, ProcessArgs};
     use carbyne_time::{Clock, Duration, Instant, OsClock, UnixTimestamp};
     use carbyne_tls::{
         CertBuilderParams, ClientConfig as TlsClientConfig, ServerConfig as TlsServerConfig,
-        TlsIdentity, TlsSigningKey, TrustStore, build_cert_der,
+        TlsIdentity, TlsSigningKey, TrustPolicy, TrustStore, build_cert_der,
     };
 
     fn test_real_linux_uring_e2e(args: &ProcessArgs) -> Result<(), i32> {
@@ -35,8 +35,12 @@ mod linux_only {
         E2E_SHUTDOWN.store(false, Ordering::Release);
 
         let clock = OsClock::from_args(*args);
-        let mut cfg = ShardedConfig::for_args(args, Seed::from_u64(0xE2E0_2026));
-        cfg.max_shards = Some(1);
+        let mut cfg = ShardedConfig::for_args(
+            args,
+            1,
+            Seed::from_u64(0xE2E0_2026),
+            TimerPrecision::Precise,
+        );
         cfg.shard_arena_bytes = 8 * 1024 * 1024;
         cfg.io_pool = Some(IoPoolConfig::page_4k(64, 16 * 1024));
         cfg.reactor.uring.sq_entries = 128;
@@ -50,36 +54,36 @@ mod linux_only {
         let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
         let res = ShardedRuntime::run::<u64, u64, _>(&mut out_arena, clock, cfg, move |shard| {
             let Some(io_pool) = shard.io_pool() else {
-                return Err(carbyne_sys::Errno::ENOMEM);
+                return Err(OsError::out_of_memory());
             };
 
             let (listener, bound) = bind_tcp_listener(bind_addr, 64, true)?;
             let server_val =
                 HttpServer::new_in(shard.arena_mut(), io_pool, ServerConfig::STANDARD, 8)
-                    .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                    .map_err(|_| OsError::out_of_memory())?;
             let server: &_ = shard
                 .arena_mut()
                 .alloc_val(server_val)
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
             let mut r = RadixRouter::<u8, 8>::new();
             let _ = r.get("/users/:id", 1);
             let _ = r.post("/echo", 2);
             let router: &_ = shard
                 .arena_mut()
                 .alloc_val(r)
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
             let clock_ref: &_ = shard
                 .arena_mut()
                 .alloc_val(clock)
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
             let h2_cli: &mut _ = shard
                 .arena_mut()
                 .alloc_val(H2Connection::new(H2Role::Client, HttpLimits::STANDARD))
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
             let client_ok: &_ = shard
                 .arena_mut()
                 .alloc_val(Cell::new(false))
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
 
             let ctx = shard.reactor().ctx();
 
@@ -186,7 +190,7 @@ mod linux_only {
                 || server.active_h2_connections() != 0
                 || io_pool.in_use() != 0
             {
-                return Err(carbyne_sys::Errno::EIO);
+                return Err(OsError::io());
             }
 
             Ok(1)
@@ -217,8 +221,12 @@ mod linux_only {
         }
 
         let os_clock = OsClock::from_args(*args);
-        let mut cfg = ShardedConfig::for_args(args, Seed::from_u64(0xE2E0_8443));
-        cfg.max_shards = Some(1);
+        let mut cfg = ShardedConfig::for_args(
+            args,
+            1,
+            Seed::from_u64(0xE2E0_8443),
+            TimerPrecision::Precise,
+        );
         cfg.shard_arena_bytes = 8 * 1024 * 1024;
         cfg.io_pool = Some(IoPoolConfig::page_4k(64, 16 * 1024));
         cfg.reactor.uring.sq_entries = 128;
@@ -232,7 +240,7 @@ mod linux_only {
         let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
         let res = ShardedRuntime::run::<u64, u64, _>(&mut out_arena, os_clock, cfg, move |shard| {
             let Some(io_pool) = shard.io_pool() else {
-                return Err(carbyne_sys::Errno::ENOMEM);
+                return Err(OsError::out_of_memory());
             };
 
             let (listener, bound) = bind_tcp_listener(bind_addr, 32, true)?;
@@ -262,7 +270,7 @@ mod linux_only {
                 &mut krng,
                 &mut root_bb,
             )
-            .map_err(|_| carbyne_sys::Errno::EIO)?;
+            .map_err(|_| OsError::io())?;
             let mut leaf_raw = [MaybeUninit::<u8>::uninit(); 2048];
             let mut leaf_bb = ByteBuf::from_uninit_slice(&mut leaf_raw);
             let llen = build_cert_der(
@@ -284,87 +292,84 @@ mod linux_only {
                 &mut krng,
                 &mut leaf_bb,
             )
-            .map_err(|_| carbyne_sys::Errno::EIO)?;
+            .map_err(|_| OsError::io())?;
 
             let root_der = shard
                 .arena_mut()
                 .alloc_copied(rlen, 0u8)
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
             root_der.copy_from_slice(&root_bb.as_bytes()[..rlen]);
             let leaf_der = shard
                 .arena_mut()
                 .alloc_copied(llen, 0u8)
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
             leaf_der.copy_from_slice(&leaf_bb.as_bytes()[..llen]);
             let leaf_k_ref: &_ = shard
                 .arena_mut()
                 .alloc_val(leaf_k)
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
             let srv_id: &_ = shard
                 .arena_mut()
-                .alloc_val(
-                    TlsIdentity::new(&[leaf_der], leaf_k_ref)
-                        .map_err(|_| carbyne_sys::Errno::EIO)?,
-                )
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .alloc_val(TlsIdentity::new(&[leaf_der], leaf_k_ref).map_err(|_| OsError::io())?)
+                .map_err(|_| OsError::out_of_memory())?;
             let tls_srv_cfg: &_ = shard
                 .arena_mut()
                 .alloc_val(TlsServerConfig::new(srv_id).with_alpn(&["h2", "http/1.1"]))
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
             let mut trust_val = TrustStore::new();
-            trust_val
-                .add_der(root_der)
-                .map_err(|_| carbyne_sys::Errno::EIO)?;
+            trust_val.add_der(root_der).map_err(|_| OsError::io())?;
             let trust: &_ = shard
                 .arena_mut()
                 .alloc_val(trust_val)
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
             let tls_cli_cfg: &_ = shard
                 .arena_mut()
-                .alloc_val(TlsClientConfig::new(trust).with_alpn(&["h2", "http/1.1"]))
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .alloc_val(
+                    TlsClientConfig::new(TrustPolicy::Custom(trust)).with_alpn(&["h2", "http/1.1"]),
+                )
+                .map_err(|_| OsError::out_of_memory())?;
 
             let srv_val =
                 HttpServer::new_tls_in(shard.arena_mut(), io_pool, ServerConfig::STANDARD, 4, 4)
-                    .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                    .map_err(|_| OsError::out_of_memory())?;
             let srv: &_ = shard
                 .arena_mut()
                 .alloc_val(srv_val)
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
             let cp_val = ConnPool::new_in(shard.arena_mut(), ConnPoolConfig::default())
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
             let conn_pool: &ConnPool<'_> = shard
                 .arena_mut()
                 .alloc_val(cp_val)
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
             let clock_ref: &_ = shard
                 .arena_mut()
                 .alloc_val(FixedWallClock(os_clock))
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
             let body_backing = shard
                 .arena_mut()
                 .alloc_uninit::<u8>(256)
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
             let b0 = shard
                 .arena_mut()
                 .alloc_uninit::<u8>(64)
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
             let b1 = shard
                 .arena_mut()
                 .alloc_uninit::<u8>(64)
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
             let b2 = shard
                 .arena_mut()
                 .alloc_uninit::<u8>(64)
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
             let b3 = shard
                 .arena_mut()
                 .alloc_uninit::<u8>(64)
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
             let client_ok: &_ = shard
                 .arena_mut()
                 .alloc_val(Cell::new(false))
-                .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
 
             let ctx = shard.reactor().ctx();
 
@@ -465,7 +470,7 @@ mod linux_only {
 
             let _ = shard.run_until_done()?;
             if !client_ok.get() || io_pool.in_use() != 0 {
-                return Err(carbyne_sys::Errno::EIO);
+                return Err(OsError::io());
             }
 
             Ok(1)

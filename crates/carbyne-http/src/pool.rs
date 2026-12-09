@@ -15,7 +15,7 @@ use carbyne_net::{DnsRecordType, IpAddr, SocketAddr};
 use carbyne_ops::Counter;
 use carbyne_rand::Rng;
 use carbyne_runtime::ShardCtx;
-use carbyne_sys::Errno;
+use carbyne_sys::{ErrorKind, OsError};
 use carbyne_time::{Clock, Deadline, Duration, Instant, UnixTimestamp};
 use carbyne_tls::{
     ArenaTlsExt, ClientConfig as TlsClientConfig, ServerName, SessionTicketStore, TlsConn,
@@ -469,11 +469,17 @@ impl<'a> ConnPool<'a> {
                 Err(err) => {
                     let (tcp, tls) = slot.into_close_parts();
                     close_conn_parts(io.ctx, io.io_pool, tcp, tls).await;
-                    let is_stale = matches!(
-                        err,
-                        ClientError::UnexpectedEof
-                            | ClientError::Io(Errno::ECONNRESET | Errno::EPIPE | Errno::ENOTCONN)
-                    );
+                    let is_stale = matches!(err, ClientError::UnexpectedEof)
+                        || matches!(
+                            err,
+                            ClientError::Io(e)
+                                if matches!(
+                                    e.kind(),
+                                    ErrorKind::ConnectionReset
+                                        | ErrorKind::BrokenPipe
+                                        | ErrorKind::NotConnected
+                                )
+                        );
 
                     if !is_fresh
                         && is_stale
@@ -683,13 +689,13 @@ impl<'a> ConnPool<'a> {
             let _ = ips.try_push(lit);
         } else {
             let Some((resolver, dns_io)) = io.dns else {
-                return Err(ClientError::Io(Errno::EINVAL));
+                return Err(ClientError::Io(OsError::invalid_input()));
             };
 
             resolve_all_ips(resolver, dns_io, rng, unbracketed, &mut ips).await?;
         }
 
-        let mut last_err = ClientError::Io(Errno::EHOSTUNREACH);
+        let mut last_err = ClientError::Io(OsError::from_carbyne(ErrorKind::HostUnreachable));
         for &ip in ips.as_slice() {
             match self.dial_ip(io, rng, origin, ip).await {
                 Ok(slot) => return Ok(slot),
@@ -972,7 +978,7 @@ async fn resolve_all_ips<F: DnsSocketFactory + ?Sized>(
 ) -> Result<(), ClientError> {
     out.clear();
     let mut tmp: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
-    let mut last_err = ClientError::Io(Errno::EHOSTUNREACH);
+    let mut last_err = ClientError::Io(OsError::from_carbyne(ErrorKind::HostUnreachable));
 
     for qtype in [DnsRecordType::A, DnsRecordType::Aaaa] {
         tmp.clear();

@@ -26,8 +26,9 @@ mod cap;
 #[forbid(unsafe_code)]
 mod op;
 #[forbid(unsafe_code)]
-#[cfg(target_os = "linux")]
 pub mod os;
+#[forbid(unsafe_code)]
+mod platform;
 #[forbid(unsafe_code)]
 pub mod stream;
 mod table;
@@ -41,10 +42,9 @@ pub use cap::{
 };
 pub use carbyne_sys::ShardId;
 pub use op::{
-    Completion, CompletionFlags, FileStat, OpCode, OpDescriptor, POLLERR, POLLHUP, POLLIN, POLLOUT,
-    POLLPRI, STATX_BASIC_STATS, STATX_PATH_OFFSET, SendAllError, Submission, decode_statx_buffer,
+    Completion, CompletionFlags, FILE_STAT_WIRE_BYTES, FileKind, FileStat, Interest, OpCode,
+    OpDescriptor, STAT_PATH_OFFSET, SendAllError, Submission,
 };
-#[cfg(target_os = "linux")]
 pub use os::{
     bind_tcp_listener, bind_udp_socket, mkdir_at_sync, open_dir_sync, open_tcp_socket,
     socket_local_addr, socket_peer_addr, symlink_at_sync, tcp_peer_addr, unlink_at_sync,

@@ -28,7 +28,7 @@ mod linux_only {
         DnsName, DnsRecordType, IpAddr, Ipv4Addr, Ipv6Addr, ResolvConfig, SocketAddr,
     };
     use carbyne_rand::{Rng, Seed};
-    use carbyne_runtime::{ShardConfig, UringReactor, UringReactorConfig};
+    use carbyne_runtime::{ShardConfig, TimerPrecision, UringReactor, UringReactorConfig};
     use carbyne_sys::{ProcessArgs, ShardId, write_stderr_all, write_stdout_all};
     use carbyne_time::{Duration, OsClock};
 
@@ -122,8 +122,12 @@ mod linux_only {
         shard_cfg.max_tasks = 16;
         shard_cfg.max_timers = 16;
         shard_cfg.max_inflight_io = 64;
-        let mut reactor =
-            UringReactor::new_in(&mut arena, clock, UringReactorConfig::new(shard_cfg)).unwrap();
+        let mut reactor = UringReactor::new_in(
+            &mut arena,
+            clock,
+            UringReactorConfig::new(shard_cfg, TimerPrecision::Precise),
+        )
+        .unwrap();
 
         let ctx = reactor.ctx();
         let _ = ctx.spawn(async move {
@@ -176,8 +180,12 @@ mod linux_only {
         shard_cfg.max_tasks = 8;
         shard_cfg.max_timers = 16;
         shard_cfg.max_inflight_io = 32;
-        let mut reactor =
-            UringReactor::new_in(&mut arena, clock, UringReactorConfig::new(shard_cfg)).unwrap();
+        let mut reactor = UringReactor::new_in(
+            &mut arena,
+            clock,
+            UringReactorConfig::new(shard_cfg, TimerPrecision::Precise),
+        )
+        .unwrap();
 
         let ok_flag: &_ = arena.alloc_val(Cell::new(false)).unwrap();
         let host_bytes = arena.alloc_copied(host.len(), 0u8).unwrap();

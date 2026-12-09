@@ -1544,6 +1544,7 @@ impl EcdsaP384SigningKey {
 
     /// Constructs a signing key from a 48-byte big-endian scalar `1 <= d < n` in constant time.
     pub fn from_bytes(bytes: &[u8; 48]) -> Result<Self, EcdsaP384Error> {
+        let _dit = crate::dit::DitGuard::enter();
         let (valid, mut d_fn) = Fn384::from_be_bytes_nonzero_ct(bytes);
         if !valid.to_bool() {
             d_fn.zeroize();
@@ -1610,6 +1611,7 @@ impl EcdsaP384SigningKey {
         digest: &[u8; 48],
         extra_entropy: Option<&[u8; 32]>,
     ) -> EcdsaP384Signature {
+        let _dit = crate::dit::DitGuard::enter();
         let z = Fn384::from_limbs_reduced_ct(from_be_bytes48(digest));
         let mut h1_octets = to_be_bytes48(z.to_limbs_ct());
         let x_octets = self.scalar_be.expose_secret();
@@ -1959,6 +1961,7 @@ impl P384SecretKey {
 
     /// Constructs an ECDHE secret key from 48 big-endian bytes (`1 <= d < n`) in constant time.
     pub fn from_bytes(bytes: &[u8; 48]) -> Result<Self, EcdsaP384Error> {
+        let _dit = crate::dit::DitGuard::enter();
         let (valid, mut d_fn) = Fn384::from_be_bytes_nonzero_ct(bytes);
         if !valid.to_bool() {
             d_fn.zeroize();
@@ -1973,6 +1976,7 @@ impl P384SecretKey {
     /// Derives the 97-byte uncompressed SEC1 (`0x04 || X || Y`) public key share in constant time.
     #[must_use]
     pub fn public_key(&self) -> P384PublicKey {
+        let _dit = crate::dit::DitGuard::enter();
         let pt = ProjectivePoint384::mul_base_ct(self.scalar_limbs);
         let (_, x, y) = pt.to_affine_ct();
         let mut sec1 = [0u8; 97];
@@ -2006,6 +2010,7 @@ impl P384SecretKey {
     /// Branchless ECDH returning `(not_infinity, Secret<[u8; 48]>)` (used directly by `ctgrind`).
     #[doc(hidden)]
     pub fn diffie_hellman_ct(&self, peer_pub: &P384PublicKey) -> (Choice, Secret<[u8; 48]>) {
+        let _dit = crate::dit::DitGuard::enter();
         let mut shared_pt = ProjectivePoint384::mul_ct(&peer_pub.point, self.scalar_limbs);
         let (not_inf, mut x, mut y) = shared_pt.to_affine_ct();
         shared_pt.zeroize();

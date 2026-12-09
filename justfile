@@ -4,6 +4,7 @@ host_target := if os() == "macos" {
     arch() + "-unknown-linux-gnu"
 }
 linker_probe := if os() == "macos" { "clang" } else { "mold" }
+crypto_probe := if os() == "macos" { "openssl" } else { "valgrind" }
 check_targets := if os() == "macos" {
     "--target " + host_target
 } else {
@@ -41,6 +42,8 @@ check-features:
     bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo check -p carbyne --no-default-features --features storage --target {{host_target}}
     bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo check -p carbyne --no-default-features --features runtime --target {{host_target}}
     bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo check -p carbyne --no-default-features --features sim --target {{host_target}}
+    bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo check -p carbyne --lib --features hosted {{check_targets}}
+    bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo check -p carbyne --lib --no-default-features --features runtime,hosted --target {{host_target}}
     bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo check -p carbyne-http --no-default-features --target {{host_target}}
     bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo check -p carbyne-sim --no-default-features --target {{host_target}}
 
@@ -72,6 +75,15 @@ fmt-check:
 lint:
     #!/usr/bin/env bash
     set -euo pipefail
+    if grep -rnE '\bErrno\b|carbyne_sys::sys\b' crates --exclude-dir=carbyne-sys; then
+        echo "ERROR: Errno and carbyne_sys::sys are forbidden outside crates/carbyne-sys/" >&2
+        exit 1
+    fi
+    if find crates -mindepth 2 -maxdepth 2 -name src ! -path 'crates/carbyne-sys/src' -print0 \
+        | xargs -0 grep -rnE 'target_(os|vendor|family)' --exclude='platform.rs' --exclude-dir=bin; then
+        echo "ERROR: target_os/target_vendor/target_family cfgs outside crates/carbyne-sys/src/ are only permitted in per-crate src/platform.rs" >&2
+        exit 1
+    fi
     if grep -rnE 'target_(os|vendor|arch|pointer_width)' crates/carbyne-sim/src --exclude='platform.rs'; then
         echo "ERROR: target cfg attributes in crates/carbyne-sim/src/ are only permitted in platform.rs" >&2
         exit 1
@@ -81,8 +93,25 @@ lint:
     bash ./scripts/with-nix-env.sh default ty ty check --include-scripts scripts/*.py &
     ty_pid=$!
     bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo clippy --workspace {{check_targets}} --lib --bins --tests --benches --examples -- -D warnings
+    bash ./scripts/with-nix-env.sh default {{linker_probe}} uv run --no-project --script ./scripts/verify_compile_fail.py
     wait "$ruff_pid"
     wait "$ty_pid"
+
+# Verify compile-fail negative tests for absent target APIs (§4.14)
+verify-compile-fail:
+    bash ./scripts/with-nix-env.sh default {{linker_probe}} uv run --no-project --script ./scripts/verify_compile_fail.py
+
+# Verify Darwin FFI constants, struct layouts, variadic prototypes, and 15.4 availability floor
+verify-darwin-abi:
+    bash ./scripts/with-nix-env.sh default {{linker_probe}} uv run --no-project --script ./scripts/verify_darwin_abi.py
+
+# Statically verify Mach-O headers, LC_BUILD_VERSION 15.4, public imports, zero svc/x18, and codesign
+verify-macho:
+    bash ./scripts/with-nix-env.sh default {{linker_probe}} uv run --no-project --script ./scripts/verify_macho.py
+
+# Verify zero steady-state libSystem malloc calls on Darwin via libmalloc's malloc_logger
+verify-heap-quiet:
+    bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo test -p carbyne --release --test darwin_heap_quiet --target {{host_target}}
 
 # Lint each external crypto provider backend in providers/ with all warnings denied (slow: builds aws-lc and BoringSSL)
 lint-providers:
@@ -96,9 +125,9 @@ lint-providers:
 verify-elf:
     bash ./scripts/with-nix-env.sh default ty uv run --no-project --script ./scripts/verify_elf.py
 
-# Run full 5-gate cryptography audit (Wycheproof, OpenSSL/Go/Python diff fuzz, Valgrind ctgrind, Dudect + ASM, zeroize)
+# Run full cryptography audit (5-gate dual-ISA on Linux; 4-gate + Arm64 FEAT_DIT on macOS)
 verify-crypto:
-    bash ./scripts/with-nix-env.sh crypto valgrind uv run --no-project --script ./scripts/verify_crypto.py
+    bash ./scripts/with-nix-env.sh crypto {{crypto_probe}} uv run --no-project --script ./scripts/verify_crypto.py
 
 # Run 6-gate live TLS 1.3 & PQ HTTPS interop + constant-time + differential fuzz audit
 verify-tls:
@@ -148,7 +177,7 @@ test-providers:
     bash ./scripts/with-nix-env.sh providers cmake env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo test --manifest-path providers/carbyne-crypto-providers/Cargo.toml --features openssl -- --nocapture
     bash ./scripts/with-nix-env.sh providers cmake env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc RUSTFLAGS="" cargo test --manifest-path providers/carbyne-crypto-providers/Cargo.toml --features rustcrypto -- --nocapture
 
-# Run all fast checks (format, lint, features, build, test, and ELF verification on Linux)
+# Run all fast checks (format, lint, features, build, test, and ELF/Mach-O + ABI + heap-quiet gates)
 check:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -160,6 +189,10 @@ check:
     just test
     if [[ "{{os()}}" == "linux" ]]; then
         just verify-elf
+    elif [[ "{{os()}}" == "macos" ]]; then
+        just verify-darwin-abi
+        just verify-macho
+        just verify-heap-quiet
     fi
     wait "$fmt_pid"
 

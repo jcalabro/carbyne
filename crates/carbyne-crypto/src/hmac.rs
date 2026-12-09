@@ -62,6 +62,7 @@ impl<D: Digest> Hmac<D> {
             assert!(D::OUTPUT_LEN <= MAX_BLOCK_LEN);
         }
 
+        let _dit = crate::dit::DitGuard::enter();
         let mut key_block = [0u8; MAX_BLOCK_LEN];
         let block_len = D::BLOCK_LEN;
 
@@ -112,6 +113,7 @@ impl<D: Digest> Hmac<D> {
     }
 
     fn finalize_in_place(&mut self) -> D::Output {
+        let _dit = crate::dit::DitGuard::enter();
         let mut inner_hash = self.inner.finalize_in_place();
         self.outer.update(inner_hash.as_ref());
         inner_hash.zeroize();

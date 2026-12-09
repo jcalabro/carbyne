@@ -1,123 +1,47 @@
-//! Minimal Apple Darwin backend over public `libSystem.B.dylib` APIs (M0).
+//! Apple Darwin backend over public `libSystem.B.dylib` APIs (macOS 15.4+ / iOS 18.4+).
 
 mod ffi;
 
-use core::ffi::{CStr, c_int};
+use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
+use crate::args::StartInfo;
 use crate::cpu::CpuFeatures;
-use crate::sys::{Errno, Fd, PageFaults};
-
-pub const PROT_NONE: usize = ffi::PROT_NONE;
-pub const PROT_READ: usize = ffi::PROT_READ;
-pub const PROT_WRITE: usize = ffi::PROT_WRITE;
-
-// Explicit Linux-only HugeTLB flags are rejected by `mmap_anonymous` on Darwin with `EOPNOTSUPP`.
-pub const MAP_HUGETLB: usize = 0x0004_0000;
-pub const MAP_HUGE_2MB: usize = 21 << 26;
-pub const MAP_HUGE_1GB: usize = 30 << 26;
-
-// Private sentinel advice constants so Linux-only `madvise` hints never collide with Darwin values.
-pub const MADV_HUGEPAGE: usize = 0x0001_0001;
-pub const MADV_DONTDUMP: usize = 0x0001_0002;
-pub const MADV_POPULATE_WRITE: usize = 0x0001_0003;
+use crate::error::{ErrorKind, OsError};
+use crate::os::darwin::QosClass;
+use crate::os::fs::{
+    FileKind, FileStat, LeafName, OpenFlags, RenameFlags, ResolveMode, UnlinkFlags,
+};
+use crate::os::mem::{MemAdvice, MemProt};
+use crate::os::net::{OsSockAddr, SocketDomain, SocketFlags, SocketProtocol, SocketType};
+use crate::os::thread::ThreadStart;
+use crate::os::time::ClockId;
+#[cfg(not(target_os = "ios"))]
+use crate::process::ChildExitStatus;
+#[cfg(not(target_os = "ios"))]
+use crate::signal::Signal;
+use crate::sys::{Fd, PageFaults};
+use crate::topology::{CoreInfo, MAX_SHARDS, SINGLE_SHARD_TOPOLOGY, TopologyConfig, TopologyMap};
 
 static CACHED_PAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 #[allow(unsafe_code)]
-fn last_errno() -> Errno {
+fn last_raw_errno() -> c_int {
     // SAFETY: `__error()` returns a valid thread-local pointer to `errno` in `libSystem`.
     let ptr = unsafe { ffi::__error() };
     if ptr.is_null() {
-        return Errno::EIO;
+        return 5; // EIO
     }
 
     // SAFETY: `ptr` is non-null and points to the calling thread's initialized `c_int` errno.
-    let raw = unsafe { *ptr };
-    translate_darwin_errno(raw)
+    unsafe { *ptr }
 }
 
 #[inline]
-const fn translate_darwin_errno(code: c_int) -> Errno {
-    match code {
-        1 => Errno::EPERM,
-        2 => Errno::ENOENT,
-        3 => Errno::ESRCH,
-        4 => Errno::EINTR,
-        5 => Errno::EIO,
-        6 => Errno::ENXIO,
-        7 => Errno::E2BIG,
-        8 => Errno::ENOEXEC,
-        9 => Errno::EBADF,
-        10 => Errno::ECHILD,
-        11 => Errno::EDEADLK,
-        12 => Errno::ENOMEM,
-        13 => Errno::EACCES,
-        14 => Errno::EFAULT,
-        16 => Errno::EBUSY,
-        17 => Errno::EEXIST,
-        18 => Errno::EXDEV,
-        19 => Errno::ENODEV,
-        20 => Errno::ENOTDIR,
-        21 => Errno::EISDIR,
-        22 => Errno::EINVAL,
-        23 => Errno::ENFILE,
-        24 => Errno::EMFILE,
-        27 => Errno::EFBIG,
-        28 => Errno::ENOSPC,
-        29 => Errno::ESPIPE,
-        30 => Errno::EROFS,
-        31 => Errno::EMLINK,
-        32 => Errno::EPIPE,
-        33 => Errno::EDOM,
-        34 => Errno::ERANGE,
-        35 => Errno::EAGAIN,
-        36 => Errno::EINPROGRESS,
-        37 => Errno::EALREADY,
-        38 => Errno::ENOTSOCK,
-        39 => Errno::EDESTADDRREQ,
-        40 => Errno::EMSGSIZE,
-        41 => Errno::EPROTOTYPE,
-        42 => Errno::ENOPROTOOPT,
-        43 => Errno::EPROTONOSUPPORT,
-        45 | 102 => Errno::EOPNOTSUPP,
-        47 => Errno::EAFNOSUPPORT,
-        48 => Errno::EADDRINUSE,
-        49 => Errno::EADDRNOTAVAIL,
-        50 => Errno::ENETDOWN,
-        51 => Errno::ENETUNREACH,
-        52 => Errno::ENETRESET,
-        53 => Errno::ECONNABORTED,
-        54 => Errno::ECONNRESET,
-        55 => Errno::ENOBUFS,
-        56 => Errno::EISCONN,
-        57 => Errno::ENOTCONN,
-        58 => Errno::ESHUTDOWN,
-        60 => Errno::ETIMEDOUT,
-        61 => Errno::ECONNREFUSED,
-        62 => Errno::ELOOP,
-        63 => Errno::ENAMETOOLONG,
-        64 => Errno::EHOSTDOWN,
-        65 => Errno::EHOSTUNREACH,
-        66 => Errno::ENOTEMPTY,
-        70 => Errno::ESTALE,
-        78 => Errno::ENOSYS,
-        84 => Errno::EOVERFLOW,
-        89 => Errno::ECANCELED,
-        94 => Errno::EBADMSG,
-        100 => Errno::EPROTO,
-        101 => Errno::ETIME,
-        other => {
-            if other > 0 && other <= 65_535 {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                Errno::from_raw(other as u16)
-            } else {
-                Errno::EIO
-            }
-        }
-    }
+fn last_os_error() -> OsError {
+    OsError::from_darwin(last_raw_errno())
 }
 
 #[allow(unsafe_code)]
@@ -153,7 +77,7 @@ unsafe extern "Rust" {
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn __carbyne_start() -> ! {
     let _ = core::hint::black_box(main as *const () as usize);
-    exit(101)
+    os_exit(101)
 }
 
 #[cfg(all(not(test), not(miri), not(feature = "hosted")))]
@@ -181,7 +105,7 @@ unsafe extern "C" fn main(
         None
     } else {
         let mut buf = [0u8; 16];
-        if getrandom_fill(&mut buf).is_ok() {
+        if entropy_fill(&mut buf).is_ok() {
             let dst = STARTUP_RANDOM.0.get();
             // SAFETY: Guarded by `RANDOM_INIT` so this write executes at most once before any borrow.
             unsafe {
@@ -195,76 +119,111 @@ unsafe extern "C" fn main(
         }
     };
 
-    let exec_path = if apple.is_null() {
-        None
-    } else {
-        // SAFETY: `dyld` passes a NULL-terminated `apple` pointer array to `main`.
-        let first = unsafe { *apple };
-        if first.is_null() {
-            None
-        } else {
-            const PREFIX: &[u8] = b"executable_path=";
-            // SAFETY: `first` is a NUL-terminated string owned by the dyld startup frame.
-            let len = unsafe { crate::mem::c_string_len(first) };
-            // SAFETY: `first..first + len` is valid for reads.
-            let bytes = unsafe { core::slice::from_raw_parts(first, len) };
-            if bytes.starts_with(PREFIX) {
-                // SAFETY: `PREFIX.len() <= len`, so advancing stays within the same NUL-terminated string.
-                Some(unsafe { first.add(PREFIX.len()) })
-            } else {
-                Some(first)
-            }
-        }
-    };
-
     // SAFETY: `dyld` guarantees `argv`, `envp`, and `apple` strings remain immutable for `'static`.
     let proc_args = unsafe {
-        crate::ProcessArgs::from_darwin_main(
-            arg_count, argv, envp, page_size, random_ref, exec_path,
-        )
+        crate::ProcessArgs::from_darwin_main(arg_count, argv, envp, apple, page_size, random_ref)
     };
 
     crate::cpu::init_from_auxv(0, 0);
 
     // SAFETY: `__carbyne_main` is defined by `carbyne_sys::entry!` with `extern "Rust"` ABI.
     let code = unsafe { __carbyne_main(proc_args) };
-    exit(code)
+    os_exit(code)
+}
+
+pub(crate) fn embed_attach() -> Result<(), OsError> {
+    let _ = os_page_size();
+    crate::cpu::init_from_auxv(0, 0);
+    verify_beneath_confinement()
+}
+
+/// Verifies the host XNU kernel enforces `O_RESOLVE_BENEATH` (macOS 15.4+ / iOS 18.4+) rather
+/// than silently ignoring unknown open flags on older kernels.
+#[allow(unsafe_code)]
+pub(crate) fn verify_beneath_confinement() -> Result<(), OsError> {
+    // Open a non-root directory (`.`) so `..` attempts an actual escape beneath it.
+    // SAFETY: Variadic `openat` with `O_RDONLY | O_DIRECTORY | O_CLOEXEC` requires no mode arg.
+    let dir_fd = unsafe {
+        ffi::openat(
+            ffi::AT_FDCWD,
+            c".".as_ptr(),
+            ffi::O_RDONLY | ffi::O_DIRECTORY | ffi::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return Err(last_os_error());
+    }
+
+    // SAFETY: Variadic `openat` testing kernel enforcement of `O_RESOLVE_BENEATH` against `".."`.
+    let escape_fd = unsafe {
+        ffi::openat(
+            dir_fd,
+            c"..".as_ptr(),
+            ffi::O_RDONLY | ffi::O_DIRECTORY | ffi::O_CLOEXEC | ffi::O_RESOLVE_BENEATH,
+        )
+    };
+    let escape_err = if escape_fd < 0 {
+        Some(last_os_error())
+    } else {
+        // SAFETY: Closing freshly opened descriptor.
+        let _ = unsafe { ffi::close(escape_fd) };
+        None
+    };
+
+    // SAFETY: Closing freshly opened directory descriptor.
+    let _ = unsafe { ffi::close(dir_fd) };
+
+    match escape_err {
+        Some(err) if err.kind() == ErrorKind::NotCapable => Ok(()),
+        _ => Err(OsError::from_carbyne(ErrorKind::Unsupported)),
+    }
 }
 
 #[allow(unsafe_code)]
-pub fn close_fd(fd: Fd) -> Result<(), Errno> {
-    if fd.as_raw() < 0 {
-        return Err(Errno::EBADF);
+pub(crate) fn os_close(fd: Fd) -> Result<(), OsError> {
+    if fd.raw_inner() < 0 {
+        return Err(OsError::bad_handle());
     }
 
     // SAFETY: Closing a file descriptor cannot violate Rust memory safety.
-    let ret = unsafe { ffi::close(fd.as_raw()) };
+    let ret = unsafe { ffi::close(fd.raw_inner()) };
     if ret != 0 {
-        return Err(last_errno());
+        return Err(last_os_error());
     }
 
     Ok(())
 }
 
 #[allow(unsafe_code)]
-pub fn write(fd: Fd, buf: &[u8]) -> Result<usize, Errno> {
-    // SAFETY: `buf` is valid for reads of `buf.len()` bytes.
-    let ret = unsafe { ffi::write(fd.as_raw(), buf.as_ptr().cast(), buf.len()) };
+pub(crate) fn os_read(fd: Fd, buf: &mut [u8]) -> Result<usize, OsError> {
+    // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
+    let ret = unsafe { ffi::read(fd.raw_inner(), buf.as_mut_ptr().cast(), buf.len()) };
     if ret < 0 {
-        return Err(last_errno());
+        return Err(last_os_error());
     }
 
     Ok(ret.cast_unsigned())
 }
 
-pub fn write_all(fd: Fd, mut buf: &[u8]) -> Result<(), Errno> {
+#[allow(unsafe_code)]
+pub(crate) fn os_write(fd: Fd, buf: &[u8]) -> Result<usize, OsError> {
+    // SAFETY: `buf` is valid for reads of `buf.len()` bytes.
+    let ret = unsafe { ffi::write(fd.raw_inner(), buf.as_ptr().cast(), buf.len()) };
+    if ret < 0 {
+        return Err(last_os_error());
+    }
+
+    Ok(ret.cast_unsigned())
+}
+
+pub(crate) fn os_write_all(fd: Fd, mut buf: &[u8]) -> Result<(), OsError> {
     while !buf.is_empty() {
-        match write(fd, buf) {
-            Ok(0) => return Err(Errno::EPIPE),
+        match os_write(fd, buf) {
+            Ok(0) => return Err(OsError::broken_pipe()),
             Ok(n) => {
-                buf = buf.get(n..).ok_or(Errno::EINVAL)?;
+                buf = buf.get(n..).ok_or_else(OsError::invalid_input)?;
             }
-            Err(Errno::EINTR) => {}
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
             Err(err) => return Err(err),
         }
     }
@@ -273,13 +232,395 @@ pub fn write_all(fd: Fd, mut buf: &[u8]) -> Result<(), Errno> {
 }
 
 #[allow(unsafe_code)]
-pub fn exit(code: i32) -> ! {
-    // SAFETY: `_exit` terminates the process immediately without running C `atexit` handlers.
-    unsafe { ffi::_exit(code) }
+pub(crate) fn os_ftruncate(fd: Fd, len: u64) -> Result<(), OsError> {
+    let len_i64 = i64::try_from(len).map_err(|_| OsError::invalid_input())?;
+    // SAFETY: Truncating an open file descriptor cannot violate Rust memory safety.
+    let ret = unsafe { ffi::ftruncate(fd.raw_inner(), len_i64) };
+    if ret != 0 {
+        return Err(last_os_error());
+    }
+
+    Ok(())
 }
 
-pub fn exit_group(code: i32) -> ! {
-    exit(code)
+#[allow(unsafe_code)]
+pub(crate) fn os_open_dev_null() -> Result<Fd, OsError> {
+    // SAFETY: Variadic `openat` with no `O_CREAT` takes no mode argument.
+    let raw = unsafe {
+        ffi::openat(
+            ffi::AT_FDCWD,
+            c"/dev/null".as_ptr(),
+            ffi::O_RDWR | ffi::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(last_os_error());
+    }
+
+    Ok(Fd::from_raw_inner(raw))
+}
+
+#[allow(unsafe_code)]
+fn set_fd_cloexec(raw: c_int) -> Result<(), OsError> {
+    // SAFETY: Variadic `fcntl(fd, F_SETFD, FD_CLOEXEC)` sets close-on-exec flag.
+    let ret = unsafe { ffi::fcntl(raw, ffi::F_SETFD, ffi::FD_CLOEXEC) };
+    if ret != 0 {
+        return Err(last_os_error());
+    }
+
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+fn set_fd_nonblock(raw: c_int) -> Result<(), OsError> {
+    // SAFETY: Variadic `fcntl(fd, F_GETFL)` reads file status flags.
+    let flags = unsafe { ffi::fcntl(raw, ffi::F_GETFL) };
+    if flags < 0 {
+        return Err(last_os_error());
+    }
+
+    // SAFETY: Variadic `fcntl(fd, F_SETFL, flags | O_NONBLOCK)` enables non-blocking mode.
+    let ret = unsafe { ffi::fcntl(raw, ffi::F_SETFL, flags | ffi::O_NONBLOCK) };
+    if ret != 0 {
+        return Err(last_os_error());
+    }
+
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn os_pipe_cloexec() -> Result<(Fd, Fd), OsError> {
+    let mut fds: [c_int; 2] = [-1, -1];
+    // SAFETY: `fds` points to 2 writable `c_int` slots.
+    let ret = unsafe { ffi::pipe(fds.as_mut_ptr()) };
+    if ret != 0 {
+        return Err(last_os_error());
+    }
+
+    let [read_raw, write_raw] = fds;
+    if let Err(err) = set_fd_cloexec(read_raw).and_then(|()| set_fd_cloexec(write_raw)) {
+        // SAFETY: Closing freshly created pipe ends on setup error.
+        let _ = unsafe { ffi::close(read_raw) };
+        // SAFETY: Closing freshly created pipe ends on setup error.
+        let _ = unsafe { ffi::close(write_raw) };
+        return Err(err);
+    }
+
+    Ok((Fd::from_raw_inner(read_raw), Fd::from_raw_inner(write_raw)))
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn os_pipe_nonblock() -> Result<(Fd, Fd), OsError> {
+    let (r, w) = os_pipe_cloexec()?;
+    if let Err(err) = set_fd_nonblock(r.raw_inner()).and_then(|()| set_fd_nonblock(w.raw_inner())) {
+        let _ = os_close(r);
+        let _ = os_close(w);
+        return Err(err);
+    }
+
+    Ok((r, w))
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn os_open_at(
+    dir: Option<Fd>,
+    path: &CStr,
+    flags: OpenFlags,
+    resolve: ResolveMode,
+    mode: u32,
+) -> Result<Fd, OsError> {
+    let dir_fd = dir.map_or(ffi::AT_FDCWD, Fd::raw_inner);
+    let mut oflag: c_int = match (
+        flags.contains(OpenFlags::READ),
+        flags.contains(OpenFlags::WRITE),
+    ) {
+        (true, true) => ffi::O_RDWR,
+        (false, true) => ffi::O_WRONLY,
+        _ => ffi::O_RDONLY,
+    };
+
+    if flags.contains(OpenFlags::CREATE) {
+        oflag |= ffi::O_CREAT;
+    }
+
+    if flags.contains(OpenFlags::EXCLUSIVE) {
+        oflag |= ffi::O_EXCL;
+    }
+
+    if flags.contains(OpenFlags::TRUNCATE) {
+        oflag |= ffi::O_TRUNC;
+    }
+
+    if flags.contains(OpenFlags::APPEND) {
+        oflag |= ffi::O_APPEND;
+    }
+
+    if flags.contains(OpenFlags::NONBLOCK) {
+        oflag |= ffi::O_NONBLOCK;
+    }
+
+    if flags.contains(OpenFlags::DIRECTORY) {
+        oflag |= ffi::O_DIRECTORY;
+    }
+
+    if flags.contains(OpenFlags::NOFOLLOW) {
+        oflag |= ffi::O_NOFOLLOW;
+    }
+
+    if flags.contains(OpenFlags::CLOEXEC) {
+        oflag |= ffi::O_CLOEXEC;
+    }
+
+    if resolve.contains(ResolveMode::BENEATH) {
+        oflag |= ffi::O_RESOLVE_BENEATH;
+    }
+
+    if resolve.contains(ResolveMode::NO_SYMLINKS) {
+        oflag |= ffi::O_NOFOLLOW_ANY;
+        if dir.is_some() {
+            oflag |= ffi::O_RESOLVE_BENEATH;
+        }
+    }
+
+    let raw = if flags.contains(OpenFlags::CREATE) {
+        let mode_arg: c_uint = mode;
+        // SAFETY: `openat` is declared variadic (`...`); pass `c_uint` (promoted `mode_t`) when `O_CREAT` is set.
+        unsafe { ffi::openat(dir_fd, path.as_ptr(), oflag, mode_arg) }
+    } else {
+        // SAFETY: `openat` without `O_CREAT` takes no mode argument.
+        unsafe { ffi::openat(dir_fd, path.as_ptr(), oflag) }
+    };
+
+    if raw < 0 {
+        return Err(last_os_error());
+    }
+
+    if flags.contains(OpenFlags::DIRECT) {
+        let one: c_int = 1;
+        // SAFETY: Variadic `fcntl(fd, F_NOCACHE, 1)` enables cache-bypass direct I/O on Darwin.
+        let rc = unsafe { ffi::fcntl(raw, ffi::F_NOCACHE, one) };
+        if rc != 0 {
+            let err = last_os_error();
+            // SAFETY: Closing freshly opened descriptor on `F_NOCACHE` failure.
+            let _ = unsafe { ffi::close(raw) };
+            return Err(err);
+        }
+    }
+
+    Ok(Fd::from_raw_inner(raw))
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn os_mkdir_at(dir: Option<Fd>, name: LeafName<'_>, mode: u32) -> Result<(), OsError> {
+    let dir_fd = dir.map_or(ffi::AT_FDCWD, Fd::raw_inner);
+    let mode_u16 = u16::try_from(mode & 0o7777).unwrap_or(0o755);
+    // SAFETY: `name.as_cstr()` is a validated NUL-terminated single leaf component.
+    let ret = unsafe { ffi::mkdirat(dir_fd, name.as_cstr().as_ptr(), mode_u16) };
+    if ret != 0 {
+        return Err(last_os_error());
+    }
+
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn os_unlink_at(
+    dir: Option<Fd>,
+    name: LeafName<'_>,
+    flags: UnlinkFlags,
+) -> Result<(), OsError> {
+    let dir_fd = dir.map_or(ffi::AT_FDCWD, Fd::raw_inner);
+    let flag = if flags.contains(UnlinkFlags::REMOVE_DIR) {
+        ffi::AT_REMOVEDIR
+    } else {
+        0
+    };
+    // SAFETY: `name.as_cstr()` is a validated NUL-terminated single leaf component.
+    let ret = unsafe { ffi::unlinkat(dir_fd, name.as_cstr().as_ptr(), flag) };
+    if ret != 0 {
+        return Err(last_os_error());
+    }
+
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn os_rename_at(
+    old_dir: Option<Fd>,
+    old_name: LeafName<'_>,
+    new_dir: Option<Fd>,
+    new_name: LeafName<'_>,
+    flags: RenameFlags,
+) -> Result<(), OsError> {
+    let from_fd = old_dir.map_or(ffi::AT_FDCWD, Fd::raw_inner);
+    let to_fd = new_dir.map_or(ffi::AT_FDCWD, Fd::raw_inner);
+    let mut darwin_flags: c_uint = 0;
+    if flags.contains(RenameFlags::NO_REPLACE) {
+        darwin_flags |= ffi::RENAME_EXCL;
+    }
+
+    if flags.contains(RenameFlags::EXCHANGE) {
+        darwin_flags |= ffi::RENAME_SWAP;
+    }
+
+    // SAFETY: Both names are validated NUL-terminated single leaf components.
+    let ret = unsafe {
+        ffi::renameatx_np(
+            from_fd,
+            old_name.as_cstr().as_ptr(),
+            to_fd,
+            new_name.as_cstr().as_ptr(),
+            darwin_flags,
+        )
+    };
+    if ret != 0 {
+        return Err(last_os_error());
+    }
+
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn os_symlink_at(
+    target: &CStr,
+    new_dir: Option<Fd>,
+    link: LeafName<'_>,
+) -> Result<(), OsError> {
+    let dir_fd = new_dir.map_or(ffi::AT_FDCWD, Fd::raw_inner);
+    // SAFETY: `target` and `link` are valid NUL-terminated C strings.
+    let ret = unsafe { ffi::symlinkat(target.as_ptr(), dir_fd, link.as_cstr().as_ptr()) };
+    if ret != 0 {
+        return Err(last_os_error());
+    }
+
+    Ok(())
+}
+
+fn stat_to_file_stat(st: &ffi::Stat) -> FileStat {
+    let mode = u32::from(st.st_mode);
+    FileStat {
+        size: u64::try_from(st.st_size).unwrap_or(0),
+        blocks: u64::try_from(st.st_blocks).unwrap_or(0),
+        blksize: u32::try_from(st.st_blksize).unwrap_or(0),
+        mode,
+        nlink: u32::from(st.st_nlink),
+        uid: st.st_uid,
+        gid: st.st_gid,
+        ino: st.st_ino,
+        dev: u64::try_from(st.st_dev).unwrap_or(0),
+        kind: FileKind::from_posix_mode(mode),
+        mtime_sec: st.st_mtimespec.tv_sec,
+        mtime_nsec: u32::try_from(st.st_mtimespec.tv_nsec).unwrap_or(0),
+        atime_sec: st.st_atimespec.tv_sec,
+        atime_nsec: u32::try_from(st.st_atimespec.tv_nsec).unwrap_or(0),
+        ctime_sec: st.st_ctimespec.tv_sec,
+        ctime_nsec: u32::try_from(st.st_ctimespec.tv_nsec).unwrap_or(0),
+    }
+}
+
+const fn zero_stat() -> ffi::Stat {
+    let zero_ts = ffi::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    ffi::Stat {
+        st_dev: 0,
+        st_mode: 0,
+        st_nlink: 0,
+        st_ino: 0,
+        st_uid: 0,
+        st_gid: 0,
+        st_rdev: 0,
+        _pad0: 0,
+        st_atimespec: zero_ts,
+        st_mtimespec: zero_ts,
+        st_ctimespec: zero_ts,
+        st_birthtimespec: zero_ts,
+        st_size: 0,
+        st_blocks: 0,
+        st_blksize: 0,
+        st_flags: 0,
+        st_gen: 0,
+        st_lspare: 0,
+        st_qspare: [0; 2],
+    }
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn os_stat_at(dir: Option<Fd>, name: LeafName<'_>) -> Result<FileStat, OsError> {
+    let dir_fd = dir.map_or(ffi::AT_FDCWD, Fd::raw_inner);
+    let mut st = zero_stat();
+    // SAFETY: `AT_SYMLINK_NOFOLLOW` is always passed so leaf symlinks cannot escape `dir`.
+    let ret = unsafe {
+        ffi::fstatat(
+            dir_fd,
+            name.as_cstr().as_ptr(),
+            &raw mut st,
+            ffi::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if ret != 0 {
+        return Err(last_os_error());
+    }
+
+    Ok(stat_to_file_stat(&st))
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn os_fstat(fd: Fd) -> Result<FileStat, OsError> {
+    let mut st = zero_stat();
+    // SAFETY: `st` is a valid writable Darwin arm64 `struct stat`.
+    let ret = unsafe { ffi::fstat(fd.raw_inner(), &raw mut st) };
+    if ret != 0 {
+        return Err(last_os_error());
+    }
+
+    Ok(stat_to_file_stat(&st))
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn barrier_fsync(fd: Fd) -> Result<(), OsError> {
+    // SAFETY: Variadic `fcntl(fd, F_BARRIERFSYNC)` takes no additional arguments.
+    let ret = unsafe { ffi::fcntl(fd.raw_inner(), ffi::F_BARRIERFSYNC) };
+    if ret != 0 {
+        return Err(last_os_error());
+    }
+
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+fn confstr_path(name: c_int, buf: &mut [u8]) -> Result<usize, OsError> {
+    if buf.is_empty() {
+        return Err(OsError::invalid_input());
+    }
+
+    // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
+    let needed = unsafe { ffi::confstr(name, buf.as_mut_ptr().cast::<c_char>(), buf.len()) };
+    if needed == 0 {
+        return Err(last_os_error());
+    }
+
+    if needed > buf.len() {
+        return Err(OsError::no_space());
+    }
+
+    // `confstr` includes the trailing NUL byte in `needed`.
+    Ok(needed.saturating_sub(1))
+}
+
+pub(crate) fn temp_dir(buf: &mut [u8]) -> Result<usize, OsError> {
+    confstr_path(ffi::CS_DARWIN_USER_TEMP_DIR, buf)
+}
+
+pub(crate) fn cache_dir(buf: &mut [u8]) -> Result<usize, OsError> {
+    confstr_path(ffi::CS_DARWIN_USER_CACHE_DIR, buf)
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn os_exit(code: i32) -> ! {
+    // SAFETY: `_exit` terminates the process immediately without running C `atexit` handlers.
+    unsafe { ffi::_exit(code) }
 }
 
 #[cfg(all(not(test), not(feature = "hosted")))]
@@ -289,30 +630,36 @@ pub(crate) fn abort() -> ! {
     unsafe { ffi::abort() }
 }
 
-#[cfg(all(not(miri), not(target_arch = "x86_64")))]
-pub fn ensure_os_page_aligned(page_size: usize) -> Result<(), Errno> {
+pub(crate) fn ensure_page_aligned(page_size: usize) -> Result<(), OsError> {
     let os_pg = os_page_size();
     if page_size < os_pg || !page_size.is_multiple_of(os_pg) {
-        return Err(Errno::EINVAL);
+        return Err(OsError::invalid_input());
     }
 
     Ok(())
 }
 
-#[allow(unsafe_code)]
-pub fn mmap_anonymous(len: usize, prot: usize, extra_flags: usize) -> Result<NonNull<u8>, Errno> {
-    if extra_flags != 0 {
-        return Err(Errno::EOPNOTSUPP);
+const fn prot_to_darwin(prot: MemProt) -> c_int {
+    let mut bits: c_int = 0;
+    if prot.contains_read() {
+        bits |= 0x1;
     }
 
-    let prot_i32 = c_int::try_from(prot).map_err(|_| Errno::EINVAL)?;
-    // SAFETY: Anonymous private `mmap` with `addr = NULL`, `fd = -1`, `offset = 0` creates a
-    // fresh disjoint mapping without mutating existing Rust allocations.
+    if prot.contains_write() {
+        bits |= 0x2;
+    }
+
+    bits
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn mem_reserve(len: usize, prot: MemProt) -> Result<NonNull<u8>, OsError> {
+    // SAFETY: Anonymous private `mmap` creates a disjoint mapping without mutating live Rust state.
     let raw = unsafe {
         ffi::mmap(
             core::ptr::null_mut(),
             len,
-            prot_i32,
+            prot_to_darwin(prot),
             ffi::MAP_PRIVATE | ffi::MAP_ANON,
             -1,
             0,
@@ -320,22 +667,25 @@ pub fn mmap_anonymous(len: usize, prot: usize, extra_flags: usize) -> Result<Non
     };
 
     if raw == ffi::MAP_FAILED {
-        return Err(last_errno());
+        return Err(last_os_error());
     }
 
-    NonNull::new(raw.cast::<u8>()).ok_or(Errno::ENOMEM)
+    NonNull::new(raw.cast::<u8>()).ok_or_else(OsError::out_of_memory)
 }
 
 /// # Safety
 ///
 /// `[ptr..ptr + len]` must be page-aligned and belong to a mapping owned by the caller.
 #[allow(unsafe_code)]
-pub unsafe fn mprotect_region(ptr: NonNull<u8>, len: usize, prot: usize) -> Result<(), Errno> {
-    let prot_i32 = c_int::try_from(prot).map_err(|_| Errno::EINVAL)?;
+pub(crate) unsafe fn mem_protect(
+    ptr: NonNull<u8>,
+    len: usize,
+    prot: MemProt,
+) -> Result<(), OsError> {
     // SAFETY: Caller guarantees `[ptr..ptr + len]` is a valid owned page-aligned mapping span.
-    let ret = unsafe { ffi::mprotect(ptr.as_ptr().cast(), len, prot_i32) };
+    let ret = unsafe { ffi::mprotect(ptr.as_ptr().cast(), len, prot_to_darwin(prot)) };
     if ret != 0 {
-        return Err(last_errno());
+        return Err(last_os_error());
     }
 
     Ok(())
@@ -343,39 +693,32 @@ pub unsafe fn mprotect_region(ptr: NonNull<u8>, len: usize, prot: usize) -> Resu
 
 /// # Safety
 ///
-/// `[ptr..ptr + len]` must belong to a mapping owned by the caller, and `advice` must preserve
-/// memory safety of live borrows.
+/// `[ptr..ptr + len]` must belong to a mapping owned by the caller.
 #[allow(unsafe_code)]
-pub unsafe fn madvise_region(ptr: NonNull<u8>, len: usize, advice: usize) -> Result<(), Errno> {
-    if advice == MADV_POPULATE_WRITE {
-        // Darwin has no `MADV_POPULATE_WRITE`; trigger the caller's writable page-touch loop.
-        return Err(Errno::EOPNOTSUPP);
+pub(crate) const unsafe fn mem_advise(
+    _ptr: NonNull<u8>,
+    _len: usize,
+    advice: MemAdvice,
+) -> Result<(), OsError> {
+    match advice {
+        MemAdvice::PopulateWrite => Err(OsError::unsupported()),
+        MemAdvice::TransparentHugePage | MemAdvice::DontDump => Ok(()),
     }
-
-    if advice == MADV_HUGEPAGE || advice == MADV_DONTDUMP {
-        // Best-effort Linux-only hints are documented no-ops on Darwin.
-        return Ok(());
-    }
-
-    let adv_i32 = c_int::try_from(advice).map_err(|_| Errno::EINVAL)?;
-    // SAFETY: Caller guarantees `[ptr..ptr + len]` is an owned mapping and `advice` is safe.
-    let ret = unsafe { ffi::madvise(ptr.as_ptr().cast(), len, adv_i32) };
-    if ret != 0 {
-        return Err(last_errno());
-    }
-
-    Ok(())
 }
 
 /// # Safety
 ///
 /// `[ptr..ptr + len]` must belong to a valid mapping owned by the caller.
 #[allow(unsafe_code)]
-pub unsafe fn mlock_region(ptr: NonNull<u8>, len: usize, _on_fault: bool) -> Result<(), Errno> {
+pub(crate) unsafe fn mem_lock(
+    ptr: NonNull<u8>,
+    len: usize,
+    _on_fault: bool,
+) -> Result<(), OsError> {
     // SAFETY: `mlock` pins pages into RAM without modifying memory contents.
     let ret = unsafe { ffi::mlock(ptr.as_ptr().cast(), len) };
     if ret != 0 {
-        return Err(last_errno());
+        return Err(last_os_error());
     }
 
     Ok(())
@@ -385,11 +728,11 @@ pub unsafe fn mlock_region(ptr: NonNull<u8>, len: usize, _on_fault: bool) -> Res
 ///
 /// `[ptr..ptr + len]` must be a page-aligned mapping exclusively owned by the caller with no live borrows.
 #[allow(unsafe_code)]
-pub unsafe fn munmap_region(ptr: NonNull<u8>, len: usize) -> Result<(), Errno> {
+pub(crate) unsafe fn mem_unmap(ptr: NonNull<u8>, len: usize) -> Result<(), OsError> {
     // SAFETY: Caller guarantees exclusive ownership and no live references into `[ptr..ptr + len]`.
     let ret = unsafe { ffi::munmap(ptr.as_ptr().cast(), len) };
     if ret != 0 {
-        return Err(last_errno());
+        return Err(last_os_error());
     }
 
     Ok(())
@@ -397,51 +740,55 @@ pub unsafe fn munmap_region(ptr: NonNull<u8>, len: usize) -> Result<(), Errno> {
 
 /// Darwin clock handle backed by `libSystem` (`clock_gettime_nsec_np` / `clock_gettime`).
 #[derive(Debug, Clone, Copy)]
-pub struct OsClockSource;
+pub(crate) struct OsClockSource;
 
+#[allow(clippy::unused_self)]
 impl OsClockSource {
     #[must_use]
-    pub const fn syscall_only() -> Self {
+    pub(crate) const fn syscall_only() -> Self {
         Self
     }
 
     #[must_use]
-    #[allow(clippy::missing_const_for_fn)]
-    pub fn from_args(_args: crate::ProcessArgs) -> Self {
+    pub(crate) const fn from_start_info(_start: StartInfo) -> Self {
         Self
     }
 
     #[must_use]
-    pub const fn uses_vdso(self) -> bool {
+    pub(crate) const fn uses_vdso(self) -> bool {
         false
     }
 
     #[inline]
-    pub fn monotonic_nanos(self) -> Result<u64, Errno> {
-        monotonic_nanos()
+    pub(crate) fn now_nanos_os(self, clock: ClockId) -> Result<u64, OsError> {
+        clock_now_nanos(clock)
     }
 
     #[inline]
-    pub fn realtime_clock(self) -> Result<(i64, u32), Errno> {
-        realtime_clock()
+    pub(crate) fn wall_clock_os(self) -> Result<(i64, u32), OsError> {
+        clock_wall()
     }
 }
 
-/// Monotonic nanoseconds pausing across system sleep (`CLOCK_UPTIME_RAW`, matching Linux `CLOCK_MONOTONIC`).
 #[allow(unsafe_code)]
-pub fn monotonic_nanos() -> Result<u64, Errno> {
-    // SAFETY: `CLOCK_UPTIME_RAW` is a valid Darwin clock ID; returns `0` and sets `errno` on failure.
-    let ns = unsafe { ffi::clock_gettime_nsec_np(ffi::CLOCK_UPTIME_RAW) };
+pub(crate) fn clock_now_nanos(clock: ClockId) -> Result<u64, OsError> {
+    let raw_id = match clock {
+        ClockId::Monotonic => ffi::CLOCK_UPTIME_RAW,
+        ClockId::Boot => ffi::CLOCK_MONOTONIC_RAW,
+        ClockId::Wall => ffi::CLOCK_REALTIME,
+    };
+
+    // SAFETY: Valid Darwin clock ID; returns `0` and sets `errno` on failure.
+    let ns = unsafe { ffi::clock_gettime_nsec_np(raw_id) };
     if ns == 0 {
-        return Err(last_errno());
+        return Err(last_os_error());
     }
 
     Ok(ns)
 }
 
-/// Wall-clock `(secs, subsec_nanos)` since `1970-01-01T00:00:00Z` via `CLOCK_REALTIME`.
 #[allow(unsafe_code)]
-pub fn realtime_clock() -> Result<(i64, u32), Errno> {
+pub(crate) fn clock_wall() -> Result<(i64, u32), OsError> {
     let mut ts = ffi::Timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -450,20 +797,19 @@ pub fn realtime_clock() -> Result<(i64, u32), Errno> {
     // SAFETY: `ts` is a valid writable `struct timespec`.
     let ret = unsafe { ffi::clock_gettime(ffi::CLOCK_REALTIME, &raw mut ts) };
     if ret != 0 {
-        return Err(last_errno());
+        return Err(last_os_error());
     }
 
-    let nsec = u32::try_from(ts.tv_nsec).map_err(|_| Errno::EINVAL)?;
+    let nsec = u32::try_from(ts.tv_nsec).map_err(|_| OsError::invalid_input())?;
     if nsec >= 1_000_000_000 {
-        return Err(Errno::EINVAL);
+        return Err(OsError::invalid_input());
     }
 
     Ok((ts.tv_sec, nsec))
 }
 
-/// Reads up to `256` bytes of OS cryptographic entropy via `getentropy(2)`.
 #[allow(unsafe_code)]
-pub fn getrandom(buf: &mut [u8]) -> Result<usize, Errno> {
+pub(crate) fn entropy_read(buf: &mut [u8]) -> Result<usize, OsError> {
     const MAX_GETENTROPY_LEN: usize = 256;
 
     if buf.is_empty() {
@@ -474,24 +820,22 @@ pub fn getrandom(buf: &mut [u8]) -> Result<usize, Errno> {
     // SAFETY: `buf` is valid for writes of at least `step` bytes, and `step <= 256`.
     let ret = unsafe { ffi::getentropy(buf.as_mut_ptr().cast(), step) };
     if ret != 0 {
-        return Err(last_errno());
+        return Err(last_os_error());
     }
 
     Ok(step)
 }
 
-/// Fills the entirety of `buf` with OS entropy via 256-byte chunked `getentropy(2)`.
-pub fn getrandom_fill(buf: &mut [u8]) -> Result<(), Errno> {
+pub(crate) fn entropy_fill(buf: &mut [u8]) -> Result<(), OsError> {
     for chunk in buf.chunks_mut(256) {
-        let _ = getrandom(chunk)?;
+        let _ = entropy_read(chunk)?;
     }
 
     Ok(())
 }
 
-/// Queries cumulative minor and major page-fault counts for the calling process (`getrusage`).
 #[allow(unsafe_code)]
-pub fn page_fault_counts() -> Result<PageFaults, Errno> {
+pub(crate) fn os_page_fault_counts() -> Result<PageFaults, OsError> {
     let mut ru = ffi::Rusage {
         ru_utime: ffi::Timeval {
             tv_sec: 0,
@@ -515,12 +859,708 @@ pub fn page_fault_counts() -> Result<PageFaults, Errno> {
     // SAFETY: `ru` is a valid writable `struct rusage` matching Darwin arm64 ABI.
     let ret = unsafe { ffi::getrusage(ffi::RUSAGE_SELF, &raw mut ru) };
     if ret != 0 {
-        return Err(last_errno());
+        return Err(last_os_error());
     }
 
-    let minor = u64::try_from(ru.ru_minflt).map_err(|_| Errno::EINVAL)?;
-    let major = u64::try_from(ru.ru_majflt).map_err(|_| Errno::EINVAL)?;
+    let minor = u64::try_from(ru.ru_minflt).map_err(|_| OsError::invalid_input())?;
+    let major = u64::try_from(ru.ru_majflt).map_err(|_| OsError::invalid_input())?;
     Ok(PageFaults { minor, major })
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn wait_on_u32(
+    addr: &AtomicU32,
+    expected: u32,
+    timeout_ns: Option<u64>,
+) -> Result<(), OsError> {
+    let raw_ptr = core::ptr::from_ref(addr).cast_mut().cast::<c_void>();
+    let ret = timeout_ns.map_or_else(
+        || {
+            // SAFETY: `addr` is an aligned 4-byte atomic word; `os_sync_wait_on_address` only reads it.
+            unsafe {
+                ffi::os_sync_wait_on_address(
+                    raw_ptr,
+                    u64::from(expected),
+                    size_of::<u32>(),
+                    ffi::OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                )
+            }
+        },
+        |ns| {
+            // SAFETY: `addr` is an aligned 4-byte atomic word; `ns > 0` enforced by caller.
+            unsafe {
+                ffi::os_sync_wait_on_address_with_timeout(
+                    raw_ptr,
+                    u64::from(expected),
+                    size_of::<u32>(),
+                    ffi::OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                    ffi::OS_CLOCK_MACH_ABSOLUTE_TIME,
+                    ns,
+                )
+            }
+        },
+    );
+
+    if ret >= 0 {
+        return Ok(());
+    }
+
+    let err = last_os_error();
+    if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) {
+        return Ok(());
+    }
+
+    Err(err)
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn wake_one(addr: &AtomicU32) -> Result<usize, OsError> {
+    let raw_ptr = core::ptr::from_ref(addr).cast_mut().cast::<c_void>();
+    // SAFETY: `addr` is an aligned 4-byte atomic word.
+    let ret = unsafe {
+        ffi::os_sync_wake_by_address_any(
+            raw_ptr,
+            size_of::<u32>(),
+            ffi::OS_SYNC_WAKE_BY_ADDRESS_NONE,
+        )
+    };
+    if ret == 0 {
+        return Ok(1);
+    }
+
+    let raw_err = last_raw_errno();
+    if raw_err == ffi::ENOENT {
+        return Ok(0);
+    }
+
+    Err(OsError::from_darwin(raw_err))
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn wake_all(addr: &AtomicU32) -> Result<usize, OsError> {
+    let raw_ptr = core::ptr::from_ref(addr).cast_mut().cast::<c_void>();
+    // SAFETY: `addr` is an aligned 4-byte atomic word.
+    let ret = unsafe {
+        ffi::os_sync_wake_by_address_all(
+            raw_ptr,
+            size_of::<u32>(),
+            ffi::OS_SYNC_WAKE_BY_ADDRESS_NONE,
+        )
+    };
+    if ret == 0 {
+        return Ok(1);
+    }
+
+    let raw_err = last_raw_errno();
+    if raw_err == ffi::ENOENT {
+        return Ok(0);
+    }
+
+    Err(OsError::from_darwin(raw_err))
+}
+
+const fn qos_to_darwin(qos: QosClass) -> c_uint {
+    match qos {
+        QosClass::UserInteractive => ffi::QOS_CLASS_USER_INTERACTIVE,
+        QosClass::UserInitiated => ffi::QOS_CLASS_USER_INITIATED,
+        QosClass::Default => ffi::QOS_CLASS_DEFAULT,
+        QosClass::Utility => ffi::QOS_CLASS_UTILITY,
+        QosClass::Background => ffi::QOS_CLASS_BACKGROUND,
+    }
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn set_current_qos(qos: QosClass) -> Result<(), OsError> {
+    // SAFETY: Sets the calling thread's QoS class via `libSystem`.
+    let ret = unsafe { ffi::pthread_set_qos_class_self_np(qos_to_darwin(qos), 0) };
+    if ret != 0 {
+        return Err(OsError::from_darwin(ret));
+    }
+
+    Ok(())
+}
+
+#[derive(Debug)]
+pub(crate) struct OsThreadHandle {
+    pthread: ffi::PthreadT,
+}
+
+// SAFETY: `pthread_t` is an opaque OS thread handle transferable across threads for `pthread_join`.
+#[allow(unsafe_code)]
+unsafe impl Send for OsThreadHandle {}
+
+impl OsThreadHandle {
+    #[allow(unsafe_code)]
+    pub(crate) fn join(self) -> Result<(), OsError> {
+        // SAFETY: `self.pthread` was created by `pthread_create` and is joined at most once.
+        let ret = unsafe { ffi::pthread_join(self.pthread, core::ptr::null_mut()) };
+        if ret != 0 {
+            return Err(OsError::from_darwin(ret));
+        }
+
+        Ok(())
+    }
+}
+
+#[allow(unsafe_code)]
+extern "C" fn darwin_thread_trampoline(ctx: *mut c_void) -> *mut c_void {
+    if !ctx.is_null() {
+        // SAFETY: `ctx` points to a valid caller-pinned `ThreadStart` stored on the thread's stack.
+        let start = unsafe { *ctx.cast::<ThreadStart>() };
+        let _ = (start.entry)(start.arg);
+    }
+
+    core::ptr::null_mut()
+}
+
+/// # Safety
+///
+/// Caller guarantees `[stack_base..stack_base + stack_size)` is page-aligned writable memory
+/// remaining alive until `OsThreadHandle::join`, and `start` remains valid until child exit.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn thread_spawn_on_stack(
+    stack_base: *mut u8,
+    stack_size: usize,
+    _tid_slot: &AtomicU32,
+    start: *const ThreadStart,
+) -> Result<OsThreadHandle, OsError> {
+    let pg = os_page_size();
+    if stack_base.is_null()
+        || !stack_base.addr().is_multiple_of(pg)
+        || stack_size < pg
+        || !stack_size.is_multiple_of(pg)
+    {
+        return Err(OsError::invalid_input());
+    }
+
+    let mut attr = ffi::PthreadAttr {
+        sig: 0,
+        opaque: [0; 56],
+    };
+
+    // SAFETY: `attr` is valid writable storage for `pthread_attr_t`.
+    let init_rc = unsafe { ffi::pthread_attr_init(&raw mut attr) };
+    if init_rc != 0 {
+        return Err(OsError::from_darwin(init_rc));
+    }
+
+    // SAFETY: `stack_base` and `stack_size` are full OS page multiples owned by the caller.
+    let stack_rc =
+        unsafe { ffi::pthread_attr_setstack(&raw mut attr, stack_base.cast(), stack_size) };
+    if stack_rc != 0 {
+        // SAFETY: Destroying initialized `pthread_attr_t`.
+        let _ = unsafe { ffi::pthread_attr_destroy(&raw mut attr) };
+        return Err(OsError::from_darwin(stack_rc));
+    }
+
+    // Run shard and worker threads at `QOS_CLASS_USER_INITIATED` by default (E18).
+    // SAFETY: `attr` is initialized and `QOS_CLASS_USER_INITIATED` is a valid QoS class.
+    let qos_rc = unsafe {
+        ffi::pthread_attr_set_qos_class_np(&raw mut attr, ffi::QOS_CLASS_USER_INITIATED, 0)
+    };
+    if qos_rc != 0 {
+        // SAFETY: Destroying initialized `pthread_attr_t`.
+        let _ = unsafe { ffi::pthread_attr_destroy(&raw mut attr) };
+        return Err(OsError::from_darwin(qos_rc));
+    }
+
+    let mut pthread: ffi::PthreadT = core::ptr::null_mut();
+    // SAFETY: `attr` is valid, `darwin_thread_trampoline` matches C `void* (*)(void*)`, and
+    // `start` remains valid until `pthread_join` returns.
+    let create_rc = unsafe {
+        ffi::pthread_create(
+            &raw mut pthread,
+            &raw const attr,
+            darwin_thread_trampoline,
+            start.cast_mut().cast(),
+        )
+    };
+
+    // SAFETY: Destroying initialized `pthread_attr_t` after `pthread_create`.
+    let _ = unsafe { ffi::pthread_attr_destroy(&raw mut attr) };
+
+    if create_rc != 0 {
+        return Err(OsError::from_darwin(create_rc));
+    }
+
+    Ok(OsThreadHandle { pthread })
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn thread_set_current_name(name: &CStr) -> Result<(), OsError> {
+    // SAFETY: `name` is a valid NUL-terminated C string.
+    let ret = unsafe { ffi::pthread_setname_np(name.as_ptr()) };
+    if ret != 0 {
+        return Err(OsError::from_darwin(ret));
+    }
+
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn thread_current_tid() -> u64 {
+    let mut tid = 0u64;
+    // SAFETY: Passing NULL queries the calling thread's unique 64-bit ID.
+    let _ = unsafe { ffi::pthread_threadid_np(core::ptr::null_mut(), &raw mut tid) };
+    tid
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn thread_yield_now() {
+    // SAFETY: `sched_yield` takes no arguments and yields the calling thread.
+    let _ = unsafe { ffi::sched_yield() };
+}
+
+#[allow(unsafe_code)]
+fn sysctl_u32(name: &CStr) -> Option<u32> {
+    let mut val: u32 = 0;
+    let mut len = size_of::<u32>();
+    // SAFETY: `name` is a NUL-terminated C string; `val` and `len` are valid stack locals.
+    let ret = unsafe {
+        ffi::sysctlbyname(
+            name.as_ptr(),
+            (&raw mut val).cast(),
+            &raw mut len,
+            core::ptr::null(),
+            0,
+        )
+    };
+    if ret == 0 && len == size_of::<u32>() {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn discover_topology(config: TopologyConfig) -> TopologyMap {
+    let nlevels = sysctl_u32(c"hw.nperflevels").unwrap_or(0);
+    let mut candidates = [CoreInfo {
+        shard_id: crate::ShardId::ZERO,
+        cpu_id: 0,
+        smt_primary_cpu: 0,
+        core_id: 0,
+        package_id: 0,
+        ccx_id: 0,
+        numa_node: 0,
+        capacity: 1024,
+        raw_perf: 1024,
+        is_performance_core: true,
+    }; MAX_SHARDS];
+    let mut count = 0usize;
+
+    if nlevels >= 2 {
+        let p_cores = sysctl_u32(c"hw.perflevel0.physicalcpu").unwrap_or(0) as usize;
+        let e_cores = sysctl_u32(c"hw.perflevel1.physicalcpu").unwrap_or(0) as usize;
+
+        for _ in 0..p_cores {
+            if count >= MAX_SHARDS {
+                break;
+            }
+
+            if let Some(slot) = candidates.get_mut(count) {
+                let id = count as u16;
+                *slot = CoreInfo {
+                    shard_id: crate::ShardId::new(id),
+                    cpu_id: id,
+                    smt_primary_cpu: id,
+                    core_id: id,
+                    package_id: 0,
+                    ccx_id: 0,
+                    numa_node: 0,
+                    capacity: 1024,
+                    raw_perf: 1024,
+                    is_performance_core: true,
+                };
+                count += 1;
+            }
+        }
+
+        for _ in 0..e_cores {
+            if count >= MAX_SHARDS {
+                break;
+            }
+
+            if let Some(slot) = candidates.get_mut(count) {
+                let id = count as u16;
+                *slot = CoreInfo {
+                    shard_id: crate::ShardId::new(id),
+                    cpu_id: id,
+                    smt_primary_cpu: id,
+                    core_id: id,
+                    package_id: 0,
+                    ccx_id: 1,
+                    numa_node: 0,
+                    capacity: 512,
+                    raw_perf: 512,
+                    is_performance_core: false,
+                };
+                count += 1;
+            }
+        }
+    }
+
+    if count == 0 {
+        let phys = sysctl_u32(c"hw.physicalcpu")
+            .or_else(|| sysctl_u32(c"hw.logicalcpu"))
+            .unwrap_or(1) as usize;
+        for _ in 0..phys.min(MAX_SHARDS) {
+            if let Some(slot) = candidates.get_mut(count) {
+                let id = count as u16;
+                *slot = CoreInfo {
+                    shard_id: crate::ShardId::new(id),
+                    cpu_id: id,
+                    smt_primary_cpu: id,
+                    core_id: id,
+                    package_id: 0,
+                    ccx_id: 0,
+                    numa_node: 0,
+                    capacity: 1024,
+                    raw_perf: 1024,
+                    is_performance_core: true,
+                };
+                count += 1;
+            }
+        }
+    }
+
+    let Some(slice) = candidates.get(..count) else {
+        return SINGLE_SHARD_TOPOLOGY;
+    };
+
+    TopologyMap::from_cores(slice, config)
+}
+
+#[allow(unsafe_code)]
+fn set_sockopt_int(fd: Fd, level: c_int, opt: c_int, val: c_int) -> Result<(), OsError> {
+    const OPT_LEN: u32 = 4;
+    const _: () = assert!(size_of::<c_int>() == OPT_LEN as usize);
+    // SAFETY: `val` is a valid 4-byte `c_int` matching `OPT_LEN`.
+    let ret =
+        unsafe { ffi::setsockopt(fd.raw_inner(), level, opt, (&raw const val).cast(), OPT_LEN) };
+    if ret != 0 {
+        return Err(last_os_error());
+    }
+
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn net_socket(
+    domain: SocketDomain,
+    ty: SocketType,
+    protocol: SocketProtocol,
+    flags: SocketFlags,
+) -> Result<Fd, OsError> {
+    let dom = match domain {
+        SocketDomain::Ipv4 => ffi::AF_INET,
+        SocketDomain::Ipv6 => ffi::AF_INET6,
+    };
+    let sock_ty = match ty {
+        SocketType::Stream => ffi::SOCK_STREAM,
+        SocketType::Datagram => ffi::SOCK_DGRAM,
+    };
+    let proto = match protocol {
+        SocketProtocol::Default => 0,
+        SocketProtocol::Tcp => ffi::IPPROTO_TCP,
+        SocketProtocol::Udp => ffi::IPPROTO_UDP,
+    };
+
+    // SAFETY: Creating a socket descriptor cannot violate Rust memory safety.
+    let raw = unsafe { ffi::socket(dom, sock_ty, proto) };
+    if raw < 0 {
+        return Err(last_os_error());
+    }
+
+    let fd = Fd::from_raw_inner(raw);
+
+    // Suppress SIGPIPE on every newly created Darwin socket (E21).
+    if let Err(err) = set_sockopt_int(fd, ffi::SOL_SOCKET, ffi::SO_NOSIGPIPE, 1) {
+        let _ = os_close(fd);
+        return Err(err);
+    }
+
+    if flags.contains(SocketFlags::CLOEXEC)
+        && let Err(err) = set_fd_cloexec(raw)
+    {
+        let _ = os_close(fd);
+        return Err(err);
+    }
+
+    if flags.contains(SocketFlags::NONBLOCK)
+        && let Err(err) = set_fd_nonblock(raw)
+    {
+        let _ = os_close(fd);
+        return Err(err);
+    }
+
+    Ok(fd)
+}
+
+pub(crate) fn net_set_reuseaddr(fd: Fd, enabled: bool) -> Result<(), OsError> {
+    set_sockopt_int(fd, ffi::SOL_SOCKET, ffi::SO_REUSEADDR, c_int::from(enabled))
+}
+
+pub(crate) fn net_set_reuseport(fd: Fd, enabled: bool) -> Result<(), OsError> {
+    set_sockopt_int(fd, ffi::SOL_SOCKET, ffi::SO_REUSEPORT, c_int::from(enabled))
+}
+
+pub(crate) fn net_set_v6only(fd: Fd, enabled: bool) -> Result<(), OsError> {
+    set_sockopt_int(
+        fd,
+        ffi::IPPROTO_IPV6,
+        ffi::IPV6_V6ONLY,
+        c_int::from(enabled),
+    )
+}
+
+pub(crate) fn net_set_nodelay(fd: Fd, enabled: bool) -> Result<(), OsError> {
+    set_sockopt_int(fd, ffi::IPPROTO_TCP, ffi::TCP_NODELAY, c_int::from(enabled))
+}
+
+pub(crate) fn net_set_keepalive(fd: Fd, enabled: bool) -> Result<(), OsError> {
+    set_sockopt_int(fd, ffi::SOL_SOCKET, ffi::SO_KEEPALIVE, c_int::from(enabled))
+}
+
+fn encode_darwin_sockaddr(addr: OsSockAddr, buf: &mut [u8; 28]) -> u32 {
+    buf.fill(0);
+    match addr {
+        OsSockAddr::V4 { ip, port } => {
+            let [p0, p1] = port.to_be_bytes();
+            if let Some(s) = buf.get_mut(..16) {
+                s.copy_from_slice(&[
+                    16, 2, p0, p1, ip[0], ip[1], ip[2], ip[3], 0, 0, 0, 0, 0, 0, 0, 0,
+                ]);
+            }
+
+            16
+        }
+        OsSockAddr::V6 {
+            ip,
+            port,
+            flowinfo,
+            scope_id,
+        } => {
+            let [p0, p1] = port.to_be_bytes();
+            let [f0, f1, f2, f3] = flowinfo.to_be_bytes();
+            let [s0, s1, s2, s3] = scope_id.to_ne_bytes();
+            if let Some(h) = buf.get_mut(0..8) {
+                h.copy_from_slice(&[28, 30, p0, p1, f0, f1, f2, f3]);
+            }
+
+            if let Some(a) = buf.get_mut(8..24) {
+                a.copy_from_slice(&ip);
+            }
+
+            if let Some(sc) = buf.get_mut(24..28) {
+                sc.copy_from_slice(&[s0, s1, s2, s3]);
+            }
+
+            28
+        }
+    }
+}
+
+fn decode_darwin_sockaddr(buf: &[u8], len: u32) -> Result<OsSockAddr, OsError> {
+    let slice = buf.get(..len as usize).ok_or_else(OsError::invalid_input)?;
+    let family = *slice.get(1).ok_or_else(OsError::invalid_input)?;
+    match i32::from(family) {
+        ffi::AF_INET => {
+            let b: [u8; 16] = slice
+                .get(..16)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(OsError::invalid_input)?;
+            Ok(OsSockAddr::V4 {
+                ip: [b[4], b[5], b[6], b[7]],
+                port: u16::from_be_bytes([b[2], b[3]]),
+            })
+        }
+        ffi::AF_INET6 => {
+            let b: [u8; 28] = slice
+                .get(..28)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(OsError::invalid_input)?;
+            let ip: [u8; 16] = b
+                .get(8..24)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(OsError::invalid_input)?;
+            Ok(OsSockAddr::V6 {
+                ip,
+                port: u16::from_be_bytes([b[2], b[3]]),
+                flowinfo: u32::from_be_bytes([b[4], b[5], b[6], b[7]]),
+                scope_id: u32::from_ne_bytes([b[24], b[25], b[26], b[27]]),
+            })
+        }
+        _ => Err(OsError::unsupported()),
+    }
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn net_bind(fd: Fd, addr: OsSockAddr) -> Result<(), OsError> {
+    let mut raw = [0u8; 28];
+    let len = encode_darwin_sockaddr(addr, &mut raw);
+    // SAFETY: `raw` is valid for reads of `len` bytes matching Darwin `sockaddr_in`/`sockaddr_in6`.
+    let ret = unsafe { ffi::bind(fd.raw_inner(), raw.as_ptr().cast(), len) };
+    if ret != 0 {
+        return Err(last_os_error());
+    }
+
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn net_listen(fd: Fd, backlog: u32) -> Result<(), OsError> {
+    let bl = c_int::try_from(backlog).unwrap_or(c_int::MAX);
+    // SAFETY: `listen` takes a descriptor and backlog integer.
+    let ret = unsafe { ffi::listen(fd.raw_inner(), bl) };
+    if ret != 0 {
+        return Err(last_os_error());
+    }
+
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn net_local_addr(fd: Fd) -> Result<OsSockAddr, OsError> {
+    let mut raw = [0u8; 128];
+    let mut len = 128u32;
+    // SAFETY: `raw` is valid for writes of `128` bytes.
+    let ret = unsafe { ffi::getsockname(fd.raw_inner(), raw.as_mut_ptr().cast(), &raw mut len) };
+    if ret != 0 {
+        return Err(last_os_error());
+    }
+
+    decode_darwin_sockaddr(&raw, len)
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn net_peer_addr(fd: Fd) -> Result<OsSockAddr, OsError> {
+    let mut raw = [0u8; 128];
+    let mut len = 128u32;
+    // SAFETY: `raw` is valid for writes of `128` bytes.
+    let ret = unsafe { ffi::getpeername(fd.raw_inner(), raw.as_mut_ptr().cast(), &raw mut len) };
+    if ret != 0 {
+        return Err(last_os_error());
+    }
+
+    decode_darwin_sockaddr(&raw, len)
+}
+
+#[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+#[allow(unsafe_code)]
+pub(crate) fn signal_send_pid(pid: u32, signal: Signal) -> Result<(), OsError> {
+    let pid_i32 = c_int::try_from(pid).map_err(|_| OsError::invalid_input())?;
+    if pid_i32 <= 0 {
+        return Err(OsError::invalid_input());
+    }
+
+    // SAFETY: `kill` sends a validated Darwin signal number to positive `pid_i32`.
+    let ret = unsafe { ffi::kill(pid_i32, signal.to_darwin_signo()) };
+    if ret != 0 {
+        return Err(last_os_error());
+    }
+
+    Ok(())
+}
+
+#[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+pub(crate) fn signal_send_self(signal: Signal) -> Result<(), OsError> {
+    signal_send_pid(process_current_pid(), signal)
+}
+
+#[cfg(not(target_os = "ios"))]
+#[derive(Debug)]
+pub(crate) struct ProcessHandleInner {
+    pid: c_int,
+}
+
+#[cfg(not(target_os = "ios"))]
+impl ProcessHandleInner {
+    #[inline]
+    pub(crate) const fn pid(&self) -> u32 {
+        if self.pid > 0 {
+            self.pid.cast_unsigned()
+        } else {
+            0
+        }
+    }
+
+    #[allow(unsafe_code)]
+    pub(crate) fn send_signal(&self, signal: Signal) -> Result<(), OsError> {
+        if self.pid <= 0 {
+            return Err(OsError::from_carbyne(ErrorKind::NotFound));
+        }
+
+        // SAFETY: `ProcessHandle` guarantees this child has not been reaped yet so `pid` cannot be recycled.
+        let ret = unsafe { ffi::kill(self.pid, signal.to_darwin_signo()) };
+        if ret != 0 {
+            return Err(last_os_error());
+        }
+
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    pub(crate) fn try_wait(&mut self) -> Result<Option<ChildExitStatus>, OsError> {
+        let mut status: c_int = 0;
+        // SAFETY: Non-blocking `waitpid` on owned unreaped child PID.
+        let ret = unsafe { ffi::waitpid(self.pid, &raw mut status, ffi::WNOHANG) };
+        if ret < 0 {
+            return Err(last_os_error());
+        }
+
+        if ret == 0 {
+            return Ok(None);
+        }
+
+        Ok(Some(decode_darwin_wait_status(status)))
+    }
+
+    #[allow(unsafe_code)]
+    pub(crate) fn wait(&mut self) -> Result<ChildExitStatus, OsError> {
+        loop {
+            let mut status: c_int = 0;
+            // SAFETY: Blocking `waitpid` on owned unreaped child PID.
+            let ret = unsafe { ffi::waitpid(self.pid, &raw mut status, 0) };
+            if ret < 0 {
+                let err = last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+
+                return Err(err);
+            }
+
+            return Ok(decode_darwin_wait_status(status));
+        }
+    }
+
+    #[allow(clippy::unused_self, clippy::needless_pass_by_ref_mut)]
+    pub(crate) const fn close_handle(&mut self) {}
+}
+
+#[cfg(not(target_os = "ios"))]
+const fn decode_darwin_wait_status(status: c_int) -> ChildExitStatus {
+    let sig = status & 0x7f;
+    if sig == 0 {
+        ChildExitStatus::Exited((status >> 8) & 0xff)
+    } else {
+        ChildExitStatus::Signaled(sig)
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+#[allow(unsafe_code)]
+pub(crate) fn process_current_pid() -> u32 {
+    // SAFETY: `getpid` never fails and returns the calling process ID.
+    u32::try_from(unsafe { ffi::getpid() }).unwrap_or(0)
+}
+
+#[cfg(not(target_os = "ios"))]
+#[allow(unsafe_code)]
+pub(crate) fn process_parent_pid() -> u32 {
+    // SAFETY: `getppid` never fails and returns the parent process ID.
+    u32::try_from(unsafe { ffi::getppid() }).unwrap_or(0)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -543,6 +1583,10 @@ fn sysctl_flag(name: &CStr) -> bool {
 }
 
 #[cfg(target_arch = "aarch64")]
+pub(crate) const fn abi_probe_entries() -> &'static [(&'static str, i64)] {
+    ffi::abi_probe_entries()
+}
+
 pub(crate) fn detect_arm64_cpu_features() -> CpuFeatures {
     let mut bits = CpuFeatures::ARM_NEON.bits();
 
@@ -580,6 +1624,10 @@ pub(crate) fn detect_arm64_cpu_features() -> CpuFeatures {
 
     if sysctl_flag(c"hw.optional.arm.FEAT_BTI") {
         bits |= CpuFeatures::ARM_BTI.bits();
+    }
+
+    if sysctl_flag(c"hw.optional.arm.FEAT_DIT") {
+        bits |= CpuFeatures::ARM_DIT.bits();
     }
 
     CpuFeatures::from_bits(bits)

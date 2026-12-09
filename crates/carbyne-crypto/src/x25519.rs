@@ -161,6 +161,7 @@ impl X25519SecretKey {
     /// fixed-base Edwards table + RFC 7748 §4.1 birational map `u = (Z + Y)/(Z - Y) mod p`.
     #[must_use]
     pub fn public_key(&self) -> X25519PublicKey {
+        let _dit = crate::dit::DitGuard::enter();
         let mut k = *self.0.expose_secret();
         k[0] &= 0xF8;
         k[31] &= 0x7F;
@@ -195,6 +196,7 @@ impl X25519SecretKey {
 #[must_use]
 #[allow(clippy::indexing_slicing, clippy::many_single_char_names)]
 pub fn x25519_raw(scalar: &[u8; 32], u_bytes: &[u8; 32]) -> [u8; 32] {
+    let _dit = crate::dit::DitGuard::enter();
     let mut k = *scalar;
     // RFC 7748 §5 clamping.
     k[0] &= 0xF8;

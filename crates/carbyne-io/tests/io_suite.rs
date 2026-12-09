@@ -19,7 +19,7 @@ use carbyne_net::{
     Authority, Host, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, Uri, UriError, UriForm,
     decode_query_component, normalize_path,
 };
-use carbyne_sys::{Errno, Fd, ProcessArgs};
+use carbyne_sys::{ErrorKind, OsError, ProcessArgs};
 
 carbyne_sys::entry!(main);
 
@@ -248,7 +248,13 @@ fn test_direct_alignment_and_caps() -> Result<(), i32> {
     let _ = dir.default_read_how();
     let _ = dir.into_raw();
 
-    let direct_file = FileCap::new_direct(RawIoHandle::OsFd(Fd::from_raw(9)), Align::PAGE_4K);
+    let direct_file = FileCap::new_direct(
+        RawIoHandle::Virtual {
+            id: 9,
+            generation: 1,
+        },
+        Align::PAGE_4K,
+    );
     check(direct_file.is_direct(), 51)?;
     check(direct_file.direct_alignment() == Some(Align::PAGE_4K), 52)?;
 
@@ -287,7 +293,10 @@ fn test_direct_alignment_and_caps() -> Result<(), i32> {
     check(sub.op.opcode() == OpCode::ReadAt, 57)?;
 
     // Buffered file allows arbitrary byte offsets and lengths.
-    let buf_file = FileCap::new_buffered(RawIoHandle::OsFd(Fd::from_raw(10)));
+    let buf_file = FileCap::new_buffered(RawIoHandle::Virtual {
+        id: 10,
+        generation: 1,
+    });
     check(!buf_file.is_direct(), 58)?;
     check(
         Submission::write_at(&buf_file, 13, 37, 0x1234_5679).is_ok(),
@@ -688,7 +697,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
                             };
 
                             let cqe_res = if rng.next_usize(8) == 0 {
-                                Err(Errno::ECANCELED)
+                                Err(OsError::from_carbyne(ErrorKind::Canceled))
                             } else {
                                 Ok(14)
                             };
@@ -740,7 +749,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
             if table.slot_state(k) == InFlightSlotState::Zombie {
                 let _ = table.complete_cqe(Completion::for_key(
                     k,
-                    Err(Errno::ECANCELED),
+                    Err(OsError::from_carbyne(ErrorKind::Canceled)),
                     CompletionFlags::NONE,
                 ));
             }
@@ -762,19 +771,19 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
 
     // Also verify internal/stale CQE sentinels are ignored cleanly.
     check(
-        table.complete_cqe(Completion::from_raw_cqe(
+        table.complete_cqe(Completion::new(
             Completion::INTERNAL_CANCEL_USER_DATA,
-            0,
-            0,
+            Ok(0),
+            CompletionFlags::NONE,
         )) == CompletionDisposition::IgnoredInternalOrStale,
         140,
     )?;
 
     check(
-        table.complete_cqe(Completion::from_raw_cqe(
+        table.complete_cqe(Completion::new(
             Completion::INTERNAL_WAKEUP_USER_DATA,
-            0,
-            0,
+            Ok(0),
+            CompletionFlags::NONE,
         )) == CompletionDisposition::IgnoredInternalOrStale,
         141,
     )?;
@@ -783,6 +792,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
 }
 
 fn test_batch_buf_pipeline_and_foreign_zombie(map: &mut MemoryMap) -> Result<(), i32> {
+    check(size_of::<Completion>() == 24, 149)?;
     check(size_of::<IoBuf<'static>>() == 16, 150)?;
     check(size_of::<Option<IoBuf<'static>>>() == 16, 151)?;
 
@@ -797,7 +807,7 @@ fn test_batch_buf_pipeline_and_foreign_zombie(map: &mut MemoryMap) -> Result<(),
     let mut bufs: [Option<IoBuf<'_>>; 8] = [const { None }; 8];
     let mut keys_uninit: [MaybeUninit<carbyne_collections::SlotKey>; 8] =
         [const { MaybeUninit::uninit() }; 8];
-    let mut cqes = [Completion::from_raw_cqe(0, 0, 0); 8];
+    let mut cqes = [Completion::new(0, Ok(0), CompletionFlags::NONE); 8];
     let mut results = [Ok(0u32); 8];
 
     // 1. Direct `submit_buf_batch` + mixed `Zombie` cancellation + `reap_cqe_buf_batch`.
@@ -890,6 +900,64 @@ fn test_batch_buf_pipeline_and_foreign_zombie(map: &mut MemoryMap) -> Result<(),
 
     let _ = pool.reap_foreign();
     check(pool.in_use() == 0 && pool.available() == 32, 180)?;
+
+    // 4. Verify `OsError` cold sidecar preserves `CodeSpace` & raw code across single, batch, and multishot paths.
+    {
+        let e_linux = OsError::from_linux(2);
+        let e_darwin = OsError::from_darwin(107);
+        let e_sim = OsError::from_sim(ErrorKind::TimedOut);
+        let e_carbyne = OsError::from_carbyne(ErrorKind::Unsupported);
+
+        let k0 = table
+            .stage(Submission::nop(), DmaResource::None)
+            .map_err(|_| 181)?;
+        let k1 = table
+            .stage(Submission::nop(), DmaResource::None)
+            .map_err(|_| 182)?;
+        let k2 = table
+            .stage(Submission::nop(), DmaResource::None)
+            .map_err(|_| 183)?;
+        let k3 = table
+            .stage(Submission::nop(), DmaResource::None)
+            .map_err(|_| 184)?;
+        let _ = table.flush_staged_batch(4, |_| {});
+
+        let batch_cqes = [
+            Completion::for_key(k0, Err(e_linux), CompletionFlags::NONE),
+            Completion::for_key(k1, Err(e_darwin), CompletionFlags::NONE),
+            Completion::for_key(k2, Err(e_sim), CompletionFlags::NONE),
+            Completion::for_key(k3, Err(e_carbyne), CompletionFlags::NONE),
+        ];
+        table.complete_batch(&batch_cqes, |_| {});
+
+        let mut out_bufs: [Option<IoBuf<'_>>; 4] = [const { None }; 4];
+        let mut out_res = [Ok(0u32); 4];
+        let got = table.take_completed_bufs(&[k0, k1, k2, k3], &mut out_bufs, &mut out_res);
+        check(got == 4, 185)?;
+        check(out_res[0] == Err(e_linux), 186)?;
+        check(out_res[1] == Err(e_darwin), 187)?;
+        check(out_res[2] == Err(e_sim), 188)?;
+        check(out_res[3] == Err(e_carbyne), 189)?;
+
+        let listener = TcpListenerCap::from_raw(RawIoHandle::Virtual {
+            id: 88,
+            generation: 1,
+        });
+        let kms = table
+            .stage(Submission::accept(&listener, true), DmaResource::None)
+            .map_err(|_| 190)?;
+        let _ = table.pop_next_staged().ok_or(191)?;
+        let _ = table.complete_cqe(Completion::for_key(
+            kms,
+            Err(e_darwin),
+            CompletionFlags::MORE,
+        ));
+        let (ms_res, ms_flags) = table.pop_multishot_cqe(kms).ok_or(192)?;
+        check(ms_res == Err(e_darwin) && ms_flags.has_more(), 193)?;
+        let _ = table.complete_cqe(Completion::for_key(kms, Err(e_sim), CompletionFlags::NONE));
+        let (fin_res, _) = table.take_completed(kms).ok_or(194)?;
+        check(fin_res == Err(e_sim), 195)?;
+    }
 
     Ok(())
 }
@@ -1068,7 +1136,7 @@ fn run(args: ProcessArgs) -> Result<(), i32> {
     prewarm_stack(8);
 
     let config = MapConfig {
-        page_size: args.page_size(),
+        page_size: carbyne_sys::os::mem::page_size(),
         min_align: Align::PAGE_4K,
         guard: GuardPolicy::Pages(1),
         huge_pages: HugePagePolicy::None,

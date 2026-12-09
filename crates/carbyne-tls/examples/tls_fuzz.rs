@@ -704,7 +704,7 @@ fn run_one_fuzz_iteration(
         CertificateCompressionAlgorithm::Zlib,
     ];
 
-    let mut c_cfg = ClientConfig::new(&fixtures.trust_store);
+    let mut c_cfg = ClientConfig::new(carbyne_tls::TrustPolicy::Custom(&fixtures.trust_store));
     let mut s_cfg = match profile {
         0 => ServerConfig::new(&fixtures.server_ed_id),
         1 => {
@@ -1132,7 +1132,7 @@ fn main(args: ProcessArgs) -> i32 {
     }
 
     #[cfg(target_os = "linux")]
-    let detected_cpus = carbyne_sys::sys::topology::get_thread_affinity()
+    let detected_cpus = carbyne_sys::os::linux::get_thread_affinity()
         .map_or(4, |mask| (mask.count() as usize).clamp(1, MAX_WORKERS));
     #[cfg(not(target_os = "linux"))]
     let detected_cpus = 1usize;

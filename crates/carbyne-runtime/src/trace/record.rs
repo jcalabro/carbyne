@@ -5,7 +5,7 @@ use core::str;
 use carbyne_bytes::{ByteBuf, ByteReader, FixedStr, str_from_utf8_fast};
 use carbyne_collections::CapError;
 use carbyne_net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use carbyne_sys::Errno;
+use carbyne_sys::OsError;
 use carbyne_time::{Duration, Instant};
 
 /// Binary record format version.
@@ -25,7 +25,7 @@ const TAG_IPV6: u8 = 8;
 const TAG_SOCKADDR_V4: u8 = 9;
 const TAG_SOCKADDR_V6: u8 = 10;
 const TAG_DURATION: u8 = 11;
-const TAG_ERRNO: u8 = 12;
+const TAG_OS_ERROR: u8 = 12;
 
 /// Structured trace severity level (lower discriminant = higher severity).
 #[repr(u8)]
@@ -106,7 +106,7 @@ pub enum FieldValue<'a> {
     Ipv6(Ipv6Addr),
     SocketAddr(SocketAddr),
     Duration(Duration),
-    Errno(Errno),
+    OsError(OsError),
 }
 
 impl FieldValue<'_> {
@@ -133,9 +133,8 @@ impl FieldValue<'_> {
             }
             Self::Ipv4(_) => 4,
             Self::Ipv6(_) => 16,
-            Self::SocketAddr(SocketAddr::V4(_)) => 6,
+            Self::SocketAddr(SocketAddr::V4(_)) | Self::OsError(_) => 6,
             Self::SocketAddr(SocketAddr::V6(_)) => 26,
-            Self::Errno(_) => 2,
         };
 
         Some(1usize.wrapping_add(payload))
@@ -215,8 +214,8 @@ impl<'a> Field<'a> {
 
     #[must_use]
     #[inline]
-    pub const fn errno(key: &'a str, v: Errno) -> Self {
-        Self::new(key, FieldValue::Errno(v))
+    pub const fn os_error(key: &'a str, v: OsError) -> Self {
+        Self::new(key, FieldValue::OsError(v))
     }
 }
 
@@ -408,9 +407,11 @@ fn decode_single_field<'a>(r: &mut ByteReader<'a>) -> Result<Field<'a>, DecodeEr
             let nanos = r.read_u64_le().ok_or(DecodeError::Truncated)?;
             FieldValue::Duration(Duration::from_nanos(nanos))
         }
-        TAG_ERRNO => {
-            let raw = r.read_u16_le().ok_or(DecodeError::Truncated)?;
-            FieldValue::Errno(Errno::from_raw(raw))
+        TAG_OS_ERROR => {
+            let raw = r.read_array::<6>().ok_or(DecodeError::Truncated)?;
+            let err =
+                OsError::from_wire_bytes(raw).ok_or(DecodeError::InvalidFieldTag(TAG_OS_ERROR))?;
+            FieldValue::OsError(err)
         }
         other => return Err(DecodeError::InvalidFieldTag(other)),
     };
@@ -564,9 +565,9 @@ pub(super) fn encode_frame_into_buf(
                     let b = d.as_nanos().to_le_bytes();
                     w.put_array([TAG_DURATION, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])?;
                 }
-                FieldValue::Errno(e) => {
-                    let [r0, r1] = e.as_raw().to_le_bytes();
-                    w.put_array([TAG_ERRNO, r0, r1])?;
+                FieldValue::OsError(e) => {
+                    let b = e.to_wire_bytes();
+                    w.put_array([TAG_OS_ERROR, b[0], b[1], b[2], b[3], b[4], b[5]])?;
                 }
             }
         }
@@ -630,9 +631,9 @@ pub(super) fn encode_field<F: FnMut(&[u8])>(field: Field<'_>, emit: &mut F) {
             emit(&[TAG_DURATION]);
             emit(&d.as_nanos().to_le_bytes());
         }
-        FieldValue::Errno(e) => {
-            emit(&[TAG_ERRNO]);
-            emit(&e.as_raw().to_le_bytes());
+        FieldValue::OsError(e) => {
+            emit(&[TAG_OS_ERROR]);
+            emit(&e.to_wire_bytes());
         }
     }
 }
@@ -911,9 +912,9 @@ fn format_field_value_buf(val: &FieldValue<'_>, buf: &mut ByteBuf<'_>) -> Result
             let _ = buf.put_dec_u64(d.as_nanos())?;
             let _ = buf.put_array(*b"ns")?;
         }
-        FieldValue::Errno(e) => {
-            let _ = buf.put_array(*b"errno:")?;
-            let _ = buf.put_dec_u64(u64::from(e.as_raw()))?;
+        FieldValue::OsError(e) => {
+            let _ = buf.put_array(*b"oserr:")?;
+            let _ = buf.put_dec_u64(u64::from(e.code()))?;
         }
     }
 
@@ -952,9 +953,9 @@ fn format_field_value_str(val: FieldValue<'_>, out: &mut FixedStr<'_>) -> Result
             out.put_dec_u64(d.as_nanos())?;
             out.try_push_str("ns")?;
         }
-        FieldValue::Errno(e) => {
-            out.try_push_str("errno:")?;
-            out.put_dec_u64(u64::from(e.as_raw()))?;
+        FieldValue::OsError(e) => {
+            out.try_push_str("oserr:")?;
+            out.put_dec_u64(u64::from(e.code()))?;
         }
     }
 

@@ -1,8 +1,8 @@
 use core::cell::Cell;
 use core::fmt;
 
-use carbyne_sys::ProcessArgs;
-use carbyne_sys::sys::{Errno, OsClockSource};
+use carbyne_sys::os::time::{ClockId, OsClockSource};
+use carbyne_sys::{OsError, ProcessArgs, StartInfo};
 
 use super::{Duration, Instant, UnixTimestamp};
 
@@ -44,16 +44,22 @@ impl fmt::Debug for OsClock {
 }
 
 impl OsClock {
+    /// Constructs an `OsClock` from `StartInfo`, enabling the Linux vDSO fast path when available.
+    #[must_use]
+    pub fn from_start_info(start: StartInfo) -> Self {
+        Self {
+            source: OsClockSource::from_start_info(start),
+        }
+    }
+
     /// Constructs an `OsClock` from `ProcessArgs`, enabling the Linux vDSO fast path
     /// when the kernel provides `AT_SYSINFO_EHDR`.
     #[must_use]
     pub fn from_args(args: ProcessArgs) -> Self {
-        Self {
-            source: OsClockSource::from_args(args),
-        }
+        Self::from_start_info(args.start_info())
     }
 
-    /// Constructs an `OsClock` that always issues direct `SYS_CLOCK_GETTIME` syscalls.
+    /// Constructs an `OsClock` that always issues direct OS clock calls without vDSO resolution.
     #[must_use]
     pub const fn syscall_only() -> Self {
         Self {
@@ -67,15 +73,25 @@ impl OsClock {
         self.source.uses_vdso()
     }
 
-    /// Reads the monotonic host clock, surfacing any kernel error explicitly.
-    pub fn try_now(&self) -> Result<Instant, Errno> {
-        self.source.monotonic_nanos().map(Instant::from_nanos)
+    /// Reads the specified [`ClockId`] as nanoseconds from its origin epoch.
+    pub fn try_now_clock(&self, clock: ClockId) -> Result<Instant, OsError> {
+        self.source.now_nanos(clock).map(Instant::from_nanos)
     }
 
-    /// Reads the wall-clock host time, surfacing any kernel error explicitly.
-    pub fn try_unix_now(&self) -> Result<UnixTimestamp, Errno> {
-        let (secs, subsec_nanos) = self.source.realtime_clock()?;
-        UnixTimestamp::from_secs_nanos(secs, subsec_nanos).ok_or(Errno::EINVAL)
+    /// Reads the monotonic host clock (`ClockId::Monotonic`, pausing during suspend).
+    pub fn try_now(&self) -> Result<Instant, OsError> {
+        self.try_now_clock(ClockId::Monotonic)
+    }
+
+    /// Reads the boot monotonic clock (`ClockId::Boot`, advancing during suspend).
+    pub fn try_boot_now(&self) -> Result<Instant, OsError> {
+        self.try_now_clock(ClockId::Boot)
+    }
+
+    /// Reads the wall-clock host time (`ClockId::Wall`), surfacing any kernel error explicitly.
+    pub fn try_unix_now(&self) -> Result<UnixTimestamp, OsError> {
+        let (secs, subsec_nanos) = self.source.wall_clock()?;
+        UnixTimestamp::from_secs_nanos(secs, subsec_nanos).ok_or_else(OsError::invalid_input)
     }
 }
 

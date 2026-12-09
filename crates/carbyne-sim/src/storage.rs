@@ -2,9 +2,18 @@
 
 use carbyne_alloc::{Align, AllocError, Arena};
 use carbyne_collections::SlotKey;
-use carbyne_io::{DirCap, FileStat, OpDescriptor, RawIoHandle, STATX_PATH_OFFSET};
-use carbyne_path::{FileMode, OpenFlags, OpenHow, ResolveFlags};
-use carbyne_sys::Errno;
+use carbyne_io::{
+    DirCap, FILE_STAT_WIRE_BYTES, FileKind, FileStat, OpDescriptor, RawIoHandle, STAT_PATH_OFFSET,
+};
+use carbyne_path::{
+    FallocateMode, FileMode, OpenFlags, OpenHow, RenameFlags, ResolveFlags, UnlinkFlags,
+};
+use carbyne_sys::{ErrorKind, OsError};
+
+#[inline]
+const fn sim_err(kind: ErrorKind) -> OsError {
+    OsError::from_sim(kind)
+}
 
 use super::fault::{FaultController, FaultKind, fnv_mix_bytes, fnv_mix_u64};
 
@@ -154,7 +163,7 @@ impl OpenHandleSlot {
 #[derive(Debug, Clone, Copy)]
 pub struct StorageCompletionPlan {
     pub latency_ns: u64,
-    pub result: Result<u32, Errno>,
+    pub result: Result<u32, OsError>,
 }
 
 /// `TigerBeetle` VOPR-grade hostile filesystem & `NVMe` block simulator (`carbyne::sim::SimStorage`).
@@ -276,17 +285,17 @@ impl<'a> SimStorage<'a> {
     }
 
     /// Opens a fresh capability [`DirCap`] pointing to `node_id`'s virtual root directory.
-    pub fn open_root_dir(&mut self, node_id: u16) -> Result<DirCap, Errno> {
+    pub fn open_root_dir(&mut self, node_id: u16) -> Result<DirCap, OsError> {
         let root_idx = self
             .root_inodes
             .get(node_id as usize)
             .copied()
-            .ok_or(Errno::ENOENT)?;
+            .ok_or(sim_err(ErrorKind::NotFound))?;
         let packed = self.alloc_handle(node_id, root_idx, true, false, false, false, true)?;
         Ok(DirCap::from_raw(RawIoHandle::unpack_virtual_u32(packed)))
     }
 
-    /// Adjusts `node_id`'s maximum sector quota (e.g., to deterministically trigger `Errno::ENOSPC`).
+    /// Adjusts `node_id`'s maximum sector quota (e.g., to deterministically trigger `sim_err(ErrorKind::NoSpace)`).
     pub fn set_node_sector_quota(&mut self, node_id: u16, max_sectors: u32) {
         if let Some(q) = self.node_sector_quota.get_mut(node_id as usize) {
             *q = max_sectors;
@@ -301,23 +310,23 @@ impl<'a> SimStorage<'a> {
         dir: &DirCap,
         name: &[u8],
         target: &[u8],
-    ) -> Result<(), Errno> {
+    ) -> Result<(), OsError> {
         if name.is_empty() || name.contains(&b'/') || name == b"." || name == b".." {
-            return Err(Errno::EINVAL);
+            return Err(sim_err(ErrorKind::InvalidInput));
         }
 
         if name.len() > MAX_NAME_BYTES || target.len() > MAX_SYMLINK_BYTES {
-            return Err(Errno::ENAMETOOLONG);
+            return Err(sim_err(ErrorKind::NameTooLong));
         }
 
         let dir_h = self.lookup_handle(node_id, dir.raw_handle())?;
         if !dir_h.is_dir {
-            return Err(Errno::ENOTDIR);
+            return Err(sim_err(ErrorKind::NotADirectory));
         }
 
         let dir_ino = dir_h.inode_idx;
         if self.find_volatile_dentry(dir_ino, name).is_some() {
-            return Err(Errno::EEXIST);
+            return Err(sim_err(ErrorKind::AlreadyExists));
         }
 
         let sym_ino = self.alloc_inode(node_id)?;
@@ -412,26 +421,25 @@ impl<'a> SimStorage<'a> {
                 direct_io,
                 ..
             } => self.exec_open_at2(node_id, dir, how, path_len, direct_io, dma_in),
-            OpDescriptor::Statx {
+            OpDescriptor::StatAt {
                 dir,
-                flags,
                 path_offset,
                 path_len,
-                ..
-            } => self.exec_statx(node_id, dir, flags, path_offset, path_len, dma_in, dma_out),
+            } => self.exec_stat_at(node_id, dir, path_offset, path_len, dma_in, dma_out),
+            OpDescriptor::Fstat { handle } => self.exec_fstat(node_id, handle, dma_out),
             OpDescriptor::UnlinkAt {
                 dir,
                 path_len,
                 flags,
             } => self.exec_unlink_at(node_id, dir, path_len, flags, dma_in),
-            OpDescriptor::RenameAt2 {
+            OpDescriptor::RenameAt {
                 old_dir,
                 new_dir,
                 old_len,
                 new_offset,
                 new_len,
                 flags,
-            } => self.exec_rename_at2(
+            } => self.exec_rename_at(
                 node_id, old_dir, new_dir, old_len, new_offset, new_len, flags, dma_in,
             ),
             OpDescriptor::MkdirAt {
@@ -440,7 +448,7 @@ impl<'a> SimStorage<'a> {
                 mode,
             } => self.exec_mkdir_at(node_id, dir, path_len, mode, dma_in),
             OpDescriptor::Close { handle } => self.exec_close(node_id, handle),
-            _ => Err(Errno::EINVAL),
+            _ => Err(sim_err(ErrorKind::InvalidInput)),
         };
 
         StorageCompletionPlan { latency_ns, result }
@@ -746,15 +754,19 @@ impl<'a> SimStorage<'a> {
         dma_addr: usize,
         dma_out: &mut [u8],
         faults: &mut FaultController<'_>,
-    ) -> Result<u32, Errno> {
+    ) -> Result<u32, OsError> {
         let h_idx = self.lookup_handle_index(node_id, handle)?;
-        let h = self.handles.get(h_idx).copied().ok_or(Errno::EBADF)?;
+        let h = self
+            .handles
+            .get(h_idx)
+            .copied()
+            .ok_or(sim_err(ErrorKind::BadHandle))?;
         if h.is_dir {
-            return Err(Errno::EISDIR);
+            return Err(sim_err(ErrorKind::IsADirectory));
         }
 
         if !h.readable {
-            return Err(Errno::EBADF);
+            return Err(sim_err(ErrorKind::BadHandle));
         }
 
         let eff_offset = if offset == u64::MAX { h.cursor } else { offset };
@@ -770,7 +782,7 @@ impl<'a> SimStorage<'a> {
             node_id,
             eff_offset,
         ) {
-            return Err(Errno::EIO);
+            return Err(sim_err(ErrorKind::Io));
         }
 
         let max_req = (len as usize).min(dma_out.len());
@@ -874,15 +886,19 @@ impl<'a> SimStorage<'a> {
         dma_addr: usize,
         dma_in: &[u8],
         faults: &mut FaultController<'_>,
-    ) -> Result<u32, Errno> {
+    ) -> Result<u32, OsError> {
         let h_idx = self.lookup_handle_index(node_id, handle)?;
-        let h = self.handles.get(h_idx).copied().ok_or(Errno::EBADF)?;
+        let h = self
+            .handles
+            .get(h_idx)
+            .copied()
+            .ok_or(sim_err(ErrorKind::BadHandle))?;
         if h.is_dir {
-            return Err(Errno::EISDIR);
+            return Err(sim_err(ErrorKind::IsADirectory));
         }
 
         if !h.writable {
-            return Err(Errno::EBADF);
+            return Err(sim_err(ErrorKind::BadHandle));
         }
 
         let cur_vlen = self
@@ -909,7 +925,7 @@ impl<'a> SimStorage<'a> {
             node_id,
             eff_offset,
         ) {
-            return Err(Errno::EIO);
+            return Err(sim_err(ErrorKind::Io));
         }
 
         let enospc_ppm = faults.profile().storage_enospc_ppm;
@@ -920,7 +936,7 @@ impl<'a> SimStorage<'a> {
             node_id,
             eff_offset,
         ) {
-            return Err(Errno::ENOSPC);
+            return Err(sim_err(ErrorKind::NoSpace));
         }
 
         let req = (len as usize).min(dma_in.len());
@@ -946,7 +962,7 @@ impl<'a> SimStorage<'a> {
 
         let max_file_bytes = (MAX_SECTORS_PER_FILE * SECTOR_BYTES) as u64;
         if eff_offset >= max_file_bytes {
-            return Err(Errno::EFBIG);
+            return Err(sim_err(ErrorKind::FileTooLarge));
         }
 
         let xfer = xfer.min((max_file_bytes - eff_offset) as usize);
@@ -1070,7 +1086,7 @@ impl<'a> SimStorage<'a> {
         handle: RawIoHandle,
         _datasync: bool,
         faults: &mut FaultController<'_>,
-    ) -> Result<u32, Errno> {
+    ) -> Result<u32, OsError> {
         let h = self.lookup_handle(node_id, handle)?;
         let eio_ppm = faults.profile().storage_eio_ppm;
         if faults.decide_ppm(
@@ -1080,7 +1096,7 @@ impl<'a> SimStorage<'a> {
             node_id,
             u64::from(h.inode_idx),
         ) {
-            return Err(Errno::EIO);
+            return Err(sim_err(ErrorKind::Io));
         }
 
         let ino_idx = h.inode_idx;
@@ -1149,7 +1165,7 @@ impl<'a> SimStorage<'a> {
 
                 Ok(0)
             }
-            _ => Err(Errno::EINVAL),
+            _ => Err(sim_err(ErrorKind::InvalidInput)),
         }
     }
 
@@ -1157,36 +1173,37 @@ impl<'a> SimStorage<'a> {
         &mut self,
         node_id: u16,
         handle: RawIoHandle,
-        mode: u32,
+        mode: FallocateMode,
         offset: u64,
         len: u64,
-    ) -> Result<u32, Errno> {
-        const FALLOC_FL_KEEP_SIZE: u32 = 0x01;
-        const FALLOC_FL_PUNCH_HOLE: u32 = 0x02;
+    ) -> Result<u32, OsError> {
         let h = self.lookup_handle(node_id, handle)?;
         if h.is_dir || !h.writable {
-            return Err(Errno::EBADF);
+            return Err(sim_err(ErrorKind::BadHandle));
         }
 
         if len == 0 {
-            return Err(Errno::EINVAL);
+            return Err(sim_err(ErrorKind::InvalidInput));
         }
 
-        if (mode & !(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE)) != 0 {
-            return Err(Errno::EOPNOTSUPP);
+        let known_mask = FallocateMode::KEEP_SIZE.bits() | FallocateMode::PUNCH_HOLE.bits();
+        if (mode.bits() & !known_mask) != 0 {
+            return Err(sim_err(ErrorKind::Unsupported));
         }
 
-        if (mode & FALLOC_FL_PUNCH_HOLE) != 0 && (mode & FALLOC_FL_KEEP_SIZE) == 0 {
-            return Err(Errno::EINVAL);
+        if mode.contains(FallocateMode::PUNCH_HOLE) && !mode.contains(FallocateMode::KEEP_SIZE) {
+            return Err(sim_err(ErrorKind::InvalidInput));
         }
 
-        let end = offset.checked_add(len).ok_or(Errno::EFBIG)?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| sim_err(ErrorKind::FileTooLarge))?;
         if end > (MAX_SECTORS_PER_FILE * SECTOR_BYTES) as u64 {
-            return Err(Errno::ENOSPC);
+            return Err(sim_err(ErrorKind::NoSpace));
         }
 
         #[allow(clippy::cast_possible_truncation)]
-        if (mode & FALLOC_FL_PUNCH_HOLE) != 0 {
+        if mode.contains(FallocateMode::PUNCH_HOLE) {
             let cur_len = self
                 .inodes
                 .get(h.inode_idx as usize)
@@ -1244,7 +1261,7 @@ impl<'a> SimStorage<'a> {
             let _ = self.ensure_writable_volatile_sector(node_id, h.inode_idx, s)?;
         }
 
-        if (mode & FALLOC_FL_KEEP_SIZE) == 0
+        if !mode.contains(FallocateMode::KEEP_SIZE)
             && let Some(ino) = self.inodes.get_mut(h.inode_idx as usize)
             && end > ino.volatile_len
         {
@@ -1260,14 +1277,14 @@ impl<'a> SimStorage<'a> {
         node_id: u16,
         handle: RawIoHandle,
         len: u64,
-    ) -> Result<u32, Errno> {
+    ) -> Result<u32, OsError> {
         let h = self.lookup_handle(node_id, handle)?;
         if h.is_dir || !h.writable {
-            return Err(Errno::EINVAL);
+            return Err(sim_err(ErrorKind::InvalidInput));
         }
 
         if len > (MAX_SECTORS_PER_FILE * SECTOR_BYTES) as u64 {
-            return Err(Errno::EFBIG);
+            return Err(sim_err(ErrorKind::FileTooLarge));
         }
 
         let new_sec_cnt = (len as usize).div_ceil(SECTOR_BYTES);
@@ -1322,25 +1339,25 @@ impl<'a> SimStorage<'a> {
         path_len: u16,
         direct_io: bool,
         dma_in: &[u8],
-    ) -> Result<u32, Errno> {
+    ) -> Result<u32, OsError> {
         let dir_h = self.lookup_handle(node_id, dir)?;
         if !dir_h.is_dir {
-            return Err(Errno::ENOTDIR);
+            return Err(sim_err(ErrorKind::NotADirectory));
         }
 
         let path = extract_c_path(dma_in, 0, path_len)?;
-        let flags = OpenFlags::from_bits(how.flags());
+        let flags = how.open_flags();
         if !flags.access_mode_valid() {
-            return Err(Errno::EINVAL);
+            return Err(sim_err(ErrorKind::InvalidInput));
         }
 
-        let resolve = ResolveFlags::from_bits(how.resolve()).unwrap_or(ResolveFlags::BENEATH);
+        let resolve = how.resolve_flags();
         let nofollow_leaf = flags.contains(OpenFlags::NOFOLLOW);
         let trailing_slash = path.last() == Some(&b'/');
 
         if path.is_empty() || path == b"." || path == b"./" {
             if flags.contains(OpenFlags::CREAT) || !flags.is_read_only() {
-                return Err(Errno::EISDIR);
+                return Err(sim_err(ErrorKind::IsADirectory));
             }
 
             return self.alloc_handle(node_id, dir_h.inode_idx, true, false, false, false, true);
@@ -1351,12 +1368,12 @@ impl<'a> SimStorage<'a> {
         let existing = self.find_volatile_dentry(parent_ino, leaf_name);
         if existing.is_some() && flags.contains(OpenFlags::CREAT) && flags.contains(OpenFlags::EXCL)
         {
-            return Err(Errno::EEXIST);
+            return Err(sim_err(ErrorKind::AlreadyExists));
         }
 
         let target_ino = if let Some(found_ino) = existing {
             if flags.contains(OpenFlags::CREAT) && flags.contains(OpenFlags::DIRECTORY) {
-                return Err(Errno::EINVAL);
+                return Err(sim_err(ErrorKind::InvalidInput));
             }
 
             self.follow_leaf_if_needed(
@@ -1368,24 +1385,21 @@ impl<'a> SimStorage<'a> {
             )?
         } else {
             if !flags.contains(OpenFlags::CREAT) {
-                return Err(Errno::ENOENT);
+                return Err(sim_err(ErrorKind::NotFound));
             }
 
             if flags.contains(OpenFlags::DIRECTORY) {
-                return Err(Errno::EINVAL);
+                return Err(sim_err(ErrorKind::InvalidInput));
             }
 
             if trailing_slash {
-                return Err(Errno::EISDIR);
+                return Err(sim_err(ErrorKind::IsADirectory));
             }
 
             let new_ino = self.alloc_inode(node_id)?;
             if let Some(ino) = self.inodes.get_mut(new_ino as usize) {
                 ino.kind = InodeKind::Regular;
-                #[allow(clippy::cast_possible_truncation)]
-                {
-                    ino.mode = (how.mode() as u32) & 0o7777;
-                }
+                ino.mode = how.file_mode().bits() & 0o7777;
 
                 ino.parent_inode = parent_ino;
                 ino.durable_nlink = 0; // Unsynced until parent DirFd is fsynced (`M1`)!
@@ -1406,11 +1420,11 @@ impl<'a> SimStorage<'a> {
             .map_or(InodeKind::Free, |i| i.kind);
         let is_dir = kind == InodeKind::Directory;
         if (flags.contains(OpenFlags::DIRECTORY) || trailing_slash) && !is_dir {
-            return Err(Errno::ENOTDIR);
+            return Err(sim_err(ErrorKind::NotADirectory));
         }
 
         if is_dir && (!flags.is_read_only() || flags.contains(OpenFlags::TRUNC)) {
-            return Err(Errno::EISDIR);
+            return Err(sim_err(ErrorKind::IsADirectory));
         }
 
         let readable = flags.is_read_only() || flags.is_read_write();
@@ -1425,7 +1439,7 @@ impl<'a> SimStorage<'a> {
                     .get(target_ino as usize)
                     .is_some_and(|i| (i.mode & 0o200) != 0);
             if !can_trunc {
-                return Err(Errno::EACCES);
+                return Err(sim_err(ErrorKind::PermissionDenied));
             }
 
             for s in 0..MAX_SECTORS_PER_FILE {
@@ -1454,24 +1468,56 @@ impl<'a> SimStorage<'a> {
         )
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
-    fn exec_statx(
+    fn build_file_stat(&self, target_ino: u32) -> Result<FileStat, OsError> {
+        let ino = self
+            .inodes
+            .get(target_ino as usize)
+            .ok_or_else(|| sim_err(ErrorKind::NotFound))?;
+        let kind = match ino.kind {
+            InodeKind::Regular => FileKind::Regular,
+            InodeKind::Directory => FileKind::Directory,
+            InodeKind::Symlink => FileKind::Symlink,
+            InodeKind::Free => FileKind::Unknown,
+        };
+        Ok(FileStat {
+            size: ino.volatile_len,
+            blocks: ino.volatile_len.div_ceil(SECTOR_BYTES as u64),
+            blksize: 4096,
+            mode: ino.mode,
+            nlink: u32::from(ino.volatile_nlink),
+            uid: 0,
+            gid: 0,
+            ino: u64::from(target_ino),
+            dev: 1,
+            kind,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            atime_sec: 0,
+            atime_nsec: 0,
+            ctime_sec: 0,
+            ctime_nsec: 0,
+        })
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn exec_stat_at(
         &self,
         node_id: u16,
         dir: RawIoHandle,
-        flags: u32,
         path_offset: u16,
         path_len: u16,
         dma_in: &[u8],
         dma_out: &mut [u8],
-    ) -> Result<u32, Errno> {
-        const AT_SYMLINK_NOFOLLOW: u32 = 0x0100;
-        const AT_EMPTY_PATH: u32 = 0x1000;
-        if dma_out.len() < STATX_PATH_OFFSET {
-            return Err(Errno::EINVAL);
+    ) -> Result<u32, OsError> {
+        if dma_out.len() < STAT_PATH_OFFSET {
+            return Err(sim_err(ErrorKind::InvalidInput));
         }
 
         let dir_h = self.lookup_handle(node_id, dir)?;
+        if !dir_h.is_dir {
+            return Err(sim_err(ErrorKind::NotADirectory));
+        }
+
         let stat = {
             let path_src: &[u8] = if dma_in.len() > path_offset as usize {
                 dma_in
@@ -1480,68 +1526,60 @@ impl<'a> SimStorage<'a> {
             };
 
             let path = extract_c_path(path_src, path_offset as usize, path_len)?;
-            let target_ino = if path.is_empty() {
-                if (flags & AT_EMPTY_PATH) != 0 {
-                    dir_h.inode_idx
-                } else {
-                    return Err(Errno::ENOENT);
-                }
-            } else if path == b"." || path == b"./" {
-                if !dir_h.is_dir {
-                    return Err(Errno::ENOTDIR);
-                }
+            if path.is_empty() {
+                return Err(sim_err(ErrorKind::NotFound));
+            }
 
+            let target_ino = if path == b"." || path == b"./" {
                 dir_h.inode_idx
             } else {
-                if !dir_h.is_dir {
-                    return Err(Errno::ENOTDIR);
-                }
-
                 let trailing_slash = path.last() == Some(&b'/');
                 let (p_ino, leaf) =
                     self.resolve_parent_confined(dir_h.inode_idx, path, ResolveFlags::BENEATH)?;
                 let raw_ino = self
                     .find_volatile_dentry(p_ino, leaf)
-                    .ok_or(Errno::ENOENT)?;
-                let nofollow = (flags & AT_SYMLINK_NOFOLLOW) != 0 && !trailing_slash;
-
-                let resolved = if nofollow {
-                    raw_ino
-                } else {
-                    self.follow_leaf_if_needed(
+                    .ok_or_else(|| sim_err(ErrorKind::NotFound))?;
+                if trailing_slash {
+                    let resolved = self.follow_leaf_if_needed(
                         dir_h.inode_idx,
                         p_ino,
                         raw_ino,
                         ResolveFlags::BENEATH,
                         false,
-                    )?
-                };
-
-                if trailing_slash
-                    && self
+                    )?;
+                    if self
                         .inodes
                         .get(resolved as usize)
                         .is_none_or(|i| i.kind != InodeKind::Directory)
-                {
-                    return Err(Errno::ENOTDIR);
-                }
+                    {
+                        return Err(sim_err(ErrorKind::NotADirectory));
+                    }
 
-                resolved
+                    resolved
+                } else {
+                    raw_ino
+                }
             };
 
-            let ino = self.inodes.get(target_ino as usize).ok_or(Errno::ENOENT)?;
-            FileStat {
-                size: ino.volatile_len,
-                blocks: ino.volatile_len.div_ceil(SECTOR_BYTES as u64),
-                block_size: 4096,
-                mode: ino.mode,
-                nlink: u32::from(ino.volatile_nlink),
-                is_dir: ino.kind == InodeKind::Directory,
-                is_regular: ino.kind == InodeKind::Regular,
-                is_symlink: ino.kind == InodeKind::Symlink,
-            }
+            self.build_file_stat(target_ino)?
         };
 
+        write_file_stat_bytes(&stat, dma_out);
+        Ok(0)
+    }
+
+    fn exec_fstat(
+        &self,
+        node_id: u16,
+        handle: RawIoHandle,
+        dma_out: &mut [u8],
+    ) -> Result<u32, OsError> {
+        if dma_out.len() < FILE_STAT_WIRE_BYTES {
+            return Err(sim_err(ErrorKind::InvalidInput));
+        }
+
+        let h = self.lookup_handle(node_id, handle)?;
+        let stat = self.build_file_stat(h.inode_idx)?;
         write_file_stat_bytes(&stat, dma_out);
         Ok(0)
     }
@@ -1551,13 +1589,12 @@ impl<'a> SimStorage<'a> {
         node_id: u16,
         dir: RawIoHandle,
         path_len: u16,
-        flags: u32,
+        flags: UnlinkFlags,
         dma_in: &[u8],
-    ) -> Result<u32, Errno> {
-        const AT_REMOVEDIR: u32 = 0x200;
+    ) -> Result<u32, OsError> {
         let dir_h = self.lookup_handle(node_id, dir)?;
         if !dir_h.is_dir {
-            return Err(Errno::ENOTDIR);
+            return Err(sim_err(ErrorKind::NotADirectory));
         }
 
         let path = extract_c_path(dma_in, 0, path_len)?;
@@ -1566,26 +1603,26 @@ impl<'a> SimStorage<'a> {
             self.resolve_parent_confined(dir_h.inode_idx, path, ResolveFlags::BENEATH)?;
         let target_ino = self
             .find_volatile_dentry(p_ino, leaf)
-            .ok_or(Errno::ENOENT)?;
+            .ok_or_else(|| sim_err(ErrorKind::NotFound))?;
         let kind = self
             .inodes
             .get(target_ino as usize)
             .map_or(InodeKind::Free, |i| i.kind);
 
         if trailing_slash && kind != InodeKind::Directory {
-            return Err(Errno::ENOTDIR);
+            return Err(sim_err(ErrorKind::NotADirectory));
         }
 
-        if (flags & AT_REMOVEDIR) != 0 {
+        if flags.contains(UnlinkFlags::REMOVEDIR) {
             if kind != InodeKind::Directory {
-                return Err(Errno::ENOTDIR);
+                return Err(sim_err(ErrorKind::NotADirectory));
             }
 
             if !self.is_volatile_dir_empty(target_ino) {
-                return Err(Errno::ENOTEMPTY);
+                return Err(sim_err(ErrorKind::DirectoryNotEmpty));
             }
         } else if kind == InodeKind::Directory {
-            return Err(Errno::EISDIR);
+            return Err(sim_err(ErrorKind::IsADirectory));
         }
 
         self.remove_volatile_dentry(p_ino, leaf)?;
@@ -1606,7 +1643,7 @@ impl<'a> SimStorage<'a> {
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn exec_rename_at2(
+    fn exec_rename_at(
         &mut self,
         node_id: u16,
         old_dir: RawIoHandle,
@@ -1614,22 +1651,20 @@ impl<'a> SimStorage<'a> {
         old_len: u16,
         new_offset: u16,
         new_len: u16,
-        flags: u32,
+        flags: RenameFlags,
         dma_in: &[u8],
-    ) -> Result<u32, Errno> {
-        const RENAME_NOREPLACE: u32 = 1;
-        const RENAME_EXCHANGE: u32 = 2;
-        if (flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE)) != 0
-            || (flags & (RENAME_NOREPLACE | RENAME_EXCHANGE))
-                == (RENAME_NOREPLACE | RENAME_EXCHANGE)
+    ) -> Result<u32, OsError> {
+        let known_mask = RenameFlags::NOREPLACE.bits() | RenameFlags::EXCHANGE.bits();
+        if (flags.bits() & !known_mask) != 0
+            || (flags.contains(RenameFlags::NOREPLACE) && flags.contains(RenameFlags::EXCHANGE))
         {
-            return Err(Errno::EINVAL);
+            return Err(sim_err(ErrorKind::InvalidInput));
         }
 
         let od_h = self.lookup_handle(node_id, old_dir)?;
         let nd_h = self.lookup_handle(node_id, new_dir)?;
         if !od_h.is_dir || !nd_h.is_dir {
-            return Err(Errno::ENOTDIR);
+            return Err(sim_err(ErrorKind::NotADirectory));
         }
 
         let old_path = extract_c_path(dma_in, 0, old_len)?;
@@ -1643,31 +1678,31 @@ impl<'a> SimStorage<'a> {
 
         let src_ino = self
             .find_volatile_dentry(old_parent, old_leaf)
-            .ok_or(Errno::ENOENT)?;
+            .ok_or_else(|| sim_err(ErrorKind::NotFound))?;
         let src_is_dir = self
             .inodes
             .get(src_ino as usize)
             .is_some_and(|i| i.kind == InodeKind::Directory);
         if old_trailing && !src_is_dir {
-            return Err(Errno::ENOTDIR);
+            return Err(sim_err(ErrorKind::NotADirectory));
         }
 
-        if (flags & RENAME_EXCHANGE) != 0 {
+        if flags.contains(RenameFlags::EXCHANGE) {
             let dst_ino = self
                 .find_volatile_dentry(new_parent, new_leaf)
-                .ok_or(Errno::ENOENT)?;
+                .ok_or_else(|| sim_err(ErrorKind::NotFound))?;
             let dst_is_dir = self
                 .inodes
                 .get(dst_ino as usize)
                 .is_some_and(|i| i.kind == InodeKind::Directory);
             if new_trailing && !dst_is_dir {
-                return Err(Errno::ENOTDIR);
+                return Err(sim_err(ErrorKind::NotADirectory));
             }
 
             if (src_is_dir && self.is_descendant_or_self(new_parent, src_ino))
                 || (dst_is_dir && self.is_descendant_or_self(old_parent, dst_ino))
             {
-                return Err(Errno::EINVAL);
+                return Err(sim_err(ErrorKind::InvalidInput));
             }
 
             if old_parent == new_parent && old_leaf == new_leaf {
@@ -1688,7 +1723,7 @@ impl<'a> SimStorage<'a> {
         }
 
         if src_is_dir && self.is_descendant_or_self(new_parent, src_ino) {
-            return Err(Errno::EINVAL);
+            return Err(sim_err(ErrorKind::InvalidInput));
         }
 
         if old_parent == new_parent && old_leaf == new_leaf {
@@ -1696,8 +1731,8 @@ impl<'a> SimStorage<'a> {
         }
 
         if let Some(dst_ino) = self.find_volatile_dentry(new_parent, new_leaf) {
-            if (flags & RENAME_NOREPLACE) != 0 {
-                return Err(Errno::EEXIST);
+            if flags.contains(RenameFlags::NOREPLACE) {
+                return Err(sim_err(ErrorKind::AlreadyExists));
             }
 
             // POSIX/Linux: renaming one hardlink over another link to the same inode is a no-op!
@@ -1710,19 +1745,19 @@ impl<'a> SimStorage<'a> {
                 .get(dst_ino as usize)
                 .is_some_and(|i| i.kind == InodeKind::Directory);
             if new_trailing && !dst_is_dir {
-                return Err(Errno::ENOTDIR);
+                return Err(sim_err(ErrorKind::NotADirectory));
             }
 
             if !src_is_dir && dst_is_dir {
-                return Err(Errno::EISDIR);
+                return Err(sim_err(ErrorKind::IsADirectory));
             }
 
             if src_is_dir && !dst_is_dir {
-                return Err(Errno::ENOTDIR);
+                return Err(sim_err(ErrorKind::NotADirectory));
             }
 
             if src_is_dir && dst_is_dir && !self.is_volatile_dir_empty(dst_ino) {
-                return Err(Errno::ENOTEMPTY);
+                return Err(sim_err(ErrorKind::DirectoryNotEmpty));
             }
 
             // Atomically retarget existing destination dentry in-place before removing `old_leaf`.
@@ -1754,7 +1789,7 @@ impl<'a> SimStorage<'a> {
         }
 
         if new_trailing && !src_is_dir {
-            return Err(Errno::ENOTDIR);
+            return Err(sim_err(ErrorKind::NotADirectory));
         }
 
         self.insert_volatile_dentry(new_parent, new_leaf, src_ino)?;
@@ -1773,17 +1808,17 @@ impl<'a> SimStorage<'a> {
         path_len: u16,
         mode: FileMode,
         dma_in: &[u8],
-    ) -> Result<u32, Errno> {
+    ) -> Result<u32, OsError> {
         let dir_h = self.lookup_handle(node_id, dir)?;
         if !dir_h.is_dir {
-            return Err(Errno::ENOTDIR);
+            return Err(sim_err(ErrorKind::NotADirectory));
         }
 
         let path = extract_c_path(dma_in, 0, path_len)?;
         let (p_ino, leaf) =
             self.resolve_parent_confined(dir_h.inode_idx, path, ResolveFlags::BENEATH)?;
         if self.find_volatile_dentry(p_ino, leaf).is_some() {
-            return Err(Errno::EEXIST);
+            return Err(sim_err(ErrorKind::AlreadyExists));
         }
 
         let new_dir_ino = self.alloc_inode(node_id)?;
@@ -1803,13 +1838,13 @@ impl<'a> SimStorage<'a> {
         Ok(0)
     }
 
-    fn exec_close(&mut self, node_id: u16, handle: RawIoHandle) -> Result<u32, Errno> {
+    fn exec_close(&mut self, node_id: u16, handle: RawIoHandle) -> Result<u32, OsError> {
         let h_idx = self.lookup_handle_index(node_id, handle)?;
         let ino_idx = if let Some(slot) = self.handles.get_mut(h_idx) {
             slot.in_use = false;
             slot.inode_idx
         } else {
-            return Err(Errno::EBADF);
+            return Err(sim_err(ErrorKind::BadHandle));
         };
 
         let reclaim = self.inodes.get(ino_idx as usize).is_some_and(|ino| {
@@ -1831,7 +1866,7 @@ impl<'a> SimStorage<'a> {
         base_dir_ino: u32,
         path: &'p [u8],
         resolve: ResolveFlags,
-    ) -> Result<(u32, &'p [u8]), Errno> {
+    ) -> Result<(u32, &'p [u8]), OsError> {
         self.resolve_from_base_confined(base_dir_ino, base_dir_ino, path, resolve, 0)
     }
 
@@ -1842,7 +1877,7 @@ impl<'a> SimStorage<'a> {
         mut cur_ino: u32,
         resolve: ResolveFlags,
         nofollow_leaf: bool,
-    ) -> Result<u32, Errno> {
+    ) -> Result<u32, OsError> {
         const MAX_SYMLINK_HOPS: u8 = 8;
         let mut hops = 0u8;
         loop {
@@ -1855,12 +1890,12 @@ impl<'a> SimStorage<'a> {
             }
 
             if resolve.contains(ResolveFlags::NO_SYMLINKS) || (hops == 0 && nofollow_leaf) {
-                return Err(Errno::ELOOP);
+                return Err(sim_err(ErrorKind::TooManySymlinks));
             }
 
             hops = hops.saturating_add(1);
             if hops > MAX_SYMLINK_HOPS {
-                return Err(Errno::ELOOP);
+                return Err(sim_err(ErrorKind::TooManySymlinks));
             }
 
             let (sym_buf, sym_len) = self.read_symlink_bytes(cur_ino);
@@ -1875,7 +1910,7 @@ impl<'a> SimStorage<'a> {
 
             cur_ino = self
                 .find_volatile_dentry(next_parent, next_leaf)
-                .ok_or(Errno::ENOENT)?;
+                .ok_or(sim_err(ErrorKind::NotFound))?;
             parent_ino = next_parent;
         }
     }
@@ -1905,8 +1940,11 @@ impl<'a> SimStorage<'a> {
         dir_ino: u32,
         name: &[u8],
         new_child_ino: u32,
-    ) -> Result<(), Errno> {
-        let ino = self.inodes.get_mut(dir_ino as usize).ok_or(Errno::ENOENT)?;
+    ) -> Result<(), OsError> {
+        let ino = self
+            .inodes
+            .get_mut(dir_ino as usize)
+            .ok_or(sim_err(ErrorKind::NotFound))?;
         for de in &mut ino.volatile_dentries {
             if de.used && de.name_bytes() == name {
                 de.inode_idx = new_child_ino;
@@ -1914,7 +1952,7 @@ impl<'a> SimStorage<'a> {
             }
         }
 
-        Err(Errno::ENOENT)
+        Err(sim_err(ErrorKind::NotFound))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1925,21 +1963,20 @@ impl<'a> SimStorage<'a> {
         path: &'p [u8],
         resolve: ResolveFlags,
         mut symlink_hops: u8,
-    ) -> Result<(u32, &'p [u8]), Errno> {
+    ) -> Result<(u32, &'p [u8]), OsError> {
         const MAX_SYMLINK_HOPS: u8 = 8;
-        let beneath =
-            resolve.contains(ResolveFlags::BENEATH) || resolve.contains(ResolveFlags::IN_ROOT);
+        let beneath = resolve.contains(ResolveFlags::BENEATH);
         if path.is_empty() {
-            return Err(Errno::ENOENT);
+            return Err(sim_err(ErrorKind::NotFound));
         }
 
         if path.first() == Some(&b'/') {
-            return Err(Errno::EXDEV);
+            return Err(sim_err(ErrorKind::NotCapable));
         }
 
         let trimmed = strip_slashes(path);
         if trimmed.is_empty() {
-            return Err(Errno::EINVAL);
+            return Err(sim_err(ErrorKind::InvalidInput));
         }
 
         let mut cur_dir = start_dir_ino;
@@ -1978,14 +2015,14 @@ impl<'a> SimStorage<'a> {
             let Some(next_rest) = after else {
                 if comp.is_empty() || comp == b"." || comp == b".." {
                     if comp == b".." && beneath && depth <= 0 {
-                        return Err(Errno::EXDEV);
+                        return Err(sim_err(ErrorKind::NotCapable));
                     }
 
-                    return Err(Errno::EINVAL);
+                    return Err(sim_err(ErrorKind::InvalidInput));
                 }
 
                 if comp.len() > MAX_NAME_BYTES {
-                    return Err(Errno::ENAMETOOLONG);
+                    return Err(sim_err(ErrorKind::NameTooLong));
                 }
 
                 return Ok((cur_dir, comp));
@@ -1994,14 +2031,14 @@ impl<'a> SimStorage<'a> {
             if next_rest.is_empty() {
                 if comp.is_empty() || comp == b"." || comp == b".." {
                     if comp == b".." && beneath && depth <= 0 {
-                        return Err(Errno::EXDEV);
+                        return Err(sim_err(ErrorKind::NotCapable));
                     }
 
-                    return Err(Errno::EINVAL);
+                    return Err(sim_err(ErrorKind::InvalidInput));
                 }
 
                 if comp.len() > MAX_NAME_BYTES {
-                    return Err(Errno::ENAMETOOLONG);
+                    return Err(sim_err(ErrorKind::NameTooLong));
                 }
 
                 return Ok((cur_dir, comp));
@@ -2014,7 +2051,7 @@ impl<'a> SimStorage<'a> {
 
             if comp == b".." {
                 if beneath && depth <= 0 {
-                    return Err(Errno::EXDEV);
+                    return Err(sim_err(ErrorKind::NotCapable));
                 }
 
                 depth -= 1;
@@ -2028,7 +2065,7 @@ impl<'a> SimStorage<'a> {
 
             let mut child_ino = self
                 .find_volatile_dentry(cur_dir, comp)
-                .ok_or(Errno::ENOENT)?;
+                .ok_or(sim_err(ErrorKind::NotFound))?;
             loop {
                 let kind = self
                     .inodes
@@ -2039,12 +2076,12 @@ impl<'a> SimStorage<'a> {
                 }
 
                 if resolve.contains(ResolveFlags::NO_SYMLINKS) {
-                    return Err(Errno::ELOOP);
+                    return Err(sim_err(ErrorKind::TooManySymlinks));
                 }
 
                 symlink_hops = symlink_hops.saturating_add(1);
                 if symlink_hops > MAX_SYMLINK_HOPS {
-                    return Err(Errno::ELOOP);
+                    return Err(sim_err(ErrorKind::TooManySymlinks));
                 }
 
                 let (target_buf, target_len) = self.read_symlink_bytes(child_ino);
@@ -2059,7 +2096,7 @@ impl<'a> SimStorage<'a> {
 
                 child_ino = self
                     .find_volatile_dentry(sym_parent, sym_leaf)
-                    .ok_or(Errno::ENOENT)?;
+                    .ok_or(sim_err(ErrorKind::NotFound))?;
                 cur_dir = sym_parent;
             }
 
@@ -2091,7 +2128,7 @@ impl<'a> SimStorage<'a> {
                     probe = p_ino;
                 }
             } else {
-                return Err(Errno::ENOTDIR);
+                return Err(sim_err(ErrorKind::NotADirectory));
             }
 
             rest = next_rest;
@@ -2106,10 +2143,10 @@ impl<'a> SimStorage<'a> {
             })
     }
 
-    const fn check_direct_align(offset: u64, len: u32, buf_addr: usize) -> Result<(), Errno> {
+    const fn check_direct_align(offset: u64, len: u32, buf_addr: usize) -> Result<(), OsError> {
         let mask = Align::SECTOR_512.as_usize() - 1;
         if (offset & (mask as u64)) != 0 || ((len as usize) & mask) != 0 || (buf_addr & mask) != 0 {
-            return Err(Errno::EINVAL);
+            return Err(sim_err(ErrorKind::InvalidInput));
         }
 
         Ok(())
@@ -2121,7 +2158,7 @@ impl<'a> SimStorage<'a> {
         node_id: u16,
         inode_idx: u32,
         sec_idx: usize,
-    ) -> Result<u32, Errno> {
+    ) -> Result<u32, OsError> {
         let (cur_vs, cur_ds) = self
             .inodes
             .get(inode_idx as usize)
@@ -2131,7 +2168,7 @@ impl<'a> SimStorage<'a> {
                     ino.durable_sectors.get(sec_idx).copied()?,
                 ))
             })
-            .ok_or(Errno::EINVAL)?;
+            .ok_or(sim_err(ErrorKind::InvalidInput))?;
 
         if cur_vs != NONE_SECTOR && cur_vs != cur_ds {
             let rc = self.sectors.get(cur_vs as usize).map_or(0, |s| s.refcount);
@@ -2210,7 +2247,7 @@ impl<'a> SimStorage<'a> {
         }
     }
 
-    fn alloc_sector(&mut self, node_id: u16) -> Result<u32, Errno> {
+    fn alloc_sector(&mut self, node_id: u16) -> Result<u32, OsError> {
         let used = self
             .node_sectors_used
             .get(node_id as usize)
@@ -2222,7 +2259,7 @@ impl<'a> SimStorage<'a> {
             .copied()
             .unwrap_or(self.cfg.max_sectors_per_node);
         if used >= quota || self.free_sector_head == NONE_SECTOR {
-            return Err(Errno::ENOSPC);
+            return Err(sim_err(ErrorKind::NoSpace));
         }
 
         let sid = self.free_sector_head;
@@ -2330,7 +2367,7 @@ impl<'a> SimStorage<'a> {
     }
 
     #[allow(clippy::cast_possible_truncation)]
-    fn alloc_inode(&mut self, node_id: u16) -> Result<u32, Errno> {
+    fn alloc_inode(&mut self, node_id: u16) -> Result<u32, OsError> {
         let per_node = self.cfg.max_inodes_per_node as usize;
         let start = (node_id as usize) * per_node;
         let end = start + per_node;
@@ -2350,7 +2387,7 @@ impl<'a> SimStorage<'a> {
             }
         }
 
-        Err(Errno::ENOSPC)
+        Err(sim_err(ErrorKind::NoSpace))
     }
 
     fn free_inode_completely(&mut self, node_id: u16, ino_idx: u32) {
@@ -2400,12 +2437,15 @@ impl<'a> SimStorage<'a> {
         dir_ino: u32,
         name: &[u8],
         child_ino: u32,
-    ) -> Result<(), Errno> {
+    ) -> Result<(), OsError> {
         if name.len() > MAX_NAME_BYTES {
-            return Err(Errno::ENAMETOOLONG);
+            return Err(sim_err(ErrorKind::NameTooLong));
         }
 
-        let ino = self.inodes.get_mut(dir_ino as usize).ok_or(Errno::ENOENT)?;
+        let ino = self
+            .inodes
+            .get_mut(dir_ino as usize)
+            .ok_or(sim_err(ErrorKind::NotFound))?;
         for de in &mut ino.volatile_dentries {
             if !de.used {
                 de.used = true;
@@ -2420,11 +2460,14 @@ impl<'a> SimStorage<'a> {
             }
         }
 
-        Err(Errno::ENOSPC)
+        Err(sim_err(ErrorKind::NoSpace))
     }
 
-    fn remove_volatile_dentry(&mut self, dir_ino: u32, name: &[u8]) -> Result<(), Errno> {
-        let ino = self.inodes.get_mut(dir_ino as usize).ok_or(Errno::ENOENT)?;
+    fn remove_volatile_dentry(&mut self, dir_ino: u32, name: &[u8]) -> Result<(), OsError> {
+        let ino = self
+            .inodes
+            .get_mut(dir_ino as usize)
+            .ok_or(sim_err(ErrorKind::NotFound))?;
         for de in &mut ino.volatile_dentries {
             if de.used && de.name_bytes() == name {
                 *de = Dentry::EMPTY;
@@ -2432,7 +2475,7 @@ impl<'a> SimStorage<'a> {
             }
         }
 
-        Err(Errno::ENOENT)
+        Err(sim_err(ErrorKind::NotFound))
     }
 
     fn is_volatile_dir_empty(&self, dir_ino: u32) -> bool {
@@ -2461,7 +2504,7 @@ impl<'a> SimStorage<'a> {
         append: bool,
         direct: bool,
         is_dir: bool,
-    ) -> Result<u32, Errno> {
+    ) -> Result<u32, OsError> {
         for (idx, h) in self.handles.iter_mut().enumerate() {
             if !h.in_use {
                 let next_gen = if h.generation >= RawIoHandle::MAX_VIRTUAL_GENERATION {
@@ -2487,39 +2530,49 @@ impl<'a> SimStorage<'a> {
             }
         }
 
-        Err(Errno::EMFILE)
+        Err(sim_err(ErrorKind::TooManyOpenFiles))
     }
 
-    fn lookup_handle(&self, node_id: u16, raw: RawIoHandle) -> Result<OpenHandleSlot, Errno> {
+    fn lookup_handle(&self, node_id: u16, raw: RawIoHandle) -> Result<OpenHandleSlot, OsError> {
         let idx = self.lookup_handle_index(node_id, raw)?;
-        self.handles.get(idx).copied().ok_or(Errno::EBADF)
+        self.handles
+            .get(idx)
+            .copied()
+            .ok_or(sim_err(ErrorKind::BadHandle))
     }
 
-    fn lookup_handle_index(&self, node_id: u16, raw: RawIoHandle) -> Result<usize, Errno> {
+    fn lookup_handle_index(&self, node_id: u16, raw: RawIoHandle) -> Result<usize, OsError> {
         let RawIoHandle::Virtual { id, generation } = raw else {
-            return Err(Errno::EBADF);
+            return Err(sim_err(ErrorKind::BadHandle));
         };
 
         let idx = id as usize;
-        let slot = self.handles.get(idx).ok_or(Errno::EBADF)?;
+        let slot = self.handles.get(idx).ok_or(sim_err(ErrorKind::BadHandle))?;
         if !slot.in_use || slot.node_id != node_id || u32::from(slot.generation) != generation {
-            return Err(Errno::EBADF);
+            return Err(sim_err(ErrorKind::BadHandle));
         }
 
         Ok(idx)
     }
 }
 
-fn extract_c_path(buf: &[u8], offset: usize, path_len: u16) -> Result<&[u8], Errno> {
-    let end = offset.checked_add(path_len as usize).ok_or(Errno::EINVAL)?;
-    let nul_byte = buf.get(end).copied().ok_or(Errno::EINVAL)?;
+fn extract_c_path(buf: &[u8], offset: usize, path_len: u16) -> Result<&[u8], OsError> {
+    let end = offset
+        .checked_add(path_len as usize)
+        .ok_or(sim_err(ErrorKind::InvalidInput))?;
+    let nul_byte = buf
+        .get(end)
+        .copied()
+        .ok_or(sim_err(ErrorKind::InvalidInput))?;
     if nul_byte != 0 {
-        return Err(Errno::EINVAL);
+        return Err(sim_err(ErrorKind::InvalidInput));
     }
 
-    let slice = buf.get(offset..end).ok_or(Errno::EINVAL)?;
+    let slice = buf
+        .get(offset..end)
+        .ok_or(sim_err(ErrorKind::InvalidInput))?;
     if slice.contains(&0) {
-        return Err(Errno::EINVAL);
+        return Err(sim_err(ErrorKind::InvalidInput));
     }
 
     Ok(slice)
@@ -2542,56 +2595,11 @@ const fn strip_slashes(mut s: &[u8]) -> &[u8] {
     s
 }
 
-/// Serializes `FileStat` into the portable `statx` fields inside `buf[0..256]` (matching Linux `struct statx` offsets!).
+/// Serializes `FileStat` into the portable wire format inside `buf[0..FILE_STAT_WIRE_BYTES]`.
 pub(crate) fn write_file_stat_bytes(stat: &FileStat, buf: &mut [u8]) {
-    const S_IFREG: u16 = 0o100_000;
-    const S_IFDIR: u16 = 0o040_000;
-    const S_IFLNK: u16 = 0o120_000;
-
-    if let Some(hdr) = buf.get_mut(..STATX_PATH_OFFSET) {
-        hdr.fill(0);
-    }
-
-    // Linux `struct statx` layout:
-    //   0..4:   stx_mask (u32) = 0x07FF (STATX_BASIC_STATS)
-    //   4..8:   stx_blksize (u32)
-    //  16..20:  stx_nlink (u32)
-    //  28..30:  stx_mode (u16)
-    //  40..48:  stx_size (u64)
-    //  48..56:  stx_blocks (u64)
-    if let Some(s) = buf.get_mut(0..4) {
-        s.copy_from_slice(&0x07FFu32.to_ne_bytes());
-    }
-
-    if let Some(s) = buf.get_mut(4..8) {
-        s.copy_from_slice(&stat.block_size.to_ne_bytes());
-    }
-
-    if let Some(s) = buf.get_mut(16..20) {
-        s.copy_from_slice(&stat.nlink.to_ne_bytes());
-    }
-
-    let ftype = if stat.is_dir {
-        S_IFDIR
-    } else if stat.is_symlink {
-        S_IFLNK
-    } else {
-        S_IFREG
-    };
-
-    #[allow(clippy::cast_possible_truncation)]
-    let mode_u16 = ftype | ((stat.mode as u16) & 0o7777);
-    if let Some(s) = buf.get_mut(28..30) {
-        s.copy_from_slice(&mode_u16.to_ne_bytes());
-    }
-
-    if let Some(s) = buf.get_mut(40..48) {
-        s.copy_from_slice(&stat.size.to_ne_bytes());
-    }
-
-    if let Some(s) = buf.get_mut(48..56) {
-        s.copy_from_slice(&stat.blocks.to_ne_bytes());
+    let mut wire = [0u8; FILE_STAT_WIRE_BYTES];
+    let _ = stat.encode_wire(&mut wire);
+    if let Some(dst) = buf.get_mut(..FILE_STAT_WIRE_BYTES) {
+        dst.copy_from_slice(&wire);
     }
 }
-
-pub use carbyne_io::decode_statx_buffer;

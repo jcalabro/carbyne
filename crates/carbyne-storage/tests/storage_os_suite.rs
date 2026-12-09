@@ -27,13 +27,15 @@ mod linux_os {
     #[cfg(not(miri))]
     use carbyne_bytes::ByteBuf;
     #[cfg(not(miri))]
-    use carbyne_io::{IoPool, IoPoolConfig, RawIoHandle, ShardId, open_dir_sync, unlink_at_sync};
+    use carbyne_io::{
+        IoPool, IoPoolConfig, RawIoHandle, ShardId, mkdir_at_sync, open_dir_sync, unlink_at_sync,
+    };
     #[cfg(not(miri))]
-    use carbyne_path::{DirFd, FileMode, OpenFlags, OpenHow, ResolveFlags};
+    use carbyne_path::{DirFd, FileMode, LeafName, OpenFlags, OpenHow, ResolveFlags};
     #[cfg(not(miri))]
     use carbyne_rand::Seed;
     #[cfg(not(miri))]
-    use carbyne_runtime::{ShardConfig, UringReactor, UringReactorConfig};
+    use carbyne_runtime::{ShardConfig, TimerPrecision, UringReactor, UringReactorConfig};
     #[cfg(not(miri))]
     use carbyne_storage::{
         AppendEntry, CheckpointHeader, CheckpointStore, LogIdentity, RecordLog, StorageError,
@@ -41,7 +43,7 @@ mod linux_os {
     };
     use carbyne_sys::ProcessArgs;
     #[cfg(not(miri))]
-    use carbyne_sys::{Errno, page_fault_counts, sys};
+    use carbyne_sys::{OsError, page_fault_counts};
     #[cfg(not(miri))]
     use carbyne_time::OsClock;
 
@@ -57,35 +59,53 @@ mod linux_os {
     fn make_temp_dir(pid: u64, tag: &[u8], out: &mut [u8; 96]) -> usize {
         let mut raw = [MaybeUninit::<u8>::uninit(); 96];
         let mut bb = ByteBuf::from_uninit_slice(&mut raw);
-        let _ = bb.put_slice(b"/tmp/carbyne_storage_test_");
+        let _ = bb.put_slice(b"carbyne_storage_test_");
         let _ = core::fmt::write(&mut bb, format_args!("{pid}_"));
         let _ = bb.put_slice(tag);
         let len = bb.len().min(95);
         out[..len].copy_from_slice(&bb.as_bytes()[..len]);
         out[len] = 0;
-        let cstr = core::ffi::CStr::from_bytes_until_nul(&out[..=len]).unwrap();
-        let _ = sys::mkdirat_raw(DirFd::AT_FDCWD.as_raw(), cstr, 0o700);
+        if let Ok(cstr) = core::ffi::CStr::from_bytes_until_nul(&out[..=len])
+            && let Some(leaf) = LeafName::from_cstr(cstr)
+            && let Ok(tmp) = open_dir_sync(DirFd::CWD, b"/tmp", ResolveFlags::NONE)
+            && let RawIoHandle::OsFd(tfd) = tmp.raw_handle()
+        {
+            let _ = mkdir_at_sync(DirFd::from_fd(tfd), leaf, FileMode::PRIVATE_DIR);
+            let _ = carbyne_sys::os::fs::close(tfd);
+        }
         len
     }
 
     #[cfg(not(miri))]
-    fn cleanup_dir(dir_path: &[u8], files: &[&[u8]]) {
-        if let Ok(dir) = open_dir_sync(DirFd::AT_FDCWD, dir_path, ResolveFlags::NONE)
-            && let RawIoHandle::OsFd(fd) = dir.raw_handle()
+    fn cleanup_dir(dir_leaf_bytes: &[u8], files: &[&core::ffi::CStr]) {
+        if let Ok(tmp) = open_dir_sync(DirFd::CWD, b"/tmp", ResolveFlags::NONE)
+            && let RawIoHandle::OsFd(tfd) = tmp.raw_handle()
         {
-            let dfd = DirFd::from_fd(fd);
-            for f in files {
-                let _ = unlink_at_sync(dfd, *f, carbyne_path::UnlinkFlags::NONE);
+            let tmp_dfd = DirFd::from_fd(tfd);
+            if let Ok(dir) = open_dir_sync(tmp_dfd, dir_leaf_bytes, ResolveFlags::BENEATH)
+                && let RawIoHandle::OsFd(fd) = dir.raw_handle()
+            {
+                let dfd = DirFd::from_fd(fd);
+                for f in files {
+                    if let Some(leaf) = LeafName::from_cstr(f) {
+                        let _ = unlink_at_sync(dfd, leaf, carbyne_path::UnlinkFlags::NONE);
+                    }
+                }
+
+                let _ = carbyne_sys::os::fs::close(fd);
             }
 
-            let _ = sys::close_fd(fd);
-        }
+            let mut cbuf = [0u8; 96];
+            let n = dir_leaf_bytes.len().min(95);
+            cbuf[..n].copy_from_slice(&dir_leaf_bytes[..n]);
+            if let Ok(cstr) = core::ffi::CStr::from_bytes_until_nul(&cbuf[..=n])
+                && let Some(leaf) = LeafName::from_cstr(cstr)
+            {
+                let _ = unlink_at_sync(tmp_dfd, leaf, carbyne_path::UnlinkFlags::REMOVEDIR);
+            }
 
-        let _ = unlink_at_sync(
-            DirFd::AT_FDCWD,
-            dir_path,
-            carbyne_path::UnlinkFlags::REMOVEDIR,
-        );
+            let _ = carbyne_sys::os::fs::close(tfd);
+        }
     }
 
     #[cfg(not(miri))]
@@ -116,8 +136,10 @@ mod linux_os {
         let done_ref = &done;
 
         let allow_enosys = args.args().any(|a| a == b"--allow-enosys");
-        let rcfg =
-            UringReactorConfig::new(ShardConfig::new(ShardId::new(0), Seed::from_u64(0x707)));
+        let rcfg = UringReactorConfig::new(
+            ShardConfig::new(ShardId::new(0), Seed::from_u64(0x707)),
+            TimerPrecision::Precise,
+        );
         let mut reactor = match UringReactor::new_in(&mut arena, OsClock::from_args(*args), rcfg) {
             Ok(r) => r,
             Err(_) if allow_enosys => {
@@ -129,9 +151,17 @@ mod linux_os {
 
         let ctx = reactor.ctx();
 
-        let Ok(dir) = open_dir_sync(DirFd::AT_FDCWD, dir_path, ResolveFlags::NONE) else {
+        let Ok(tmp_dir) = open_dir_sync(DirFd::CWD, b"/tmp", ResolveFlags::NONE) else {
+            fail(53, b"open_dir_sync(/tmp) failed");
+        };
+        let RawIoHandle::OsFd(tmp_fd) = tmp_dir.raw_handle() else {
+            fail(53, b"tmp_dir not OsFd");
+        };
+        let Ok(dir) = open_dir_sync(DirFd::from_fd(tmp_fd), dir_path, ResolveFlags::BENEATH) else {
+            let _ = carbyne_sys::os::fs::close(tmp_fd);
             fail(53, b"open_dir_sync failed");
         };
+        let _ = carbyne_sys::os::fs::close(tmp_fd);
 
         let wal_id = LogIdentity::new(0x5243_4F52_455F_3731, 0, 1, 0x5741_0001);
         let ckpt_id = LogIdentity::new(0x5243_4F52_455F_3731, 0, 1, 0x434B_0001);
@@ -329,7 +359,7 @@ mod linux_os {
                 |rec| {
                     replayed += 1;
                     if rec.header.lsn != replayed {
-                        return Err(Errno::EINVAL);
+                        return Err(OsError::invalid_input());
                     }
 
                     Ok(())
@@ -428,7 +458,7 @@ mod linux_os {
                     for (i, &b) in chunk.iter().enumerate() {
                         let expect = ((off + (i as u64)).wrapping_mul(31) & 0xFF) as u8;
                         if b != expect {
-                            return Err(Errno::EIO);
+                            return Err(OsError::io());
                         }
                     }
 
@@ -461,7 +491,7 @@ mod linux_os {
                 |rec| {
                     post_replayed += 1;
                     if rec.header.lsn != 13 + post_replayed {
-                        return Err(Errno::EINVAL);
+                        return Err(OsError::invalid_input());
                     }
 
                     Ok(())
@@ -531,7 +561,7 @@ mod linux_os {
             fail(82, b"reactor E2E did not complete");
         }
 
-        cleanup_dir(dir_path, &[b"wal_0.log", b"ckpt_0.dat", b"ckpt_0.tmp"]);
+        cleanup_dir(dir_path, &[c"wal_0.log", c"ckpt_0.dat", c"ckpt_0.tmp"]);
     }
 
     fn main(args: ProcessArgs) -> i32 {

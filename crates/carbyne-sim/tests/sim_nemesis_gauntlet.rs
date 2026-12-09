@@ -153,11 +153,11 @@ fn gauntlet_m1_unsynced_parent_dir() {
                         if w_res.is_ok() && ctx.fsync(&f, false, None).await.is_ok() {
                             let _ = ctx.close_raw(f.into_raw(), None).await;
                             let (ren_res, b3) = ctx
-                                .rename_at2(
+                                .rename_at(
                                     &root,
-                                    b"wal_001.tmp",
+                                    carbyne_path::LeafName::from_cstr(c"wal_001.tmp").unwrap(),
                                     &root,
-                                    b"wal_001.log",
+                                    carbyne_path::LeafName::from_cstr(c"wal_001.log").unwrap(),
                                     carbyne_path::RenameFlags::NONE,
                                     buf,
                                     None,

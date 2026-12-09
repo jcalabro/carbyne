@@ -21,8 +21,8 @@ use carbyne_time::UnixTimestamp;
 use carbyne_tls::{
     ArenaTlsExt, CertBuilderParams, CipherPolicy, CipherSuite, ClientConfig, ContentType,
     HashSecret, KeyExchangePolicy, RecordCipher, ServerConfig, ServerName, TlsConn,
-    TlsHandshakeScratch, TlsIdentity, TlsSigningKey, TrafficKeyMaterial, TrustStore, VerifyPurpose,
-    build_cert_der, verify_cert_chain,
+    TlsHandshakeScratch, TlsIdentity, TlsSigningKey, TrafficKeyMaterial, TrustPolicy, TrustStore,
+    VerifyPurpose, build_cert_der, verify_cert_chain,
 };
 
 carbyne_sys::entry!(main);
@@ -421,7 +421,7 @@ fn main(args: ProcessArgs) -> i32 {
         );
     }
 
-    let ccfg_pq = ClientConfig::new(&ed_trust);
+    let ccfg_pq = ClientConfig::new(TrustPolicy::Custom(&ed_trust));
     let scfg_pq = ServerConfig::new(&ed_id);
     let s_pq = now_ns();
 
@@ -437,7 +437,8 @@ fn main(args: ProcessArgs) -> i32 {
         now_ns().saturating_sub(s_pq),
     );
 
-    let ccfg_x = ClientConfig::new(&ed_trust).with_kex(KeyExchangePolicy::X25519Only);
+    let ccfg_x =
+        ClientConfig::new(TrustPolicy::Custom(&ed_trust)).with_kex(KeyExchangePolicy::X25519Only);
     let scfg_x = ServerConfig::new(&ed_id).with_kex(KeyExchangePolicy::X25519Only);
     let s_x = now_ns();
 
@@ -481,7 +482,8 @@ fn main(args: ProcessArgs) -> i32 {
     let mut pq_trust = TrustStore::new();
     let _ = pq_trust.add_der(pq_cert);
     let pq_id = TlsIdentity::new(&[pq_cert], &pq_k).unwrap();
-    let ccfg_full_pq = ClientConfig::new(&pq_trust).with_ciphers(CipherPolicy::Aes256Only);
+    let ccfg_full_pq =
+        ClientConfig::new(TrustPolicy::Custom(&pq_trust)).with_ciphers(CipherPolicy::Aes256Only);
     let scfg_full_pq = ServerConfig::new(&pq_id).with_ciphers(CipherPolicy::Aes256Only);
     let s_full = now_ns();
 

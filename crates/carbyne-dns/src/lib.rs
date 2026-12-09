@@ -21,14 +21,15 @@
 //! loop detection, `/etc/hosts` & `/etc/resolv.conf` support, and bounded SipHash-1-3 LRU caching.
 
 pub mod cache;
+pub mod platform;
 pub mod resolver;
 pub mod server;
 
 pub use cache::{CachedOutcome, DnsCache, DnsCacheHit, DnsCacheKey, MAX_CACHED_IPS};
-#[cfg(target_os = "linux")]
-pub use resolver::OsSocketFactory;
+#[allow(unused_imports, unreachable_pub)]
+pub use platform::*;
 pub use resolver::{
     ArenaDnsExt, DnsError, DnsIo, DnsResolver, DnsSocketFactory, DnsStats, DnsStatsSnapshot,
-    MAX_CNAME_DEPTH, MAX_TCP_DNS_RESPONSE_BYTES, PreopenedTcpPool, ResolverConfig,
+    MAX_CNAME_DEPTH, MAX_TCP_DNS_RESPONSE_BYTES, PreopenedTcpPool, ResolverConfig, ResolverMode,
 };
 pub use server::{StaticDnsZone, StaticZoneRdata};

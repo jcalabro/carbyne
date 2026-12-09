@@ -43,9 +43,11 @@ mod linux_only {
     use carbyne_rand::{Rng, Seed};
     use carbyne_runtime::ops::{Counter, OpenMetricsWriter};
     use carbyne_runtime::signal::{Signal, SignalCap, SignalSet};
-    use carbyne_runtime::{InlineSlabConfig, ShardedConfig, ShardedRuntime};
-    use carbyne_sys::sys::{close_fd, getrandom_fill, openat2_raw, read_fd, write_all};
-    use carbyne_sys::{Errno, ProcessArgs};
+    use carbyne_runtime::{InlineSlabConfig, ShardedConfig, ShardedRuntime, TimerPrecision};
+    use carbyne_sys::os::entropy::fill as getrandom_fill;
+    use carbyne_sys::os::fs::{close as close_fd, read as read_fd, write as write_fd};
+    use carbyne_sys::os::linux::openat2_raw;
+    use carbyne_sys::{OsError, ProcessArgs};
     use carbyne_time::{Clock, Duration, OsClock, UnixTimestamp};
     use carbyne_tls::{
         ArenaTlsExt, CertBuilderParams, ServerConfig as TlsServerConfig, TlsIdentity,
@@ -390,7 +392,18 @@ mod linux_only {
 
         let cstr = CStr::from_bytes_until_nul(&cbuf).map_err(|_| ())?;
         let fd = openat2_raw(AT_FDCWD, cstr, O_WRONLY_CREAT_TRUNC, 0o644, 0).map_err(|_| ())?;
-        let res = write_all(fd, pem.as_bytes()).map_err(|_| ());
+        let data = pem.as_bytes();
+        let mut off = 0usize;
+        let mut res = Ok(());
+        while off < data.len() {
+            match write_fd(fd, &data[off..]) {
+                Ok(0) | Err(_) => {
+                    res = Err(());
+                    break;
+                }
+                Ok(n) => off += n,
+            }
+        }
         let _ = close_fd(fd);
         res
     }
@@ -661,8 +674,12 @@ mod linux_only {
             None
         };
 
-        let mut cfg = ShardedConfig::for_args(&args, Seed::from_u64(0x4854_5450_2026));
-        cfg.max_shards = Some(opts.max_shards);
+        let mut cfg = ShardedConfig::for_args(
+            &args,
+            opts.max_shards,
+            Seed::from_u64(0x4854_5450_2026),
+            TimerPrecision::Precise,
+        );
         // 32 MiB per shard covers pre-allocated HTTP/2 + TLS/WebSocket sessions and 32 KiB DMA buffers.
         cfg.shard_arena_bytes = 32 * 1024 * 1024;
         cfg.io_pool = Some(IoPoolConfig::page_4k(256, 32 * 1024));
@@ -683,7 +700,7 @@ mod linux_only {
 
         let res = ShardedRuntime::run::<u64, u64, _>(&mut out_arena, clock, cfg, move |shard| {
             let Some(io_pool) = shard.io_pool() else {
-                return Err(Errno::ENOMEM);
+                return Err(OsError::out_of_memory());
             };
 
             let (listener, bound) = bind_tcp_listener(bind_addr, 2048, true)?;
@@ -707,31 +724,36 @@ mod linux_only {
 
             let server_val = if use_tls && !ws_mode {
                 HttpServer::new_tls_in(shard.arena_mut(), io_pool, ServerConfig::STANDARD, 64, 64)
-                    .map_err(|_| Errno::ENOMEM)?
+                    .map_err(|_| OsError::out_of_memory())?
             } else {
                 HttpServer::new_in(shard.arena_mut(), io_pool, ServerConfig::STANDARD, 128)
-                    .map_err(|_| Errno::ENOMEM)?
+                    .map_err(|_| OsError::out_of_memory())?
             };
 
             let server: &_ = shard
                 .arena_mut()
                 .alloc_val(server_val)
-                .map_err(|_| Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
             let router: &_ = shard
                 .arena_mut()
                 .alloc_val(build_router())
-                .map_err(|_| Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
             let clock_ref: &_ = shard
                 .arena_mut()
                 .alloc_val(clock)
-                .map_err(|_| Errno::ENOMEM)?;
+                .map_err(|_| OsError::out_of_memory())?;
 
             // Optional shard-local LPM allowlist trie (`carbyne-net::IpPrefixTrie`).
             let allow_trie: Option<&_> = if let Some(net) = parsed_cidr {
                 let mut t = IpPrefixTrie::<bool>::new_in(shard.arena_mut(), 64, 64)
-                    .map_err(|_| Errno::ENOMEM)?;
+                    .map_err(|_| OsError::out_of_memory())?;
                 let _ = t.insert(net, true);
-                Some(shard.arena_mut().alloc_val(t).map_err(|_| Errno::ENOMEM)?)
+                Some(
+                    shard
+                        .arena_mut()
+                        .alloc_val(t)
+                        .map_err(|_| OsError::out_of_memory())?,
+                )
             } else {
                 None
             };
@@ -751,7 +773,7 @@ mod linux_only {
                             TlsIdentity::PRECOMPRESS_SCRATCH_BYTES,
                             carbyne_alloc::Align::CACHE_LINE,
                         )
-                        .map_err(|_| Errno::ENOMEM)?;
+                        .map_err(|_| OsError::out_of_memory())?;
                     let mut loaded_ids: InlineVec<&TlsIdentity<'_>, MAX_CLI_IDENTITIES> =
                         InlineVec::new();
                     for (&cp, &kp) in cert_paths
@@ -762,23 +784,25 @@ mod linux_only {
                         let cbuf = shard
                             .arena_mut()
                             .alloc_copied(65_536, 0u8)
-                            .map_err(|_| Errno::ENOMEM)?;
+                            .map_err(|_| OsError::out_of_memory())?;
                         let kbuf = shard
                             .arena_mut()
                             .alloc_copied(65_536, 0u8)
-                            .map_err(|_| Errno::ENOMEM)?;
-                        let clen = read_file_bytes(cp, cbuf).map_err(|()| Errno::EIO)?;
-                        let klen = read_file_bytes(kp, kbuf).map_err(|()| Errno::EIO)?;
+                            .map_err(|_| OsError::out_of_memory())?;
+                        let clen = read_file_bytes(cp, cbuf).map_err(|()| OsError::io())?;
+                        let klen = read_file_bytes(kp, kbuf).map_err(|()| OsError::io())?;
                         let chain = parse_cert_chain_pem_in(
                             shard.arena_mut(),
                             cbuf.get(..clen).unwrap_or(&[]),
                         )
-                        .map_err(|_| Errno::EIO)?;
+                        .map_err(|_| OsError::io())?;
                         let parsed_key = parse_private_key_pem(kbuf.get(..klen).unwrap_or(&[]));
                         carbyne_crypto::zeroize_bytes(kbuf);
-                        let sk = parsed_key.map_err(|_| Errno::EIO)?;
-                        let sk_ref: &_ =
-                            shard.arena_mut().alloc_val(sk).map_err(|_| Errno::ENOMEM)?;
+                        let sk = parsed_key.map_err(|_| OsError::io())?;
+                        let sk_ref: &_ = shard
+                            .arena_mut()
+                            .alloc_val(sk)
+                            .map_err(|_| OsError::out_of_memory())?;
                         let id_val = TlsIdentity::new(chain, sk_ref)
                             .and_then(|id| {
                                 id.with_precompressed_using_scratch(
@@ -786,22 +810,22 @@ mod linux_only {
                                     &mut comp_scratch,
                                 )
                             })
-                            .map_err(|_| Errno::EIO)?;
+                            .map_err(|_| OsError::io())?;
                         let id_ref: &_ = shard
                             .arena_mut()
                             .alloc_val(id_val)
-                            .map_err(|_| Errno::ENOMEM)?;
+                            .map_err(|_| OsError::out_of_memory())?;
                         let _ = loaded_ids.try_push(id_ref);
                     }
 
                     let Some(&first_id) = loaded_ids.as_slice().first() else {
-                        return Err(Errno::EINVAL);
+                        return Err(OsError::invalid_input());
                     };
 
                     let ids_slice = shard
                         .arena_mut()
                         .alloc_copied(loaded_ids.len(), first_id)
-                        .map_err(|_| Errno::ENOMEM)?;
+                        .map_err(|_| OsError::out_of_memory())?;
                     ids_slice.copy_from_slice(loaded_ids.as_slice());
                     TlsServerConfig::new(first_id)
                         .with_identities(ids_slice)
@@ -810,7 +834,7 @@ mod linux_only {
                     let leaf_slice = shard
                         .arena_mut()
                         .alloc_copied(certs.leaf_len, 0u8)
-                        .map_err(|_| Errno::ENOMEM)?;
+                        .map_err(|_| OsError::out_of_memory())?;
                     if let Some(src) = certs.leaf_der.get(..certs.leaf_len) {
                         leaf_slice.copy_from_slice(src);
                     }
@@ -820,24 +844,24 @@ mod linux_only {
                         .alloc_val(TlsSigningKey::Ed25519(Ed25519SigningKey::from_bytes(
                             &certs.leaf_seed,
                         )))
-                        .map_err(|_| Errno::ENOMEM)?;
+                        .map_err(|_| OsError::out_of_memory())?;
                     let srv_id_val = TlsIdentity::new(&[leaf_slice], leaf_key_ref)
                         .and_then(|id| id.with_precompressed_in(shard.arena_mut()))
-                        .map_err(|_| Errno::EIO)?;
+                        .map_err(|_| OsError::io())?;
                     let srv_id: &_ = shard
                         .arena_mut()
                         .alloc_val(srv_id_val)
-                        .map_err(|_| Errno::ENOMEM)?;
+                        .map_err(|_| OsError::out_of_memory())?;
                     TlsServerConfig::new(srv_id).with_alpn(alpn)
                 } else {
-                    return Err(Errno::EINVAL);
+                    return Err(OsError::invalid_input());
                 };
 
                 Some(
                     shard
                         .arena_mut()
                         .alloc_val(tls_cfg_val)
-                        .map_err(|_| Errno::ENOMEM)?,
+                        .map_err(|_| OsError::out_of_memory())?,
                 )
             } else {
                 None
@@ -869,12 +893,12 @@ mod linux_only {
                     .arena_mut()
                     .carve_tls_pools(32, 16, 16)
                     .and_then(|p| shard.arena_mut().alloc_val(p))
-                    .map_err(|_| Errno::ENOMEM)?;
+                    .map_err(|_| OsError::out_of_memory())?;
                 let ws_msg_pool: &_ = shard
                     .arena_mut()
                     .carve_pool::<WsMsgBuf>(32)
                     .and_then(|p| shard.arena_mut().alloc_val(p))
-                    .map_err(|_| Errno::ENOMEM)?;
+                    .map_err(|_| OsError::out_of_memory())?;
                 let seed = base_rng_seed ^ u64::from(shard.shard_id().as_u16());
 
                 let _ = shard.spawn(async move {

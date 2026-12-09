@@ -8,7 +8,7 @@ use carbyne_collections::{FullError, SlotKey};
 use carbyne_io::{
     CancelAction, CompletionFlags, DmaResource, IoBuf, SendAllError, Submission, TcpConn,
 };
-use carbyne_sys::Errno;
+use carbyne_sys::{ErrorKind, OsError};
 use carbyne_time::{Deadline, Instant, TimerToken};
 
 use super::debug::WaitReason;
@@ -50,24 +50,24 @@ where
 
 /// Evaluates `fut` bounded by an optional [`Deadline`] on `ctx`'s shard `TimerWheel`.
 ///
-/// Returns `Err(Errno::ETIMEDOUT)` and drops `fut` cleanly if `deadline` expires first.
+/// Returns `Err(OsError::timed_out())` and drops `fut` cleanly if `deadline` expires first.
 pub async fn with_deadline<F: Future>(
     ctx: ShardCtx<'_>,
     deadline: Option<Deadline>,
     fut: F,
-) -> Result<F::Output, Errno> {
+) -> Result<F::Output, OsError> {
     let Some(dl) = deadline else {
         return Ok(fut.await);
     };
 
     if dl.is_expired(ctx.now()) {
-        return Err(Errno::ETIMEDOUT);
+        return Err(OsError::timed_out());
     }
 
     match race(fut, ctx.sleep_until(dl.instant())).await {
         Either::Left(val) => Ok(val),
         Either::Right(res) => match res {
-            Ok(()) => Err(Errno::ETIMEDOUT),
+            Ok(()) => Err(OsError::timed_out()),
             Err(err) => Err(err),
         },
     }
@@ -110,7 +110,7 @@ pub struct Sleep<'a> {
 }
 
 impl Future for Sleep<'_> {
-    type Output = Result<(), Errno>;
+    type Output = Result<(), OsError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if self.done {
@@ -145,7 +145,7 @@ impl Future for Sleep<'_> {
                 .register_timer(self.target, self.ctx.current_task_key(), Some(cx.waker()))
         else {
             self.done = true;
-            return Poll::Ready(Err(Errno::ENOMEM));
+            return Poll::Ready(Err(OsError::out_of_memory()));
         };
 
         self.token = Some(tok);
@@ -316,13 +316,13 @@ impl Drop for TaskScope<'_> {
 /// - Dropping `IoFuture` while `Submitted` transitions the reactor slot to `Zombie`, retaining the
 ///   buffer until the kernel posts its terminal CQE (`+ F_NOTIF` for zero-copy TX).
 /// - Expiring `deadline` while `Submitted` issues `ASYNC_CANCEL` and awaits the kernel's cancellation
-///   CQE before returning `(Err(Errno::ETIMEDOUT), dma)`, preventing any DMA UAF race!
+///   CQE before returning `(Err(OsError::timed_out()), dma)`, preventing any DMA UAF race!
 #[derive(Debug)]
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct IoFuture<'a> {
     pub(crate) ctx: ShardCtx<'a>,
     pub(crate) op_key: Option<SlotKey>,
-    pub(crate) immediate: Option<(Result<u32, Errno>, DmaResource<'a>)>,
+    pub(crate) immediate: Option<(Result<u32, OsError>, DmaResource<'a>)>,
     pub(crate) deadline: Option<Deadline>,
     pub(crate) timer_token: Option<TimerToken>,
     pub(crate) cancel_requested_on_timeout: bool,
@@ -331,7 +331,7 @@ pub struct IoFuture<'a> {
 }
 
 impl<'a> Future for IoFuture<'a> {
-    type Output = (Result<u32, Errno>, DmaResource<'a>);
+    type Output = (Result<u32, OsError>, DmaResource<'a>);
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if let Some(done) = self.immediate.take() {
@@ -340,7 +340,7 @@ impl<'a> Future for IoFuture<'a> {
         }
 
         let Some(key) = self.op_key else {
-            return Poll::Ready((Err(Errno::EINVAL), DmaResource::None));
+            return Poll::Ready((Err(OsError::invalid_input()), DmaResource::None));
         };
 
         // 1. Check if the I/O operation has already completed in `InFlightTable`.
@@ -350,8 +350,10 @@ impl<'a> Future for IoFuture<'a> {
                 self.ctx.cancel_timer(tok);
             }
 
-            if self.cancel_requested_on_timeout && res == Err(Errno::ECANCELED) {
-                res = Err(Errno::ETIMEDOUT);
+            if self.cancel_requested_on_timeout
+                && matches!(res, Err(err) if err.kind() == ErrorKind::Canceled)
+            {
+                res = Err(OsError::timed_out());
             }
 
             let _ = self.ctx.consume_coop_budget();
@@ -381,7 +383,7 @@ impl<'a> Future for IoFuture<'a> {
                 match self.ctx.cancel_staged_or_request_async_cancel(key) {
                     Ok((opt_res, dma)) => {
                         self.op_key = None;
-                        let final_res = opt_res.unwrap_or(Err(Errno::ETIMEDOUT));
+                        let final_res = opt_res.unwrap_or_else(|| Err(OsError::timed_out()));
                         return Poll::Ready((final_res, dma));
                     }
                     Err(()) => {
@@ -446,7 +448,7 @@ pub async fn send_all_on_conn<'a>(
         {
             return (
                 Err(SendAllError {
-                    errno: Errno::ETIMEDOUT,
+                    err: OsError::timed_out(),
                     bytes_sent: written,
                 }),
                 buf,
@@ -458,7 +460,7 @@ pub async fn send_all_on_conn<'a>(
             Err((_, orig)) => {
                 return (
                     Err(SendAllError {
-                        errno: Errno::EINVAL,
+                        err: OsError::invalid_input(),
                         bytes_sent: written,
                     }),
                     orig,
@@ -475,7 +477,7 @@ pub async fn send_all_on_conn<'a>(
             // Unreachable for `WriteSlice`, but handled without `unreachable!()`.
             return (
                 Err(SendAllError {
-                    errno: Errno::EIO,
+                    err: OsError::io(),
                     bytes_sent: written,
                 }),
                 buf_fallback_unreachable(),
@@ -488,7 +490,7 @@ pub async fn send_all_on_conn<'a>(
             Ok(0) => {
                 return (
                     Err(SendAllError {
-                        errno: Errno::EPIPE,
+                        err: OsError::broken_pipe(),
                         bytes_sent: written,
                     }),
                     buf,
@@ -497,13 +499,16 @@ pub async fn send_all_on_conn<'a>(
             Ok(n) => {
                 written = written.saturating_add(n as usize);
             }
-            Err(Errno::ENOMEM | Errno::EOPNOTSUPP) if zero_copy => {
+            Err(err)
+                if zero_copy
+                    && matches!(err.kind(), ErrorKind::OutOfMemory | ErrorKind::Unsupported) =>
+            {
                 zero_copy = false;
             }
             Err(err) => {
                 return (
                     Err(SendAllError {
-                        errno: err,
+                        err,
                         bytes_sent: written,
                     }),
                     buf,
@@ -530,7 +535,7 @@ fn buf_fallback_unreachable<'a>() -> IoBuf<'a> {
 pub struct IoMultishot<'a> {
     pub(crate) ctx: ShardCtx<'a>,
     pub(crate) op_key: Option<SlotKey>,
-    pub(crate) immediate_err: Option<Errno>,
+    pub(crate) immediate_err: Option<OsError>,
     pub(crate) io_opcode: u8,
     pub(crate) handle_id: i32,
 }
@@ -547,12 +552,12 @@ impl IoMultishot<'_> {
     /// Awaits the next multishot completion item (`Some((res, flags))`), or returns `None` once
     /// the multishot operation has terminated.
     ///
-    /// If `deadline` expires before an item arrives, returns `Some((Err(Errno::ETIMEDOUT), CompletionFlags::NONE))`
+    /// If `deadline` expires before an item arrives, returns `Some((Err(OsError::timed_out()), CompletionFlags::NONE))`
     /// while leaving the multishot operation active for subsequent `next()` calls.
     pub async fn next(
         &mut self,
         deadline: Option<Deadline>,
-    ) -> Option<(Result<u32, Errno>, CompletionFlags)> {
+    ) -> Option<(Result<u32, OsError>, CompletionFlags)> {
         if let Some(err) = self.immediate_err.take() {
             return Some((Err(err), CompletionFlags::NONE));
         }
@@ -587,7 +592,7 @@ impl IoMultishot<'_> {
                 };
 
                 if expired {
-                    return Poll::Ready(Some((Err(Errno::ETIMEDOUT), CompletionFlags::NONE)));
+                    return Poll::Ready(Some((Err(OsError::timed_out()), CompletionFlags::NONE)));
                 }
 
                 if timer_token.is_none() {

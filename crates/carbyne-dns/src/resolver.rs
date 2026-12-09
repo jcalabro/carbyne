@@ -11,8 +11,6 @@ use carbyne_alloc::{AllocError, Arena, Pool};
 use carbyne_bytes::ByteBuf;
 use carbyne_collections::InlineVec;
 use carbyne_io::{IoPool, StreamBuf, TcpConn, UdpSock};
-#[cfg(target_os = "linux")]
-use carbyne_net::Ipv4Addr;
 use carbyne_net::{
     DEFAULT_EDNS_UDP_SIZE, DNS_HEADER_LEN, DnsClass, DnsMessage, DnsName, DnsOpcode, DnsRcode,
     DnsRdata, DnsRecordType, DnsWireError, IpAddr, IpVersion, Ipv6Addr, ResolvConfig, SocketAddr,
@@ -21,7 +19,7 @@ use carbyne_net::{
 use carbyne_ops::{Backoff, BackoffConfig, Counter, JitterMode};
 use carbyne_rand::Rng;
 use carbyne_runtime::ShardCtx;
-use carbyne_sys::Errno;
+use carbyne_sys::{ErrorKind, OsError};
 use carbyne_time::Duration;
 
 use crate::cache::{CachedOutcome, DnsCache, DnsCacheHit, MAX_CACHED_IPS};
@@ -48,7 +46,7 @@ pub enum DnsError {
     ServerFailure(DnsRcode),
     CnameLoop,
     Timeout,
-    Io(Errno),
+    Io(OsError),
     PoolExhausted,
     Wire(DnsWireError),
 }
@@ -116,39 +114,16 @@ impl DnsStats {
 
 /// Socket factory seam for on-demand TCP fallback sockets (and optional dual-stack UDP sockets).
 ///
-/// Production Linux callers use [`OsSocketFactory`]; `carbyne-sim` callers pass
+/// Production Linux/Darwin callers use `OsSocketFactory`; `carbyne-sim` callers pass
 /// [`PreopenedTcpPool`] populated via `sim.open_tcp_socket(node_id)`.
 pub trait DnsSocketFactory {
-    fn open_tcp(&self, version: IpVersion) -> Result<TcpConn, Errno>;
+    fn open_tcp(&self, version: IpVersion) -> Result<TcpConn, OsError>;
 
     /// Opens an ephemeral non-blocking UDP socket when the primary `DnsIo::udp` socket's address
     /// family differs from a mixed-family nameserver and `DnsIo::udp_v6` was not pre-bound.
-    fn open_udp(&self, version: IpVersion) -> Result<UdpSock, Errno> {
+    fn open_udp(&self, version: IpVersion) -> Result<UdpSock, OsError> {
         let _ = version;
-        Err(Errno::EAFNOSUPPORT)
-    }
-}
-
-/// Linux OS socket factory opening non-blocking `SOCK_CLOEXEC` sockets on demand.
-#[cfg(target_os = "linux")]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct OsSocketFactory;
-
-#[cfg(target_os = "linux")]
-impl DnsSocketFactory for OsSocketFactory {
-    #[inline]
-    fn open_tcp(&self, version: IpVersion) -> Result<TcpConn, Errno> {
-        carbyne_io::open_tcp_socket(version)
-    }
-
-    #[inline]
-    fn open_udp(&self, version: IpVersion) -> Result<UdpSock, Errno> {
-        let bind_addr = match version {
-            IpVersion::V6 => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-            IpVersion::V4 => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-        };
-
-        carbyne_io::bind_udp_socket(bind_addr, false).map(|(sock, _)| sock)
+        Err(OsError::unsupported())
     }
 }
 
@@ -200,10 +175,18 @@ impl<const N: usize> PreopenedTcpPool<N> {
 }
 
 impl<const N: usize> DnsSocketFactory for PreopenedTcpPool<N> {
-    fn open_tcp(&self, version: IpVersion) -> Result<TcpConn, Errno> {
+    fn open_tcp(&self, version: IpVersion) -> Result<TcpConn, OsError> {
         match version {
-            IpVersion::V6 => self.v6_sockets.borrow_mut().pop().ok_or(Errno::EMFILE),
-            IpVersion::V4 => self.v4_sockets.borrow_mut().pop().ok_or(Errno::EMFILE),
+            IpVersion::V6 => self
+                .v6_sockets
+                .borrow_mut()
+                .pop()
+                .ok_or_else(|| OsError::from_carbyne(ErrorKind::TooManyOpenFiles)),
+            IpVersion::V4 => self
+                .v4_sockets
+                .borrow_mut()
+                .pop()
+                .ok_or_else(|| OsError::from_carbyne(ErrorKind::TooManyOpenFiles)),
         }
     }
 }
@@ -252,9 +235,21 @@ impl<F: DnsSocketFactory + ?Sized> fmt::Debug for DnsIo<'_, '_, F> {
     }
 }
 
-/// Configuration for [`DnsResolver`].
+/// Explicit DNS resolution backend mode (no hidden default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResolverMode {
+    /// Zero-allocation UDP/TCP stub resolver talking to explicit configured nameservers.
+    Explicit,
+    /// Delegate to OS system DNS configuration (`DNSServiceGetAddrInfo` on Darwin in Milestone 3;
+    /// `/etc/resolv.conf` on Linux).
+    System,
+}
+
+/// Explicit configuration for [`DnsResolver`] (no `Default`; callers must choose explicit
+/// nameservers or [`Self::system`]).
 #[derive(Debug, Clone)]
 pub struct ResolverConfig {
+    pub mode: ResolverMode,
     pub resolv: ResolvConfig,
     pub per_attempt_timeout: Duration,
     pub initial_backoff: Duration,
@@ -265,12 +260,6 @@ pub struct ResolverConfig {
     pub neg_max_ttl: Duration,
     pub max_tcp_response_bytes: usize,
     pub max_concurrent_queries: u32,
-}
-
-impl Default for ResolverConfig {
-    fn default() -> Self {
-        Self::from_resolv(ResolvConfig::new().with_default_nameserver())
-    }
 }
 
 impl ResolverConfig {
@@ -284,6 +273,7 @@ impl ResolverConfig {
         };
 
         Self {
+            mode: ResolverMode::Explicit,
             resolv,
             per_attempt_timeout: Duration::from_secs_saturating(timeout_secs),
             initial_backoff: Duration::from_millis_saturating(20),
@@ -295,6 +285,25 @@ impl ResolverConfig {
             max_tcp_response_bytes: MAX_TCP_DNS_RESPONSE_BYTES,
             max_concurrent_queries: 4,
         }
+    }
+
+    /// Explicit zero-allocation resolver targeting `servers` (up to `ResolvConfig` capacity).
+    #[must_use]
+    pub fn nameservers(servers: &[SocketAddr]) -> Self {
+        let mut resolv = ResolvConfig::new();
+        for &ns in servers {
+            let _ = resolv.nameservers.try_push(ns);
+        }
+
+        Self::from_resolv(resolv)
+    }
+
+    /// Explicit opt-in to OS system DNS resolution (may perform OS-internal heap allocation on Darwin).
+    #[must_use]
+    pub fn system() -> Self {
+        let mut cfg = Self::from_resolv(ResolvConfig::new());
+        cfg.mode = ResolverMode::System;
+        cfg
     }
 }
 
@@ -537,6 +546,10 @@ impl<'a> DnsResolver<'a> {
             }
 
             return Err(DnsError::NoRecords);
+        }
+
+        if self.cfg.mode == ResolverMode::System {
+            return Err(DnsError::Io(OsError::unsupported()));
         }
 
         // 2. `/etc/hosts` short-circuit (zero network I/O).
@@ -999,7 +1012,7 @@ impl<'a> DnsResolver<'a> {
 
         let mut eph_sock: Option<UdpSock> = None;
         if let Err(e) = sres {
-            if matches!(e, Errno::EAFNOSUPPORT | Errno::EINVAL) {
+            if matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput) {
                 let opened = io
                     .tcp_factory
                     .open_udp(ns_addr.version())
@@ -1012,7 +1025,7 @@ impl<'a> DnsResolver<'a> {
 
                 if let Err(e2) = sres2 {
                     let _ = io.ctx.close_raw(opened.into_raw(), None).await;
-                    return Err(if e2 == Errno::ETIMEDOUT {
+                    return Err(if e2.kind() == ErrorKind::TimedOut {
                         DnsError::Timeout
                     } else {
                         DnsError::Io(e2)
@@ -1022,7 +1035,7 @@ impl<'a> DnsResolver<'a> {
                 eph_sock = Some(opened);
             } else {
                 drop(tx_ret);
-                return Err(if e == Errno::ETIMEDOUT {
+                return Err(if e.kind() == ErrorKind::TimedOut {
                     DnsError::Timeout
                 } else {
                     DnsError::Io(e)
@@ -1076,7 +1089,7 @@ impl<'a> DnsResolver<'a> {
 
             let (n, peer) = match rres {
                 Ok(v) => v,
-                Err(Errno::ETIMEDOUT) => return Err(DnsError::Timeout),
+                Err(e) if e.kind() == ErrorKind::TimedOut => return Err(DnsError::Timeout),
                 Err(e) => return Err(DnsError::Io(e)),
             };
 
@@ -1160,7 +1173,7 @@ impl<'a> DnsResolver<'a> {
         ctx.connect(conn, ns_addr, Some(deadline))
             .await
             .map_err(|e| {
-                if e == Errno::ETIMEDOUT {
+                if e.kind() == ErrorKind::TimedOut {
                     DnsError::Timeout
                 } else {
                     DnsError::Io(e)
@@ -1182,10 +1195,10 @@ impl<'a> DnsResolver<'a> {
         let (sres, tx_ret) = ctx.send_all(conn, tx_buf, Some(deadline)).await;
         drop(tx_ret);
         if let Err(err) = sres {
-            return Err(if err.errno == Errno::ETIMEDOUT {
+            return Err(if err.err.kind() == ErrorKind::TimedOut {
                 DnsError::Timeout
             } else {
-                DnsError::Io(err.errno)
+                DnsError::Io(err.err)
             });
         }
 
@@ -1309,7 +1322,7 @@ async fn recv_dns_tcp_chunk<'rt>(
     ctx.recv_into_stream(conn, stream, Some(deadline))
         .await
         .map_err(|e| {
-            if e == Errno::ETIMEDOUT {
+            if e.kind() == ErrorKind::TimedOut {
                 DnsError::Timeout
             } else {
                 DnsError::Io(e)

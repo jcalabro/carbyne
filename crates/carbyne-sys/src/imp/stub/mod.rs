@@ -1,22 +1,29 @@
 //! Compile-only stub backend for unported targets (Windows, wasm32) in cross-target CI checks.
 
-#![allow(clippy::missing_const_for_fn)]
+#![allow(
+    clippy::missing_const_for_fn,
+    clippy::unused_self,
+    clippy::needless_pass_by_ref_mut
+)]
 
+use core::ffi::CStr;
 use core::ptr::NonNull;
+use core::sync::atomic::AtomicU32;
 
-use crate::sys::{Errno, Fd, PageFaults};
-
-pub const PROT_NONE: usize = 0x0;
-pub const PROT_READ: usize = 0x1;
-pub const PROT_WRITE: usize = 0x2;
-
-pub const MAP_HUGETLB: usize = 0x0004_0000;
-pub const MAP_HUGE_2MB: usize = 21 << 26;
-pub const MAP_HUGE_1GB: usize = 30 << 26;
-
-pub const MADV_HUGEPAGE: usize = 14;
-pub const MADV_DONTDUMP: usize = 16;
-pub const MADV_POPULATE_WRITE: usize = 23;
+use crate::args::StartInfo;
+use crate::error::OsError;
+use crate::os::fs::{FileStat, LeafName, OpenFlags, RenameFlags, ResolveMode, UnlinkFlags};
+use crate::os::mem::{MemAdvice, MemProt};
+use crate::os::net::{OsSockAddr, SocketDomain, SocketFlags, SocketProtocol, SocketType};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::os::thread::ThreadStart;
+use crate::os::time::ClockId;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::process::ChildExitStatus;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::signal::Signal;
+use crate::sys::{Fd, PageFaults};
+use crate::topology::{SINGLE_SHARD_TOPOLOGY, TopologyConfig, TopologyMap};
 
 /// Compile-only linker anchor for unported targets.
 ///
@@ -26,22 +33,166 @@ pub const MADV_POPULATE_WRITE: usize = 23;
 #[cfg(all(not(test), not(miri), not(feature = "hosted")))]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn __carbyne_start() -> ! {
-    exit(101)
+    os_exit(101)
 }
 
-pub fn close_fd(_fd: Fd) -> Result<(), Errno> {
-    Err(Errno::ENOSYS)
+pub(crate) fn embed_attach() -> Result<(), OsError> {
+    Err(OsError::unsupported())
 }
 
-pub fn write(_fd: Fd, _buf: &[u8]) -> Result<usize, Errno> {
-    Err(Errno::ENOSYS)
+pub(crate) fn os_page_size() -> usize {
+    4096
 }
 
-pub fn write_all(_fd: Fd, _buf: &[u8]) -> Result<(), Errno> {
-    Err(Errno::ENOSYS)
+pub(crate) fn ensure_page_aligned(_page_size: usize) -> Result<(), OsError> {
+    Err(OsError::unsupported())
 }
 
-pub fn exit(_code: i32) -> ! {
+pub(crate) fn mem_reserve(_len: usize, _prot: MemProt) -> Result<NonNull<u8>, OsError> {
+    Err(OsError::unsupported())
+}
+
+/// # Safety
+///
+/// Stub backend; always returns `Unsupported`.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn mem_protect(
+    _ptr: NonNull<u8>,
+    _len: usize,
+    _prot: MemProt,
+) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+/// # Safety
+///
+/// Stub backend; always returns `Unsupported`.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn mem_advise(
+    _ptr: NonNull<u8>,
+    _len: usize,
+    _advice: MemAdvice,
+) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+/// # Safety
+///
+/// Stub backend; always returns `Unsupported`.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn mem_lock(
+    _ptr: NonNull<u8>,
+    _len: usize,
+    _on_fault: bool,
+) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+/// # Safety
+///
+/// Stub backend; always returns `Unsupported`.
+#[allow(unsafe_code)]
+pub(crate) unsafe fn mem_unmap(_ptr: NonNull<u8>, _len: usize) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn os_page_fault_counts() -> Result<PageFaults, OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn os_close(_fd: Fd) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn os_read(_fd: Fd, _buf: &mut [u8]) -> Result<usize, OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn os_write(_fd: Fd, _buf: &[u8]) -> Result<usize, OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn os_write_all(_fd: Fd, _buf: &[u8]) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn os_ftruncate(_fd: Fd, _len: u64) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn os_open_dev_null() -> Result<Fd, OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn os_pipe_cloexec() -> Result<(Fd, Fd), OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn os_pipe_nonblock() -> Result<(Fd, Fd), OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn os_open_at(
+    _dir: Option<Fd>,
+    _path: &CStr,
+    _flags: OpenFlags,
+    _resolve: ResolveMode,
+    _mode: u32,
+) -> Result<Fd, OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn os_mkdir_at(
+    _dir: Option<Fd>,
+    _name: LeafName<'_>,
+    _mode: u32,
+) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn os_unlink_at(
+    _dir: Option<Fd>,
+    _name: LeafName<'_>,
+    _flags: UnlinkFlags,
+) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn os_rename_at(
+    _old_dir: Option<Fd>,
+    _old_name: LeafName<'_>,
+    _new_dir: Option<Fd>,
+    _new_name: LeafName<'_>,
+    _flags: RenameFlags,
+) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn os_stat_at(_dir: Option<Fd>, _name: LeafName<'_>) -> Result<FileStat, OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn os_fstat(_fd: Fd) -> Result<FileStat, OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn os_symlink_at(
+    _target: &CStr,
+    _new_dir: Option<Fd>,
+    _link: LeafName<'_>,
+) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn temp_dir(_buf: &mut [u8]) -> Result<usize, OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn cache_dir(_buf: &mut [u8]) -> Result<usize, OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn os_exit(_code: i32) -> ! {
     #[cfg(target_arch = "wasm32")]
     {
         core::arch::wasm32::unreachable()
@@ -53,99 +204,193 @@ pub fn exit(_code: i32) -> ! {
     }
 }
 
-pub fn exit_group(code: i32) -> ! {
-    exit(code)
-}
-
-#[cfg(all(not(miri), not(target_arch = "x86_64")))]
-pub fn ensure_os_page_aligned(_page_size: usize) -> Result<(), Errno> {
-    Err(Errno::ENOSYS)
-}
-
-pub fn mmap_anonymous(
-    _len: usize,
-    _prot: usize,
-    _extra_flags: usize,
-) -> Result<NonNull<u8>, Errno> {
-    Err(Errno::ENOSYS)
-}
-
-/// # Safety
-///
-/// Stub backend; always returns `ENOSYS`.
-#[allow(unsafe_code)]
-pub unsafe fn mprotect_region(_ptr: NonNull<u8>, _len: usize, _prot: usize) -> Result<(), Errno> {
-    Err(Errno::ENOSYS)
-}
-
-/// # Safety
-///
-/// Stub backend; always returns `ENOSYS`.
-#[allow(unsafe_code)]
-pub unsafe fn madvise_region(_ptr: NonNull<u8>, _len: usize, _advice: usize) -> Result<(), Errno> {
-    Err(Errno::ENOSYS)
-}
-
-/// # Safety
-///
-/// Stub backend; always returns `ENOSYS`.
-#[allow(unsafe_code)]
-pub unsafe fn mlock_region(_ptr: NonNull<u8>, _len: usize, _on_fault: bool) -> Result<(), Errno> {
-    Err(Errno::ENOSYS)
-}
-
-/// # Safety
-///
-/// Stub backend; always returns `ENOSYS`.
-#[allow(unsafe_code)]
-pub unsafe fn munmap_region(_ptr: NonNull<u8>, _len: usize) -> Result<(), Errno> {
-    Err(Errno::ENOSYS)
-}
-
 #[derive(Debug, Clone, Copy)]
-pub struct OsClockSource;
+pub(crate) struct OsClockSource;
 
 impl OsClockSource {
     #[must_use]
-    pub const fn syscall_only() -> Self {
+    pub(crate) const fn syscall_only() -> Self {
         Self
     }
 
     #[must_use]
-    pub fn from_args(_args: crate::ProcessArgs) -> Self {
+    pub(crate) const fn from_start_info(_start: StartInfo) -> Self {
         Self
     }
 
     #[must_use]
-    pub const fn uses_vdso(self) -> bool {
+    pub(crate) const fn uses_vdso(self) -> bool {
         false
     }
 
-    pub fn monotonic_nanos(self) -> Result<u64, Errno> {
-        Err(Errno::ENOSYS)
+    pub(crate) fn now_nanos_os(self, _clock: ClockId) -> Result<u64, OsError> {
+        Err(OsError::unsupported())
     }
 
-    pub fn realtime_clock(self) -> Result<(i64, u32), Errno> {
-        Err(Errno::ENOSYS)
+    pub(crate) fn wall_clock_os(self) -> Result<(i64, u32), OsError> {
+        Err(OsError::unsupported())
     }
 }
 
-pub fn monotonic_nanos() -> Result<u64, Errno> {
-    Err(Errno::ENOSYS)
+pub(crate) fn clock_now_nanos(_clock: ClockId) -> Result<u64, OsError> {
+    Err(OsError::unsupported())
 }
 
-pub fn realtime_clock() -> Result<(i64, u32), Errno> {
-    Err(Errno::ENOSYS)
+pub(crate) fn clock_wall() -> Result<(i64, u32), OsError> {
+    Err(OsError::unsupported())
 }
 
-pub fn getrandom(_buf: &mut [u8]) -> Result<usize, Errno> {
-    Err(Errno::ENOSYS)
+pub(crate) fn entropy_read(_buf: &mut [u8]) -> Result<usize, OsError> {
+    Err(OsError::unsupported())
 }
 
-pub fn getrandom_fill(_buf: &mut [u8]) -> Result<(), Errno> {
-    Err(Errno::ENOSYS)
+pub(crate) fn entropy_fill(_buf: &mut [u8]) -> Result<(), OsError> {
+    Err(OsError::unsupported())
 }
 
-pub fn page_fault_counts() -> Result<PageFaults, Errno> {
-    Err(Errno::ENOSYS)
+pub(crate) fn discover_topology(_config: TopologyConfig) -> TopologyMap {
+    SINGLE_SHARD_TOPOLOGY
+}
+
+pub(crate) fn wait_on_u32(
+    _addr: &AtomicU32,
+    _expected: u32,
+    _timeout_ns: Option<u64>,
+) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn wake_one(_addr: &AtomicU32) -> Result<usize, OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn wake_all(_addr: &AtomicU32) -> Result<usize, OsError> {
+    Err(OsError::unsupported())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(crate) struct OsThreadHandle;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OsThreadHandle {
+    pub(crate) fn join(self) -> Result<(), OsError> {
+        Err(OsError::unsupported())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn thread_spawn_on_stack(
+    _stack_base: *mut u8,
+    _stack_size: usize,
+    _tid_slot: &AtomicU32,
+    _start: *const ThreadStart,
+) -> Result<OsThreadHandle, OsError> {
+    Err(OsError::unsupported())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn thread_set_current_name(_name: &CStr) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn thread_current_tid() -> u64 {
+    0
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn thread_yield_now() {
+    core::hint::spin_loop();
+}
+
+pub(crate) fn net_socket(
+    _domain: SocketDomain,
+    _ty: SocketType,
+    _protocol: SocketProtocol,
+    _flags: SocketFlags,
+) -> Result<Fd, OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn net_set_reuseaddr(_fd: Fd, _enabled: bool) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn net_set_reuseport(_fd: Fd, _enabled: bool) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn net_set_v6only(_fd: Fd, _enabled: bool) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn net_set_nodelay(_fd: Fd, _enabled: bool) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn net_set_keepalive(_fd: Fd, _enabled: bool) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn net_bind(_fd: Fd, _addr: OsSockAddr) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn net_listen(_fd: Fd, _backlog: u32) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn net_local_addr(_fd: Fd) -> Result<OsSockAddr, OsError> {
+    Err(OsError::unsupported())
+}
+
+pub(crate) fn net_peer_addr(_fd: Fd) -> Result<OsSockAddr, OsError> {
+    Err(OsError::unsupported())
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "hosted")))]
+pub(crate) fn signal_send_pid(_pid: u32, _signal: Signal) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "hosted")))]
+pub(crate) fn signal_send_self(_signal: Signal) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(crate) struct ProcessHandleInner;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ProcessHandleInner {
+    pub(crate) const fn pid(&self) -> u32 {
+        0
+    }
+
+    pub(crate) fn send_signal(&self, _signal: Signal) -> Result<(), OsError> {
+        Err(OsError::unsupported())
+    }
+
+    pub(crate) fn try_wait(&mut self) -> Result<Option<ChildExitStatus>, OsError> {
+        Err(OsError::unsupported())
+    }
+
+    pub(crate) fn wait(&mut self) -> Result<ChildExitStatus, OsError> {
+        Err(OsError::unsupported())
+    }
+
+    pub(crate) fn close_handle(&mut self) {}
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn process_current_pid() -> u32 {
+    0
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn process_parent_pid() -> u32 {
+    0
 }

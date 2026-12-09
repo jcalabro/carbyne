@@ -12,7 +12,7 @@ use core::task::{Context, Poll, Waker};
 use crate::{ShardCtx, WaitReason};
 use carbyne_alloc::{AllocError, Arena};
 use carbyne_collections::{FullError, RingBuf, SlotKey, SlotMap};
-use carbyne_sys::Errno;
+use carbyne_sys::OsError;
 use carbyne_time::{Deadline, TimerToken};
 
 const NONE_U32: u32 = u32::MAX;
@@ -647,7 +647,7 @@ pub struct ChannelRecvFuture<'a, T> {
 }
 
 impl<'a, T: 'a> Future for ChannelRecvFuture<'a, T> {
-    type Output = Result<Option<T>, Errno>;
+    type Output = Result<Option<T>, OsError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if self.done {
@@ -706,12 +706,12 @@ impl<'a, T: 'a> Future for ChannelRecvFuture<'a, T> {
         {
             self.cleanup_waiter(true);
             self.done = true;
-            return Poll::Ready(Err(Errno::ETIMEDOUT));
+            return Poll::Ready(Err(OsError::timed_out()));
         }
 
         if !self.park_recv_waiter(cur_tk, cx) {
             self.done = true;
-            return Poll::Ready(Err(Errno::ENOMEM));
+            return Poll::Ready(Err(OsError::out_of_memory()));
         }
 
         arm_or_update_deadline(ctx, &mut self.timer_token, deadline, cur_tk, cx);

@@ -413,6 +413,7 @@ impl ChaCha20Poly1305 {
             return Err(AeadError::MessageTooLong);
         }
 
+        let _dit = crate::dit::DitGuard::enter();
         let key = self.key.expose_secret();
         let mut otk_block = chacha20_block(key, 0, nonce);
         let mut otk = [0u8; 32];
@@ -441,6 +442,7 @@ impl ChaCha20Poly1305 {
             return Err(AeadError::MessageTooLong);
         }
 
+        let _dit = crate::dit::DitGuard::enter();
         let key = self.key.expose_secret();
         let mut otk_block = chacha20_block(key, 0, nonce);
         let mut otk = [0u8; 32];

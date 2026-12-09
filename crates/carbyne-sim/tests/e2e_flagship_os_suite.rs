@@ -17,22 +17,23 @@ mod linux_only {
         DirCap, IoBuf, IoPool, IoPoolConfig, RawIoHandle, ShardId, TcpConn, TcpListenerCap,
     };
     use carbyne_net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-    use carbyne_path::{DirFd, FileMode, OpenFlags, OpenHow, ResolveFlags};
+    use carbyne_path::{DirFd, FileMode, LeafName, OpenFlags, OpenHow, ResolveFlags};
     use carbyne_rand::Seed;
     use carbyne_runtime::signal::{Signal, SignalCap, SignalSet, send_signal_to_calling_thread};
     use carbyne_runtime::sync::{Gate, GateGuard, LocalMutex, Semaphore, SmpLocal};
     use carbyne_runtime::{
         DiskSchedConfig, SchedGroupConfig, SchedGroupId, ShardConfig, ShardCtx, ShardedConfig,
-        ShardedError, ShardedMaps, ShardedRuntime, TopologyMap, UringReactor, UringReactorConfig,
-        shares,
+        ShardedError, ShardedMaps, ShardedRuntime, TimerPrecision, TopologyMap, UringReactor,
+        UringReactorConfig, shares,
     };
     use carbyne_sim::flagship::{
         DecodePoll, FlagshipClient, FlagshipSmpMsg, KvKey, MAX_VAL_LEN, PendingSmpSlot, RpcFrame,
         RpcOp, RpcStatus, ShardWalEngine, StreamAccum, WalOpKind, route_key_hash,
         try_decode_request_stream,
     };
-    use carbyne_sys::sys::futex::FutexBarrier;
-    use carbyne_sys::{Errno, ProcessArgs};
+    use carbyne_sys::os::linux::{AsRawFd, FromRawFd};
+    use carbyne_sys::os::wait::WaitBarrier;
+    use carbyne_sys::{ErrorKind, OsError, ProcessArgs};
     use carbyne_time::{Deadline, Duration, OsClock};
 
     fn fail(code: i32, msg: &[u8]) -> ! {
@@ -96,7 +97,7 @@ mod linux_only {
 
     #[cfg(not(miri))]
     fn cleanup_flagship_dir(dir_path: &[u8], n_shards: u16) {
-        if let Ok(dcap) = carbyne_io::open_dir_sync(DirFd::AT_FDCWD, dir_path, ResolveFlags::NONE)
+        if let Ok(dcap) = carbyne_io::open_dir_sync(DirFd::CWD, dir_path, ResolveFlags::NONE)
             && let RawIoHandle::OsFd(raw_fd) = dcap.into_raw()
         {
             let dfd = DirFd::from_fd(raw_fd);
@@ -106,21 +107,40 @@ mod linux_only {
                     let mut mem = [core::mem::MaybeUninit::uninit(); 32];
                     let mut bb = ByteBuf::from_uninit_slice(&mut mem);
                     let _ = write!(bb, "{prefix}_{s}.{suffix}");
-                    let l = bb.len();
-                    nb[..l].copy_from_slice(bb.as_bytes());
-                    let _ =
-                        carbyne_io::unlink_at_sync(dfd, &nb[..l], carbyne_path::UnlinkFlags::NONE);
+                    let l = bb.len().min(31);
+                    nb[..l].copy_from_slice(&bb.as_bytes()[..l]);
+                    nb[l] = 0;
+                    if let Ok(cstr) = core::ffi::CStr::from_bytes_until_nul(&nb[..=l])
+                        && let Some(leaf) = LeafName::from_cstr(cstr)
+                    {
+                        let _ =
+                            carbyne_io::unlink_at_sync(dfd, leaf, carbyne_path::UnlinkFlags::NONE);
+                    }
                 }
             }
 
-            let _ = carbyne_sys::sys::close_fd(raw_fd);
+            let _ = carbyne_sys::os::fs::close(raw_fd);
         }
 
-        let _ = carbyne_io::unlink_at_sync(
-            DirFd::AT_FDCWD,
-            dir_path,
-            carbyne_path::UnlinkFlags::REMOVEDIR,
-        );
+        if let Some(leaf_bytes) = dir_path.strip_prefix(b"/tmp/") {
+            let mut lbuf = [0u8; 64];
+            let l = leaf_bytes.len().min(63);
+            lbuf[..l].copy_from_slice(&leaf_bytes[..l]);
+            lbuf[l] = 0;
+            if let Ok(cstr) = core::ffi::CStr::from_bytes_until_nul(&lbuf[..=l])
+                && let Some(leaf) = LeafName::from_cstr(cstr)
+                && let Ok(tmp_dir) =
+                    carbyne_io::open_dir_sync(DirFd::CWD, b"/tmp", ResolveFlags::NONE)
+                && let RawIoHandle::OsFd(tmp_fd) = tmp_dir.into_raw()
+            {
+                let _ = carbyne_io::unlink_at_sync(
+                    DirFd::from_fd(tmp_fd),
+                    leaf,
+                    carbyne_path::UnlinkFlags::REMOVEDIR,
+                );
+                let _ = carbyne_sys::os::fs::close(tmp_fd);
+            }
+        }
     }
 
     #[cfg(not(miri))]
@@ -519,21 +539,45 @@ mod linux_only {
 
         let pin = !quick_vm && probed.num_shards() >= n_shards;
 
-        let pid = carbyne_sys::sys::current_pid();
+        let pid = carbyne_sys::os::process::current_pid();
         let mut dir_buf = [0u8; 64];
         let dir_path = format_tmp_dir(pid, 1, &mut dir_buf);
         cleanup_flagship_dir(dir_path, n_shards);
-        if carbyne_io::mkdir_at_sync(DirFd::AT_FDCWD, dir_path, FileMode::PRIVATE_DIR).is_err() {
+        let mut lbuf = [0u8; 64];
+        let dir_leaf = dir_path
+            .strip_prefix(b"/tmp/")
+            .and_then(|b| {
+                let l = b.len().min(63);
+                lbuf[..l].copy_from_slice(&b[..l]);
+                lbuf[l] = 0;
+                core::ffi::CStr::from_bytes_until_nul(&lbuf[..=l]).ok()
+            })
+            .and_then(LeafName::from_cstr)
+            .unwrap_or_else(|| fail(60, b"invalid flagship dir leaf"));
+        let Ok(tmp_dir) = carbyne_io::open_dir_sync(DirFd::CWD, b"/tmp", ResolveFlags::NONE) else {
+            fail(60, b"open /tmp failed");
+        };
+        let RawIoHandle::OsFd(tmp_fd) = tmp_dir.into_raw() else {
+            fail(60, b"expected OsFd /tmp");
+        };
+        let mk_res =
+            carbyne_io::mkdir_at_sync(DirFd::from_fd(tmp_fd), dir_leaf, FileMode::PRIVATE_DIR);
+        let _ = carbyne_sys::os::fs::close(tmp_fd);
+        if mk_res.is_err() {
             fail(60, b"mkdir_at_sync flagship dir failed");
         }
 
-        let mut scfg = ShardedConfig::with_page_size(page_size, Seed::from_u64(0x8200_CAFE_0001))
-            .with_topology(use_topo)
-            .with_max_shards(n_shards)
-            .with_shard_arena_bytes(4 * 1024 * 1024)
-            .with_smp_capacity(128)
-            .with_io_pool(Some(IoPoolConfig::page_4k(32, 4096)))
-            .with_pinning(pin);
+        let mut scfg = ShardedConfig::with_page_size(
+            page_size,
+            n_shards,
+            Seed::from_u64(0x8200_CAFE_0001),
+            TimerPrecision::Precise,
+        )
+        .with_topology(use_topo)
+        .with_shard_arena_bytes(4 * 1024 * 1024)
+        .with_smp_capacity(128)
+        .with_io_pool(Some(IoPoolConfig::page_4k(32, 4096)))
+        .with_pinning(pin);
         scfg.reactor.disk_sched = DiskSchedConfig::default();
 
         let Ok(mut maps) = ShardedMaps::new_numa_local(1024 * 1024, &scfg) else {
@@ -552,23 +596,23 @@ mod linux_only {
             fail(62, b"expected OsFd listener");
         };
 
-        let shared_listener_fd = AtomicI32::new(l_os_fd.as_raw());
+        let shared_listener_fd = AtomicI32::new(l_os_fd.as_raw_fd());
 
         let shared_dir_fds: [AtomicI32; 8] = [const { AtomicI32::new(-1) }; 8];
         for slot in shared_dir_fds.iter().take(n_shards as usize) {
-            let Ok(dcap) = carbyne_io::open_dir_sync(DirFd::AT_FDCWD, dir_path, ResolveFlags::NONE)
+            let Ok(dcap) = carbyne_io::open_dir_sync(DirFd::CWD, dir_path, ResolveFlags::NONE)
             else {
                 cleanup_flagship_dir(dir_path, n_shards);
                 fail(63, b"open_dir_sync shard dir failed");
             };
 
             if let RawIoHandle::OsFd(dfd) = dcap.into_raw() {
-                slot.store(dfd.as_raw(), Ordering::Release);
+                slot.store(dfd.as_raw_fd(), Ordering::Release);
             }
         }
 
-        let b_warm_ready = FutexBarrier::new(u32::from(n_shards));
-        let b_steady_done = FutexBarrier::new(u32::from(n_shards));
+        let b_warm_ready = WaitBarrier::new(u32::from(n_shards));
+        let b_steady_done = WaitBarrier::new(u32::from(n_shards));
 
         let num_keys: usize = if quick_vm { 12 } else { 24 };
         let soak_rounds: u32 = if quick_vm { 2 } else { 8 };
@@ -582,52 +626,53 @@ mod linux_only {
                 let ctx = rt.ctx();
                 let smp = rt.smp();
                 let Some(pool) = rt.io_pool() else {
-                    return Err(Errno::ENOMEM);
+                    return Err(OsError::from_carbyne(ErrorKind::OutOfMemory));
                 };
 
                 let grp_rpc = ctx
                     .create_sched_group(SchedGroupConfig::new("RealtimeRpc", shares::REALTIME))
-                    .map_err(|_| Errno::ENOMEM)?;
+                    .map_err(|_| OsError::from_carbyne(ErrorKind::OutOfMemory))?;
                 let grp_wal = ctx
                     .create_sched_group(SchedGroupConfig::new("CommitLog", shares::FOREGROUND))
-                    .map_err(|_| Errno::ENOMEM)?;
+                    .map_err(|_| OsError::from_carbyne(ErrorKind::OutOfMemory))?;
                 let grp_bg = ctx
                     .create_sched_group(SchedGroupConfig::new("BgCompaction", shares::BACKGROUND))
-                    .map_err(|_| Errno::ENOMEM)?;
+                    .map_err(|_| OsError::from_carbyne(ErrorKind::OutOfMemory))?;
 
                 let raw_dfd = shared_dir_fds[sid.as_usize()].swap(-1, Ordering::AcqRel);
                 if raw_dfd < 0 {
-                    return Err(Errno::EBADF);
+                    return Err(OsError::from_carbyne(ErrorKind::BadHandle));
                 }
 
                 let shard_dir =
-                    DirCap::from_raw(RawIoHandle::OsFd(carbyne_sys::Fd::from_raw(raw_dfd)));
+                    DirCap::from_raw(RawIoHandle::OsFd(carbyne_sys::Fd::from_raw_fd(raw_dfd)));
 
-                let pending = SlotMap::new_in(rt.arena_mut(), 32).map_err(|_| Errno::ENOMEM)?;
+                let pending = SlotMap::new_in(rt.arena_mut(), 32)
+                    .map_err(|_| OsError::from_carbyne(ErrorKind::OutOfMemory))?;
                 let rpc_sem = Semaphore::new_with_id_in(
                     rt.arena_mut(),
                     u64::from(ctx.alloc_sync_id()),
                     16,
                     32,
                 )
-                .map_err(|_| Errno::ENOMEM)?;
+                .map_err(|_| OsError::from_carbyne(ErrorKind::OutOfMemory))?;
                 let gate = Gate::new_with_id_in(rt.arena_mut(), u64::from(ctx.alloc_sync_id()), 8)
-                    .map_err(|_| Errno::ENOMEM)?;
+                    .map_err(|_| OsError::from_carbyne(ErrorKind::OutOfMemory))?;
                 let wal_mu = LocalMutex::new_with_id_in(
                     rt.arena_mut(),
                     u64::from(ctx.alloc_sync_id()),
                     None,
                     16,
                 )
-                .map_err(|_| Errno::ENOMEM)?;
+                .map_err(|_| OsError::from_carbyne(ErrorKind::OutOfMemory))?;
                 let wal_arena_sub = rt
                     .arena_mut()
                     .split(64 * 1024, Align::PAGE_4K)
-                    .map_err(|_| Errno::ENOMEM)?;
+                    .map_err(|_| OsError::from_carbyne(ErrorKind::OutOfMemory))?;
 
                 let wal_arena_cell: &_ = rt
                     .alloc_local(RefCell::new(wal_arena_sub))
-                    .map_err(|_| Errno::ENOMEM)?;
+                    .map_err(|_| OsError::from_carbyne(ErrorKind::OutOfMemory))?;
                 let st_cell: &_ = rt
                     .alloc_local(RefCell::new(HwShardState {
                         wal_mu,
@@ -636,10 +681,10 @@ mod linux_only {
                         gate,
                         grp_wal,
                     }))
-                    .map_err(|_| Errno::ENOMEM)?;
+                    .map_err(|_| OsError::from_carbyne(ErrorKind::OutOfMemory))?;
                 let stop_flag: &_ = rt
                     .alloc_local(Cell::new(false))
-                    .map_err(|_| Errno::ENOMEM)?;
+                    .map_err(|_| OsError::from_carbyne(ErrorKind::OutOfMemory))?;
 
                 // Phase A: Open/recover `ShardWalEngine` on this shard's `UringReactor` BEFORE barrier!
                 let _ = ctx.spawn_in_group(grp_wal, async move {
@@ -707,11 +752,11 @@ mod linux_only {
                 if sid == ShardId::ZERO {
                     let raw_lfd = shared_listener_fd.swap(-1, Ordering::AcqRel);
                     if raw_lfd < 0 {
-                        return Err(Errno::EBADF);
+                        return Err(OsError::from_carbyne(ErrorKind::BadHandle));
                     }
 
                     let listener_cap = TcpListenerCap::from_raw(RawIoHandle::OsFd(
-                        carbyne_sys::Fd::from_raw(raw_lfd),
+                        carbyne_sys::Fd::from_raw_fd(raw_lfd),
                     ));
                     let mut sig_mask = SignalSet::shutdown_and_reload();
                     let _ = sig_mask.insert(Signal::SIGUSR1);
@@ -743,7 +788,13 @@ mod linux_only {
                                         break;
                                     }
                                 }
-                                Err(Errno::ETIMEDOUT | Errno::ECANCELED | Errno::EAGAIN) => {}
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        ErrorKind::TimedOut
+                                            | ErrorKind::Canceled
+                                            | ErrorKind::WouldBlock
+                                    ) => {}
                                 Err(_) => break,
                             }
                         }
@@ -753,7 +804,7 @@ mod linux_only {
 
                     let sig_received: &_ = rt
                         .alloc_local(Cell::new(false))
-                        .map_err(|_| Errno::ENOMEM)?;
+                        .map_err(|_| OsError::from_carbyne(ErrorKind::OutOfMemory))?;
                     let _ = ctx.spawn_in_group(grp_rpc, async move {
                         let Some(sbuf) = pool.acquire_one() else {
                             fail(66, b"acquire signal IoBuf failed");
@@ -796,7 +847,7 @@ mod linux_only {
                     let steady_done_ref = &b_steady_done;
                     let faults_delta: &_ = rt
                         .alloc_local(Cell::new((0u64, 0u64)))
-                        .map_err(|_| Errno::ENOMEM)?;
+                        .map_err(|_| OsError::from_carbyne(ErrorKind::OutOfMemory))?;
 
                     let _ = ctx.spawn_in_group(grp_rpc, async move {
                         let dl =
@@ -1045,10 +1096,10 @@ mod linux_only {
             };
 
             let mut rec_arena = rec_map.arena();
-            let rcfg = UringReactorConfig::new(ShardConfig::new(
-                ShardId::ZERO,
-                Seed::from_u64(0x8200_BEEF),
-            ));
+            let rcfg = UringReactorConfig::new(
+                ShardConfig::new(ShardId::ZERO, Seed::from_u64(0x8200_BEEF)),
+                TimerPrecision::Precise,
+            );
             let Ok(mut reactor) = UringReactor::new_in(&mut rec_arena, clock, rcfg) else {
                 cleanup_flagship_dir(dir_path, n_shards);
                 fail(97, b"recovery UringReactor::new_in failed");
@@ -1071,7 +1122,7 @@ mod linux_only {
             // Append a deliberate 200-byte corrupted partial torn sector onto `wal_0.log` via `UringReactor`:
             {
                 let Ok(inj_dir) =
-                    carbyne_io::open_dir_sync(DirFd::AT_FDCWD, dir_path, ResolveFlags::NONE)
+                    carbyne_io::open_dir_sync(DirFd::CWD, dir_path, ResolveFlags::NONE)
                 else {
                     cleanup_flagship_dir(dir_path, n_shards);
                     fail(93, b"open inj_dir failed");
@@ -1129,8 +1180,7 @@ mod linux_only {
             }
 
             for s in 0..n_shards {
-                let Ok(dcap) =
-                    carbyne_io::open_dir_sync(DirFd::AT_FDCWD, dir_path, ResolveFlags::NONE)
+                let Ok(dcap) = carbyne_io::open_dir_sync(DirFd::CWD, dir_path, ResolveFlags::NONE)
                 else {
                     cleanup_flagship_dir(dir_path, n_shards);
                     fail(100, b"open recovery shard dir failed");

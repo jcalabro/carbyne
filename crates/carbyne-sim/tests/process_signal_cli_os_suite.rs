@@ -11,19 +11,19 @@ mod linux_only {
     use carbyne_alloc::{MapConfig, MemoryMap};
     use carbyne_bytes::ByteBuf;
     use carbyne_cli::parse_utf8;
-    use carbyne_io::{DirCap, FileCap, IoPool, IoPoolConfig, ShardId};
-    use carbyne_path::{DirFd, FileMode, OpenHow, ResolveFlags};
+    use carbyne_io::{FileCap, IoPool, IoPoolConfig, ShardId};
+    use carbyne_path::{DirFd, FileMode, LeafName, OpenHow, ResolveFlags};
     use carbyne_rand::Seed;
     use carbyne_runtime::process::{
         ExecutableSpec, ExitStatus, ProcessCommand, SpawnError, StdioSpec,
     };
     use carbyne_runtime::signal::{Signal, SignalInfo, SignalSet, send_signal_to_calling_thread};
     use carbyne_runtime::uring::KernelCapMask;
-    use carbyne_runtime::{ShardConfig, UringReactor, UringReactorConfig};
+    use carbyne_runtime::{ShardConfig, TimerPrecision, UringReactor, UringReactorConfig};
     use carbyne_sim::run_cli as sim_run_cli;
     use carbyne_sim::{SwarmCampaignConfig, SwarmProgress, SwarmProgressReporter, SwarmRunner};
-    use carbyne_sys::sys::clone::restore_sigmask;
-    use carbyne_sys::{AuxKey, Errno, Fd, ProcessArgs};
+    use carbyne_sys::os::linux::{AuxKey, restore_sigmask};
+    use carbyne_sys::{ErrorKind, Fd, ProcessArgs};
     use carbyne_time::{Clock, Deadline, Duration, OsClock};
 
     fn fail(code: i32, msg: &[u8]) -> ! {
@@ -47,7 +47,7 @@ mod linux_only {
         if mode == b"echo" {
             let mut in_buf = [0u8; 256];
             loop {
-                match carbyne_sys::sys::read_fd(Fd::STDIN, &mut in_buf) {
+                match carbyne_sys::os::fs::read(Fd::STDIN, &mut in_buf) {
                     Ok(0) => break,
                     Ok(n) => {
                         if let Some(chunk) = in_buf.get_mut(..n) {
@@ -62,7 +62,7 @@ mod linux_only {
                             }
                         }
                     }
-                    Err(Errno::EINTR) => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
                     Err(_) => return 92,
                 }
             }
@@ -89,7 +89,7 @@ mod linux_only {
             }
 
             // Verify `current_dir` was switched into the temporary directory containing `cwd_marker`!
-            let Ok(cwd_cap) = carbyne_io::open_dir_sync(DirFd::AT_FDCWD, b".", ResolveFlags::NONE)
+            let Ok(cwd_cap) = carbyne_io::open_dir_sync(DirFd::CWD, b".", ResolveFlags::NONE)
             else {
                 return 95;
             };
@@ -100,7 +100,7 @@ mod linux_only {
 
             if carbyne_io::unlink_at_sync(
                 DirFd::from_fd(cwd_fd),
-                b"cwd_marker",
+                LeafName::from_cstr(c"cwd_marker").unwrap(),
                 carbyne_path::UnlinkFlags::NONE,
             )
             .is_err()
@@ -171,12 +171,13 @@ mod linux_only {
             let _ = carbyne_sys::write_stdout_all(b"HANG_READY\n");
             let mut sink = [0u8; 16];
             loop {
-                match carbyne_sys::sys::read_fd(Fd::STDIN, &mut sink) {
+                match carbyne_sys::os::fs::read(Fd::STDIN, &mut sink) {
                     Ok(0) => {
                         // Stdin closed without signal: wait briefly via sleep-like pipe read? Keep open in parent!
                         return 98;
                     }
-                    Ok(_) | Err(Errno::EINTR) => {}
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
                     Err(_) => return 99,
                 }
             }
@@ -222,7 +223,7 @@ mod linux_only {
 
         let mut scfg = ShardConfig::new(ShardId::ZERO, Seed::from_u64(0x8181));
         scfg.register_debug_root = false;
-        let rcfg = UringReactorConfig::new(scfg).with_cap_mask(cap_mask);
+        let rcfg = UringReactorConfig::new(scfg, TimerPrecision::Precise).with_cap_mask(cap_mask);
 
         let mut reactor = match UringReactor::new_in(&mut arena, clock, rcfg) {
             Ok(r) => r,
@@ -246,7 +247,7 @@ mod linux_only {
         let (sig_cap, saved_sigmask) =
             match carbyne_runtime::signal::SignalCap::open_masked(sig_mask) {
                 Ok(pair) => pair,
-                Err(Errno::ENOSYS) if allow_enosys => return false,
+                Err(e) if allow_enosys && e.kind() == ErrorKind::Unsupported => return false,
                 Err(_) => fail(66, b"SignalCap::open_masked failed"),
             };
 
@@ -277,12 +278,6 @@ mod linux_only {
 
             let mut infos = [SignalInfo {
                 signal: Signal::SIGINT,
-                errno: 0,
-                code: 0,
-                sender_pid: 0,
-                sender_uid: 0,
-                status: 0,
-                value_u64: 0,
             }; 4];
 
             let dec = carbyne_runtime::signal::SignalCap::decode_batch(buf.as_slice(), &mut infos);
@@ -291,11 +286,11 @@ mod linux_only {
             }
 
             // Standard signals (`1..31`) coalesce duplicates per signo, so `USR1` + `USR2` == 2 records!
-            if dec != 2 || infos[0].sender_pid != carbyne_sys::sys::current_pid() {
-                fail(73, b"live SignalCap sender_pid or coalesced count mismatch");
+            if dec != 2 {
+                fail(73, b"live SignalCap coalesced count mismatch");
             }
 
-            // Verify `recv_one` timeout cancellation (`ETIMEDOUT`) on live `signalfd`:
+            // Verify `recv_one` timeout cancellation (`TimedOut`) on live `signalfd`:
             let dl = Deadline::at(
                 clock
                     .now()
@@ -304,8 +299,8 @@ mod linux_only {
 
             let (to_res, buf2) = sig_cap_ref.recv_one(ctx, buf, Some(dl)).await;
             drop(buf2);
-            if to_res != Err(Errno::ETIMEDOUT) {
-                fail(74, b"expected ETIMEDOUT on idle live SignalCap::recv_one");
+            if !to_res.is_err_and(|e| e.kind() == ErrorKind::TimedOut) {
+                fail(74, b"expected TimedOut on idle live SignalCap::recv_one");
             }
 
             sig_verified.set(true);
@@ -329,21 +324,37 @@ mod linux_only {
             &mut dir_name,
             format_args!(
                 "/tmp/carbyne_p81_{}_{}",
-                carbyne_sys::sys::current_pid(),
+                carbyne_sys::os::process::current_pid(),
                 tier_idx
             ),
         );
 
-        let _ = carbyne_io::unlink_at_sync(
-            DirFd::AT_FDCWD,
-            dir_name.as_bytes(),
-            carbyne_path::UnlinkFlags::REMOVEDIR,
-        );
-
+        let mut lbuf = [0u8; 64];
+        let dir_leaf = dir_name
+            .as_bytes()
+            .strip_prefix(b"/tmp/")
+            .and_then(|b| {
+                let l = b.len().min(63);
+                lbuf[..l].copy_from_slice(&b[..l]);
+                lbuf[l] = 0;
+                core::ffi::CStr::from_bytes_until_nul(&lbuf[..=l]).ok()
+            })
+            .and_then(LeafName::from_cstr)
+            .unwrap_or_else(|| fail(77, b"invalid p81 dir leaf"));
         let dir_mode = FileMode::from_bits(0o700).unwrap_or(FileMode::PRIVATE_FILE);
-        let _ = carbyne_io::mkdir_at_sync(DirFd::AT_FDCWD, dir_name.as_bytes(), dir_mode);
+        if let Ok(tmp) = carbyne_io::open_dir_sync(DirFd::CWD, b"/tmp", ResolveFlags::NONE)
+            && let carbyne_io::RawIoHandle::OsFd(tfd) = tmp.into_raw()
+        {
+            let _ = carbyne_io::unlink_at_sync(
+                DirFd::from_fd(tfd),
+                dir_leaf,
+                carbyne_path::UnlinkFlags::REMOVEDIR,
+            );
+            let _ = carbyne_io::mkdir_at_sync(DirFd::from_fd(tfd), dir_leaf, dir_mode);
+            let _ = carbyne_sys::os::fs::close(tfd);
+        }
         let Ok(work_dir_cap) =
-            carbyne_io::open_dir_sync(DirFd::AT_FDCWD, dir_name.as_bytes(), ResolveFlags::NONE)
+            carbyne_io::open_dir_sync(DirFd::CWD, dir_name.as_bytes(), ResolveFlags::NONE)
         else {
             let _ = restore_sigmask(saved_sigmask);
             fail(77, b"open_dir_sync work_dir failed");
@@ -358,7 +369,11 @@ mod linux_only {
             let f_cell: &_ = arena
                 .alloc_val(Cell::new(None::<FileCap>))
                 .unwrap_or_else(|_| fail(79, b"alloc f_cell failed"));
-            let root_dir = DirCap::from_dir_fd(DirFd::AT_FDCWD);
+            let Ok(root_dir) = carbyne_io::open_dir_sync(DirFd::CWD, b"/", ResolveFlags::NONE)
+            else {
+                let _ = restore_sigmask(saved_sigmask);
+                fail(79, b"open_dir_sync / failed");
+            };
             let root_ref: &_ = arena
                 .alloc_val(root_dir)
                 .unwrap_or_else(|_| fail(79, b"alloc root_dir failed"));
@@ -401,7 +416,7 @@ mod linux_only {
             fail(80, b"opening /proc/self/exe as FileCap failed");
         };
 
-        // Test A: Non-existent binary via `spawn_in` returns exact `Err(SpawnError::Os(Errno::ENOENT))`!
+        // Test A: Non-existent binary via `spawn_in` returns `SpawnError::Os` (`ErrorKind::NotFound`).
         let missing_cmd = ProcessCommand::new(
             ExecutableSpec::Path(b"/nonexistent/carbyne_missing_8_1"),
             &[b"missing"],
@@ -409,7 +424,7 @@ mod linux_only {
 
         if !matches!(
             missing_cmd.spawn_in(&mut scratch),
-            Err(SpawnError::Os(Errno::ENOENT))
+            Err(SpawnError::Os(e)) if e.kind() == ErrorKind::NotFound
         ) {
             let _ = restore_sigmask(saved_sigmask);
             fail(
@@ -571,8 +586,13 @@ mod linux_only {
                     .saturating_add(Duration::from_millis_saturating(3)),
             );
 
-            if hang_spawned.child.wait(ctx, Some(short_dl)).await != Err(Errno::ETIMEDOUT) {
-                fail(96, b"expected ETIMEDOUT on live ChildProcess::wait");
+            if !hang_spawned
+                .child
+                .wait(ctx, Some(short_dl))
+                .await
+                .is_err_and(|e| e.kind() == ErrorKind::TimedOut)
+            {
+                fail(96, b"expected TimedOut on live ChildProcess::wait");
             }
 
             if hang_spawned.child.send_signal(Signal::SIGTERM).is_err() {
@@ -594,11 +614,16 @@ mod linux_only {
 
         let run_ok = reactor.run_until_done().is_ok() && proc_done.get();
         let _ = restore_sigmask(saved_sigmask);
-        let _ = carbyne_io::unlink_at_sync(
-            DirFd::AT_FDCWD,
-            dir_name.as_bytes(),
-            carbyne_path::UnlinkFlags::REMOVEDIR,
-        );
+        if let Ok(tmp) = carbyne_io::open_dir_sync(DirFd::CWD, b"/tmp", ResolveFlags::NONE)
+            && let carbyne_io::RawIoHandle::OsFd(tfd) = tmp.into_raw()
+        {
+            let _ = carbyne_io::unlink_at_sync(
+                DirFd::from_fd(tfd),
+                dir_leaf,
+                carbyne_path::UnlinkFlags::REMOVEDIR,
+            );
+            let _ = carbyne_sys::os::fs::close(tfd);
+        }
 
         if !run_ok {
             fail(99, b"live ProcessCommand reactor run failed");
@@ -711,7 +736,7 @@ mod linux_only {
             let mut chunk = [0u8; 512];
 
             loop {
-                match carbyne_sys::sys::read_fd(rfd, &mut chunk) {
+                match carbyne_sys::os::fs::read(rfd, &mut chunk) {
                     Ok(0) => break,
                     Ok(n) => {
                         let bytes = chunk.get(..n).unwrap_or(&[]);
@@ -744,12 +769,12 @@ mod linux_only {
                             tail_len = keep + bytes.len();
                         }
                     }
-                    Err(Errno::EINTR) => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
                     Err(_) => break,
                 }
             }
 
-            let _ = carbyne_sys::sys::close_fd(rfd);
+            let _ = carbyne_sys::os::fs::close(rfd);
             loop {
                 match spawned.child.try_wait() {
                     Ok(Some(ExitStatus::Exited(0))) => break,

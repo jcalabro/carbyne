@@ -1,67 +1,14 @@
-#[cfg(target_os = "linux")]
-mod linux;
-
 #[cfg(all(target_os = "linux", not(test), miri))]
 #[doc(hidden)]
-pub use linux::__carbyne_miri_start;
+pub use crate::imp::linux::__carbyne_miri_start;
 
 #[cfg(all(target_os = "linux", not(test), not(miri), not(feature = "hosted")))]
 #[doc(hidden)]
-pub use linux::__carbyne_start;
-
-#[cfg(target_os = "linux")]
-#[doc(hidden)]
-pub use linux::__probe_vdso_elf;
-#[cfg(target_os = "linux")]
-pub use linux::OsClockSource;
-#[cfg(all(target_os = "linux", not(miri), not(target_arch = "x86_64")))]
-pub use linux::ensure_os_page_aligned;
-#[cfg(all(target_os = "linux", not(miri)))]
-pub use linux::{
-    MADV_DONTDUMP, MADV_HUGEPAGE, MADV_POPULATE_WRITE, MAP_HUGE_1GB, MAP_HUGE_2MB, MAP_HUGETLB,
-    PROT_NONE, PROT_READ, PROT_WRITE, bind_raw, getpeername_raw, getsockname_raw,
-    io_uring_enter_raw, io_uring_register_raw, io_uring_setup_raw, listen_raw, madvise_region,
-    mkdirat_raw, mlock_region, mmap_anonymous, mmap_shared_fd, mprotect_region, munmap_region,
-    openat2_raw, setsockopt_raw, socket_raw, symlinkat_raw, unlinkat_raw,
-};
-#[cfg(target_os = "linux")]
-pub use linux::{RawProcessSpawnSpec, spawn_execveat_pidfd};
-#[cfg(target_os = "linux")]
-pub use linux::{
-    block_signals, close_fd, current_pid, eventfd_create, exit, exit_group, ftruncate_fd,
-    getrandom, getrandom_fill, monotonic_nanos, open_dev_null_rdwr, page_fault_counts, parent_pid,
-    pidfd_send_signal, pipe_cloexec, pipe_nonblock, read_fd, realtime_clock, send_signal_pid,
-    send_signal_thread, signalfd_open_or_update, waitid_pidfd, write, write_all,
-};
-#[cfg(target_os = "linux")]
-pub use linux::{clone, futex, topology};
-#[cfg(all(target_os = "linux", miri))]
-pub use linux::{miri_map_zeroed, miri_mark_uninit, miri_unmap};
-
-pub use crate::process::CStrPtr;
-
-#[cfg(not(target_os = "linux"))]
-pub mod clone {
-    pub use crate::process::{ChildExitStatus, SigSet};
-}
-
-#[cfg(not(target_os = "linux"))]
-pub use crate::topology;
+pub use crate::imp::linux::__carbyne_start;
 
 #[cfg(all(target_vendor = "apple", not(test), not(miri), not(feature = "hosted")))]
 #[doc(hidden)]
 pub use crate::imp::darwin::__carbyne_start;
-
-#[cfg(all(target_vendor = "apple", not(miri), not(target_arch = "x86_64")))]
-pub use crate::imp::darwin::ensure_os_page_aligned;
-
-#[cfg(target_vendor = "apple")]
-pub use crate::imp::darwin::{
-    MADV_DONTDUMP, MADV_HUGEPAGE, MADV_POPULATE_WRITE, MAP_HUGE_1GB, MAP_HUGE_2MB, MAP_HUGETLB,
-    OsClockSource, PROT_NONE, PROT_READ, PROT_WRITE, close_fd, exit, exit_group, getrandom,
-    getrandom_fill, madvise_region, mlock_region, mmap_anonymous, monotonic_nanos, mprotect_region,
-    munmap_region, page_fault_counts, realtime_clock, write, write_all,
-};
 
 #[cfg(all(
     not(any(target_os = "linux", target_vendor = "apple")),
@@ -71,21 +18,6 @@ pub use crate::imp::darwin::{
 ))]
 #[doc(hidden)]
 pub use crate::imp::stub::__carbyne_start;
-
-#[cfg(all(
-    not(any(target_os = "linux", target_vendor = "apple")),
-    not(miri),
-    not(target_arch = "x86_64")
-))]
-pub use crate::imp::stub::ensure_os_page_aligned;
-
-#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-pub use crate::imp::stub::{
-    MADV_DONTDUMP, MADV_HUGEPAGE, MADV_POPULATE_WRITE, MAP_HUGE_1GB, MAP_HUGE_2MB, MAP_HUGETLB,
-    OsClockSource, PROT_NONE, PROT_READ, PROT_WRITE, close_fd, exit, exit_group, getrandom,
-    getrandom_fill, madvise_region, mlock_region, mmap_anonymous, monotonic_nanos, mprotect_region,
-    munmap_region, page_fault_counts, realtime_clock, write, write_all,
-};
 
 /// Cumulative process page-fault counters reported by the OS kernel.
 #[repr(C)]
@@ -105,19 +37,39 @@ impl Fd {
     pub const STDERR: Self = Self(2);
 
     #[must_use]
-    pub const fn from_raw(raw: i32) -> Self {
+    #[allow(dead_code)]
+    pub(crate) const fn from_raw(raw: i32) -> Self {
         Self(raw)
     }
 
     #[must_use]
-    pub const fn as_raw(self) -> i32 {
+    #[allow(dead_code)]
+    pub(crate) const fn as_raw(self) -> i32 {
+        self.0
+    }
+
+    #[must_use]
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) const fn from_raw_inner(raw: i32) -> Self {
+        Self(raw)
+    }
+
+    #[must_use]
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) const fn raw_inner(self) -> i32 {
         self.0
     }
 }
 
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Errno(u16);
+pub(crate) struct Errno(u16);
 
+#[cfg(target_os = "linux")]
+#[allow(dead_code, unreachable_pub)]
 impl Errno {
     pub const EPERM: Self = Self(1);
     pub const ENOENT: Self = Self(2);
@@ -199,10 +151,12 @@ impl Errno {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl core::fmt::Display for Errno {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "Errno({})", self.0)
     }
 }
 
+#[cfg(target_os = "linux")]
 impl core::error::Error for Errno {}

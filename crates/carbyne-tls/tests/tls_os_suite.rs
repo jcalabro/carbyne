@@ -23,12 +23,14 @@ mod linux_only {
     use carbyne_io::{IoPool, IoPoolConfig, bind_tcp_listener, open_tcp_socket};
     use carbyne_net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
     use carbyne_rand::{Rng, Seed};
-    use carbyne_runtime::{RuntimeError, ShardConfig, UringReactor, UringReactorConfig};
+    use carbyne_runtime::{
+        RuntimeError, ShardConfig, TimerPrecision, UringReactor, UringReactorConfig,
+    };
     use carbyne_sys::{ProcessArgs, ShardId, invariant, invariant_eq, write_stdout_all};
     use carbyne_time::{OsClock, UnixTimestamp};
     use carbyne_tls::{
         ArenaTlsExt, CertBuilderParams, CipherSuite, ClientConfig, NamedGroup, ServerConfig,
-        ServerName, TlsIdentity, TlsSigningKey, TlsStream, TrustStore, build_cert_der,
+        ServerName, TlsIdentity, TlsSigningKey, TlsStream, TrustPolicy, TrustStore, build_cert_der,
     };
 
     const NOW_UNIX: i64 = 1_760_000_000;
@@ -74,7 +76,7 @@ mod linux_only {
         shard_cfg.max_tasks = 16;
         shard_cfg.max_timers = 16;
         shard_cfg.max_inflight_io = 32;
-        let rcfg_u = UringReactorConfig::new(shard_cfg);
+        let rcfg_u = UringReactorConfig::new(shard_cfg, TimerPrecision::Precise);
 
         let mut reactor = match UringReactor::new_in(&mut arena, OsClock::from_args(*args), rcfg_u)
         {
@@ -154,7 +156,7 @@ mod linux_only {
         trust_val.add_der(root_slice).expect("trust");
         let trust: &_ = arena.alloc_val(trust_val).expect("t");
         let ccfg: &_ = arena
-            .alloc_val(ClientConfig::new(trust).with_alpn(&["h2"]))
+            .alloc_val(ClientConfig::new(TrustPolicy::Custom(trust)).with_alpn(&["h2"]))
             .expect("ccfg");
         let ok_flag: &_ = arena.alloc_val(Cell::new(false)).expect("ok");
 

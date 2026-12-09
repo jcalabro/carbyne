@@ -27,7 +27,7 @@ mod linux_only {
     #[cfg(not(miri))]
     use carbyne_net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     #[cfg(not(miri))]
-    use carbyne_path::{DirFd, FileMode, OpenHow, ResolveFlags};
+    use carbyne_path::{DirFd, FileMode, LeafName, OpenHow, ResolveFlags};
     #[cfg(not(miri))]
     use carbyne_runtime::sync::SmpMesh;
     #[cfg(not(miri))]
@@ -36,11 +36,13 @@ mod linux_only {
     use carbyne_runtime::uring::{LinuxUring, UringConfig};
     #[cfg(not(miri))]
     use carbyne_runtime::{
-        DiskSchedConfig, ShardedConfig, ShardedMaps, ShardedRuntime, TopologyConfig, TopologyMap,
-        UringReactor, UringReactorConfig,
+        DiskSchedConfig, ShardedConfig, ShardedMaps, ShardedRuntime, TimerPrecision,
+        TopologyConfig, TopologyMap, UringReactor, UringReactorConfig,
     };
     #[cfg(not(miri))]
-    use carbyne_sys::sys::topology::set_thread_affinity;
+    use carbyne_sys::os::linux::{AsRawFd, FromRawFd, set_thread_affinity};
+    #[cfg(not(miri))]
+    use carbyne_sys::{ErrorKind, OsError};
     #[cfg(not(miri))]
     use carbyne_time::Duration;
 
@@ -140,7 +142,7 @@ mod linux_only {
         let mut samples = [0u64; 64];
         let mut bufs: [Option<IoBuf<'_>>; 64] = [const { None }; 64];
         let mut keys_uninit: [MaybeUninit<SlotKey>; 64] = [const { MaybeUninit::uninit() }; 64];
-        let mut cqes = [Completion::from_raw_cqe(0, 0, 0); 64];
+        let mut cqes = [Completion::from_raw_linux_cqe(0, 0, 0); 64];
 
         // 1. Pure 64-buffer batch acquire + release on IoPool.
         for s in &mut samples[..trials] {
@@ -586,7 +588,8 @@ mod linux_only {
         s_cfg.max_tasks = 32;
         s_cfg.max_inflight_io = 128;
         s_cfg.register_debug_root = false;
-        let r_cfg = UringReactorConfig::new(s_cfg).with_disk_sched(DiskSchedConfig::disabled());
+        let r_cfg = UringReactorConfig::new(s_cfg, TimerPrecision::Precise)
+            .with_disk_sched(DiskSchedConfig::disabled());
         let Ok(mut reactor) = UringReactor::new_in(&mut arena2, clock, r_cfg) else {
             return;
         };
@@ -693,15 +696,13 @@ mod linux_only {
         });
 
         let _ = reactor.run_until_done();
-        let _ = carbyne_sys::sys::close_fd(match cli_conn.raw_handle() {
-            RawIoHandle::OsFd(fd) => fd,
-            _ => carbyne_sys::Fd::from_raw(-1),
-        });
+        if let RawIoHandle::OsFd(fd) = cli_conn.raw_handle() {
+            let _ = carbyne_sys::os::fs::close(fd);
+        }
 
-        let _ = carbyne_sys::sys::close_fd(match listener_raw {
-            RawIoHandle::OsFd(fd) => fd,
-            _ => carbyne_sys::Fd::from_raw(-1),
-        });
+        if let RawIoHandle::OsFd(fd) = listener_raw {
+            let _ = carbyne_sys::os::fs::close(fd);
+        }
 
         let mut rpc_ns = [0u64; 256];
         for i in 0..rpc_rounds {
@@ -718,7 +719,7 @@ mod linux_only {
         // 3. 4 KiB WAL sequential write throughput via `UringReactor` (`WRITE_FIXED`).
         let mut wal_path = *b"/tmp/carbyne_wal_bench_00000000";
         let mut ent = [0u8; 4];
-        let _ = carbyne_sys::sys::getrandom_fill(&mut ent);
+        let _ = carbyne_sys::os::entropy::fill(&mut ent);
         let hex = b"0123456789abcdef";
 
         for (i, &b) in ent.iter().enumerate() {
@@ -726,9 +727,24 @@ mod linux_only {
             wal_path[22 + i * 2] = hex[(b & 0xF) as usize];
         }
 
-        let _ = carbyne_io::mkdir_at_sync(DirFd::AT_FDCWD, &wal_path, FileMode::PRIVATE_DIR);
-        if let Ok(wdir_v) =
-            carbyne_io::open_dir_sync(DirFd::AT_FDCWD, &wal_path, ResolveFlags::NONE)
+        let mut wal_lbuf = [0u8; 40];
+        let wal_leaf = wal_path
+            .strip_prefix(b"/tmp/")
+            .and_then(|b| {
+                let l = b.len().min(39);
+                wal_lbuf[..l].copy_from_slice(&b[..l]);
+                wal_lbuf[l] = 0;
+                core::ffi::CStr::from_bytes_until_nul(&wal_lbuf[..=l]).ok()
+            })
+            .and_then(LeafName::from_cstr);
+        if let Some(leaf) = wal_leaf
+            && let Ok(tmp) = carbyne_io::open_dir_sync(DirFd::CWD, b"/tmp", ResolveFlags::NONE)
+            && let RawIoHandle::OsFd(tfd) = tmp.into_raw()
+        {
+            let _ = carbyne_io::mkdir_at_sync(DirFd::from_fd(tfd), leaf, FileMode::PRIVATE_DIR);
+            let _ = carbyne_sys::os::fs::close(tfd);
+        }
+        if let Ok(wdir_v) = carbyne_io::open_dir_sync(DirFd::CWD, &wal_path, ResolveFlags::NONE)
             && let Ok(wdir) = arena2.alloc_val(wdir_v)
         {
             let wdir: &_ = wdir;
@@ -789,7 +805,7 @@ mod linux_only {
                 let (_, wb3) = ctx
                     .unlink_at(
                         wdir,
-                        b"wal.seg",
+                        LeafName::from_cstr(c"wal.seg").unwrap(),
                         carbyne_path::UnlinkFlags::NONE,
                         wbuf,
                         None,
@@ -800,14 +816,20 @@ mod linux_only {
 
             let _ = reactor.run_until_done();
             if let RawIoHandle::OsFd(fd) = wdir.raw_handle() {
-                let _ = carbyne_sys::sys::close_fd(fd);
+                let _ = carbyne_sys::os::fs::close(fd);
             }
 
-            let _ = carbyne_io::unlink_at_sync(
-                DirFd::AT_FDCWD,
-                &wal_path,
-                carbyne_path::UnlinkFlags::REMOVEDIR,
-            );
+            if let Some(leaf) = wal_leaf
+                && let Ok(tmp) = carbyne_io::open_dir_sync(DirFd::CWD, b"/tmp", ResolveFlags::NONE)
+                && let RawIoHandle::OsFd(tfd) = tmp.into_raw()
+            {
+                let _ = carbyne_io::unlink_at_sync(
+                    DirFd::from_fd(tfd),
+                    leaf,
+                    carbyne_path::UnlinkFlags::REMOVEDIR,
+                );
+                let _ = carbyne_sys::os::fs::close(tfd);
+            }
 
             let mut wal_ns = [0u64; 256];
             for i in 0..wal_rounds {
@@ -1070,12 +1092,17 @@ mod linux_only {
         };
 
         let wake_samples: &_ = wake_samples;
-        let scfg = ShardedConfig::with_page_size(page_size, Seed::from_u64(0x6006_BEEF))
-            .with_topology(use_topo)
-            .with_shard_arena_bytes(2 * 1024 * 1024)
-            .with_smp_capacity(64)
-            .with_io_pool(None)
-            .with_pinning(pin);
+        let scfg = ShardedConfig::with_page_size(
+            page_size,
+            use_topo.num_shards(),
+            Seed::from_u64(0x6006_BEEF),
+            TimerPrecision::Precise,
+        )
+        .with_topology(use_topo)
+        .with_shard_arena_bytes(2 * 1024 * 1024)
+        .with_smp_capacity(64)
+        .with_io_pool(None)
+        .with_pinning(pin);
         if let Ok(mut maps) = ShardedMaps::new_numa_local(1024 * 1024, &scfg)
             && ShardedRuntime::run_with_maps::<u64, (), _>(&mut maps, clock, &scfg, |rt| {
                 let sid = rt.shard_id();
@@ -1196,13 +1223,17 @@ mod linux_only {
         let wire_samples: &_ = wire_samples;
         let http_samples: &_ = http_samples;
 
-        let scfg = ShardedConfig::with_page_size(page_size, Seed::from_u64(0x8200_B39C))
-            .with_topology(use_topo)
-            .with_max_shards(n_shards)
-            .with_shard_arena_bytes(4 * 1024 * 1024)
-            .with_smp_capacity(128)
-            .with_io_pool(Some(IoPoolConfig::page_4k(32, 4096)))
-            .with_pinning(pin);
+        let scfg = ShardedConfig::with_page_size(
+            page_size,
+            n_shards,
+            Seed::from_u64(0x8200_B39C),
+            TimerPrecision::Precise,
+        )
+        .with_topology(use_topo)
+        .with_shard_arena_bytes(4 * 1024 * 1024)
+        .with_smp_capacity(128)
+        .with_io_pool(Some(IoPoolConfig::page_4k(32, 4096)))
+        .with_pinning(pin);
         let Ok(mut maps) = ShardedMaps::new_numa_local(1024 * 1024, &scfg) else {
             return;
         };
@@ -1216,7 +1247,7 @@ mod linux_only {
             return;
         };
 
-        let shared_lfd = AtomicI32::new(lfd.as_raw());
+        let shared_lfd = AtomicI32::new(lfd.as_raw_fd());
 
         let _ = ShardedRuntime::run_with_maps::<FlagshipSmpMsg<'_>, (), _>(
             &mut maps,
@@ -1227,11 +1258,11 @@ mod linux_only {
                 let ctx = rt.ctx();
                 let smp = rt.smp();
                 let Some(pool) = rt.io_pool() else {
-                    return Err(carbyne_sys::Errno::ENOMEM);
+                    return Err(OsError::from_carbyne(ErrorKind::OutOfMemory));
                 };
 
                 let mut sm = KvStateMachine::new_in(rt.arena_mut(), 32, 16, 0x9988_7766)
-                    .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                    .map_err(|_| OsError::from_carbyne(ErrorKind::OutOfMemory))?;
                 // Pre-populate deterministic keys across all shards:
                 for idx in 0..8u8 {
                     let name = [b'k', b'0' + idx];
@@ -1255,11 +1286,11 @@ mod linux_only {
                     }
                 }
 
-                let pending =
-                    SlotMap::new_in(rt.arena_mut(), 32).map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                let pending = SlotMap::new_in(rt.arena_mut(), 32)
+                    .map_err(|_| OsError::from_carbyne(ErrorKind::OutOfMemory))?;
                 let slot: &_ = rt
                     .alloc_local(RefCell::new(BenchShardSlot { state: sm, pending }))
-                    .map_err(|_| carbyne_sys::Errno::ENOMEM)?;
+                    .map_err(|_| OsError::from_carbyne(ErrorKind::OutOfMemory))?;
 
                 // Spawn cross-shard zero-copy `ForeignIoBuf` router:
                 let _ = rt.spawn(async move {
@@ -1329,11 +1360,11 @@ mod linux_only {
                 if sid == ShardId::ZERO {
                     let raw_lfd = shared_lfd.swap(-1, Ordering::AcqRel);
                     if raw_lfd < 0 {
-                        return Err(carbyne_sys::Errno::EBADF);
+                        return Err(OsError::from_carbyne(ErrorKind::BadHandle));
                     }
 
                     let lcap = carbyne_io::TcpListenerCap::from_raw(RawIoHandle::OsFd(
-                        carbyne_sys::Fd::from_raw(raw_lfd),
+                        carbyne_sys::Fd::from_raw_fd(raw_lfd),
                     ));
 
                     let cli_w = carbyne_io::open_tcp_socket(carbyne_net::IpVersion::V4)?;

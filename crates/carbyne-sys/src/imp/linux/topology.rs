@@ -6,10 +6,8 @@ use core::fmt;
 #[cfg(not(miri))]
 use super::arch::{self, Arg};
 use crate::topology::DEFAULT_CORE_ZERO;
-pub use crate::topology::{
-    CoreInfo, HASH_RING_SLOTS, MAX_SHARDS, SINGLE_SHARD_TOPOLOGY, TopologyConfig, TopologyMap,
-};
-use crate::{Errno, Fd, ShardId};
+pub use crate::topology::{CoreInfo, TopologyConfig, TopologyMap};
+use crate::{Errno, Fd, OsError, ShardId};
 #[cfg(not(miri))]
 use core::ffi::CStr;
 
@@ -386,16 +384,16 @@ impl CoreInfo {
 impl TopologyMap {
     /// Probes the running Linux system's `/sys/devices/system/{cpu,node}` and calling thread's
     /// `sched_getaffinity` mask using default 1-shard-per-physical-core settings.
-    pub fn probe() -> Result<Self, Errno> {
+    pub fn probe() -> Result<Self, OsError> {
         Self::probe_with_config(TopologyConfig::default())
     }
 
     /// Probes the running Linux system according to `config`.
     #[allow(clippy::cast_possible_truncation)]
-    pub fn probe_with_config(config: TopologyConfig) -> Result<Self, Errno> {
-        let allowed = get_thread_affinity()?;
+    pub fn probe_with_config(config: TopologyConfig) -> Result<Self, OsError> {
+        let allowed = get_thread_affinity().map_err(OsError::from)?;
         if allowed.is_empty() {
-            return Err(Errno::EINVAL);
+            return Err(OsError::from(Errno::EINVAL));
         }
 
         #[cfg(not(miri))]

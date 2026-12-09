@@ -5,23 +5,23 @@
 
 use carbyne_io::{IoPool, ShutdownHow, StreamBuf, TcpConn};
 use carbyne_runtime::ShardCtx;
-use carbyne_sys::Errno;
+use carbyne_sys::OsError;
 use carbyne_time::Deadline;
 use carbyne_tls::{HandshakeInfo, TlsError, TlsStream, TlsStreamError};
 
 /// Unified transport error across plain TCP (`ws://`/`http://`) and PQ TLS 1.3 (`wss://`/`https://`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportError {
-    Io(Errno),
+    Io(OsError),
     Tls(TlsError),
     UnexpectedEof,
     PoolExhausted,
     BufferFull,
 }
 
-impl From<Errno> for TransportError {
+impl From<OsError> for TransportError {
     #[inline]
-    fn from(e: Errno) -> Self {
+    fn from(e: OsError) -> Self {
         Self::Io(e)
     }
 }
@@ -130,7 +130,7 @@ impl HttpTransport<'_> {
 
                     let (res, _buf) = ctx.send_all(conn, buf, deadline).await;
                     if let Err(err) = res {
-                        return Err(TransportError::Io(err.errno));
+                        return Err(TransportError::Io(err.err));
                     }
 
                     data = data.get(take..).unwrap_or(&[]);

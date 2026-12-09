@@ -11,7 +11,7 @@ use core::task::{Context, Poll, Waker};
 use crate::{ShardCtx, WaitReason};
 use carbyne_alloc::{AllocError, Arena};
 use carbyne_collections::{SlotKey, SlotMap};
-use carbyne_sys::Errno;
+use carbyne_sys::OsError;
 use carbyne_time::{Deadline, TimerToken};
 
 const NONE_U32: u32 = u32::MAX;
@@ -196,7 +196,7 @@ impl<'a> Semaphore<'a> {
         }
     }
 
-    /// Closes the semaphore and wakes all pending waiters with `Err(Errno::ECANCELED)`.
+    /// Closes the semaphore and wakes all pending waiters with `Err(OsError)` (`ErrorKind::Canceled`).
     pub fn close(&self, _ctx: ShardCtx<'a>) {
         loop {
             let woken = {
@@ -469,11 +469,11 @@ pub struct SemaphoreAcquire<'a> {
 }
 
 impl<'a> Future for SemaphoreAcquire<'a> {
-    type Output = Result<SemaphorePermit<'a>, Errno>;
+    type Output = Result<SemaphorePermit<'a>, OsError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if self.done {
-            return Poll::Ready(Err(Errno::EINVAL));
+            return Poll::Ready(Err(OsError::invalid_input()));
         }
 
         if let Some(wk) = self.waiter_key
@@ -491,7 +491,7 @@ impl<'a> SemaphoreAcquire<'a> {
         &mut self,
         wk: SlotKey,
         cx: &Context<'_>,
-    ) -> Option<Poll<Result<SemaphorePermit<'a>, Errno>>> {
+    ) -> Option<Poll<Result<SemaphorePermit<'a>, OsError>>> {
         let status = self.sem.inner.borrow().waiters.get(wk).map(|w| w.state);
         match status {
             Some(WaiterState::Granted { permits }) => {
@@ -535,7 +535,7 @@ impl<'a> SemaphoreAcquire<'a> {
                     self.ctx.cancel_timer(tok);
                 }
 
-                Some(Poll::Ready(Err(Errno::ECANCELED)))
+                Some(Poll::Ready(Err(OsError::canceled())))
             }
             Some(WaiterState::Invalid) => {
                 {
@@ -552,14 +552,14 @@ impl<'a> SemaphoreAcquire<'a> {
                     self.ctx.cancel_timer(tok);
                 }
 
-                Some(Poll::Ready(Err(Errno::EINVAL)))
+                Some(Poll::Ready(Err(OsError::invalid_input())))
             }
             Some(WaiterState::Waiting { .. }) => {
                 if let Some(dl) = self.deadline {
                     if self.check_deadline_expired(dl) {
                         self.cancel_waiter_cleanly();
                         self.done = true;
-                        return Some(Poll::Ready(Err(Errno::ETIMEDOUT)));
+                        return Some(Poll::Ready(Err(OsError::timed_out())));
                     }
 
                     if let Some(tok) = self.timer_token {
@@ -585,24 +585,24 @@ impl<'a> SemaphoreAcquire<'a> {
         }
     }
 
-    fn poll_initial(&mut self, cx: &Context<'_>) -> Poll<Result<SemaphorePermit<'a>, Errno>> {
+    fn poll_initial(&mut self, cx: &Context<'_>) -> Poll<Result<SemaphorePermit<'a>, OsError>> {
         {
             let mut b = self.sem.inner.borrow_mut();
             if b.closed {
                 self.done = true;
-                return Poll::Ready(Err(Errno::ECANCELED));
+                return Poll::Ready(Err(OsError::canceled()));
             }
 
             if self.count > b.total_permits {
                 self.done = true;
-                return Poll::Ready(Err(Errno::EINVAL));
+                return Poll::Ready(Err(OsError::invalid_input()));
             }
 
             if let Some(dl) = self.deadline
                 && dl.is_expired(self.ctx.now())
             {
                 self.done = true;
-                return Poll::Ready(Err(Errno::ETIMEDOUT));
+                return Poll::Ready(Err(OsError::timed_out()));
             }
 
             if b.head.is_none() && b.available >= self.count {
@@ -636,7 +636,7 @@ impl<'a> SemaphoreAcquire<'a> {
                 next_slot: NONE_U32,
             }) else {
                 self.done = true;
-                return Poll::Ready(Err(Errno::ENOMEM));
+                return Poll::Ready(Err(OsError::out_of_memory()));
             };
 
             Semaphore::push_waiter_locked(&mut b, wk);

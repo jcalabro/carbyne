@@ -2827,6 +2827,35 @@ fn test_task6_dual_isa_10k_differential(args: &ProcessArgs) {
     }
 }
 
+fn test_dit_guard() {
+    let supported = CpuFeatures::cached().has_arm_dit();
+    let before = carbyne_crypto::is_dit_active();
+    {
+        let _outer = carbyne_crypto::DitGuard::enter();
+        if supported {
+            invariant!(carbyne_crypto::is_dit_active());
+        } else {
+            invariant!(!carbyne_crypto::is_dit_active());
+        }
+        {
+            let _inner = carbyne_crypto::DitGuard::enter();
+            if supported {
+                invariant!(carbyne_crypto::is_dit_active());
+            }
+        }
+        // Inner guard drop must preserve outer active DIT state.
+        if supported {
+            invariant!(carbyne_crypto::is_dit_active());
+        }
+    }
+    // Outer guard drop must restore prior DIT state.
+    invariant_eq!(carbyne_crypto::is_dit_active(), before);
+
+    // On Apple Silicon (Darwin arm64), FEAT_DIT is always present.
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple", not(miri)))]
+    invariant!(supported);
+}
+
 fn main(args: ProcessArgs) -> i32 {
     let mut miri_part: u8 = 0;
     for arg in args.args().skip(1) {
@@ -2848,6 +2877,7 @@ fn main(args: ProcessArgs) -> i32 {
 
     if miri_part == 0 || miri_part == 1 {
         test_subtle_and_secret();
+        test_dit_guard();
         test_sha2_and_sha3();
     }
 

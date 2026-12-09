@@ -191,7 +191,7 @@ impl IoPoolInner<'_> {
         if self.poison_byte.get().is_none() && len > 0 {
             // SAFETY: `slot_ptr` uniquely owns `len` bytes with zero active references.
             unsafe {
-                carbyne_sys::sys::miri_mark_uninit(slot_ptr.as_ptr(), len);
+                carbyne_sys::os::mem::miri_mark_uninit(slot_ptr.as_ptr(), len);
             }
         }
     }
@@ -1548,7 +1548,10 @@ impl<T> ForeignPoolInner<'_, T> {
             // SAFETY: `T` was already dropped and `raw_ptr` is uniquely owned.
             #[allow(unsafe_code)]
             unsafe {
-                carbyne_sys::sys::miri_mark_uninit(raw_ptr.as_ptr().cast::<u8>(), size_of::<T>());
+                carbyne_sys::os::mem::miri_mark_uninit(
+                    raw_ptr.as_ptr().cast::<u8>(),
+                    size_of::<T>(),
+                );
             }
         }
 
@@ -1612,7 +1615,7 @@ impl<T> ForeignPoolInner<'_, T> {
                     // SAFETY: Foreign dropper already executed `drop_in_place` before `fetch_or(Release)`.
                     #[allow(unsafe_code)]
                     unsafe {
-                        carbyne_sys::sys::miri_mark_uninit(
+                        carbyne_sys::os::mem::miri_mark_uninit(
                             ptr.as_ptr().cast::<u8>(),
                             size_of::<T>(),
                         );

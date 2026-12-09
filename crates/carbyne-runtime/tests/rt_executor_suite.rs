@@ -29,7 +29,7 @@ use carbyne_runtime::{
     ShardExecutor, TaskExecState, TaskHandle, TaskHeader, TaskPool, TaskScope, WaitKind,
     WaitReason, YieldNow, race, shares, with_deadline,
 };
-use carbyne_sys::{Errno, Fd, ProcessArgs};
+use carbyne_sys::{ErrorKind, OsError, ProcessArgs};
 use carbyne_time::{Deadline, Duration, Instant};
 
 carbyne_sys::entry!(main);
@@ -343,8 +343,8 @@ fn test_scopes_combinators_and_dma_deadlines(map: &mut MemoryMap) -> Result<(), 
     let self_cancel_drops = Cell::new(0usize);
     let race_out = Cell::new(0u32);
     let loser_dropped = Cell::new(0usize);
-    let dl_out: Cell<Option<Result<u32, Errno>>> = Cell::new(None);
-    let io_timeout_done: Cell<Option<Errno>> = Cell::new(None);
+    let dl_out: Cell<Option<Result<u32, OsError>>> = Cell::new(None);
+    let io_timeout_done: Cell<Option<OsError>> = Cell::new(None);
 
     let mut arena = map.arena();
     let mut cfg = ShardConfig::new(ShardId::new(1), Seed::from_u64(0x5202));
@@ -456,12 +456,18 @@ fn test_scopes_combinators_and_dma_deadlines(map: &mut MemoryMap) -> Result<(), 
     let exp = exec.advance_time(Instant::from_nanos(5_000_000));
     check(exp == 1, 59)?;
     let _ = exec.poll_ready_tasks(8);
-    check(dl_out.get() == Some(Err(Errno::ETIMEDOUT)), 60)?;
+    check(
+        matches!(dl_out.get(), Some(Err(e)) if e.kind() == ErrorKind::TimedOut),
+        60,
+    )?;
 
     // 4. DMA-Safe `IoFuture` Deadline Cancellation vs `Zombie` Drop!
     // (a) Deadline expires while `Submitted` -> must issue `ASYNC_CANCEL` and keep `IoBuf` pinned
-    //     until kernel CQE arrives, then return `(Err(Errno::ETIMEDOUT), buf)`.
-    let file = FileCap::new_buffered(RawIoHandle::OsFd(Fd::from_raw(9)));
+    //     until kernel CQE arrives, then return `(Err(TimedOut), buf)`.
+    let file = FileCap::new_buffered(RawIoHandle::Virtual {
+        id: 9,
+        generation: 1,
+    });
     let buf_a = io_pool.acquire_one().ok_or(61)?;
     check(io_pool.available() == 7, 62)?;
 
@@ -493,16 +499,22 @@ fn test_scopes_combinators_and_dma_deadlines(map: &mut MemoryMap) -> Result<(), 
     check(io_pool.available() == 7, 67)?;
     check(exec.pop_cancel_request() == Some(op_key), 68)?;
 
-    // Now deliver the kernel's `-ECANCELED` CQE!
-    let cqe = Completion::for_key(op_key, Err(Errno::ECANCELED), CompletionFlags::NONE);
+    // Now deliver the kernel's `Canceled` CQE!
+    let cqe = Completion::for_key(op_key, Err(OsError::canceled()), CompletionFlags::NONE);
     let _ = exec.reap_completions(&[cqe]);
     let _ = exec.poll_ready_tasks(8);
-    check(io_timeout_done.get() == Some(Errno::ETIMEDOUT), 69)?;
+    check(
+        matches!(io_timeout_done.get(), Some(e) if e.kind() == ErrorKind::TimedOut),
+        69,
+    )?;
     check(io_pool.available() == 8, 70)?;
 
     // (b) Dropping `IoFuture` via `race` while `Submitted` -> transitions to `Zombie`, retains `IoBuf`
     //     until CQE arrives, and recycles `IoBuf` automatically upon CQE reap!
-    let conn = TcpConn::from_raw(RawIoHandle::OsFd(Fd::from_raw(10)));
+    let conn = TcpConn::from_raw(RawIoHandle::Virtual {
+        id: 10,
+        generation: 1,
+    });
     let buf_b = io_pool.acquire_one().ok_or(71)?;
     ctx.spawn(async move {
         let _ = race(
@@ -846,7 +858,7 @@ fn test_sync_primitives_and_fuzz(map: &mut MemoryMap) -> Result<(), i32> {
                             // Store or immediately drop old permit at `idx`.
                             permits[idx] = Some(p);
                         }
-                        Poll::Ready(Err(Errno::ETIMEDOUT)) => {
+                        Poll::Ready(Err(e)) if e.kind() == ErrorKind::TimedOut => {
                             waiters[idx] = None;
                         }
                         Poll::Ready(Err(_)) => return Err(131),
@@ -1229,7 +1241,7 @@ fn test_adversarial_sp1_gauntlet(map: &mut MemoryMap) -> Result<(), i32> {
     let tombstone_survivor = Cell::new(false);
     let ms_received: &[Cell<u32>] = arena.alloc_with(8, |_| Cell::new(0u32)).map_err(|_| 190)?;
     let ms_count = Cell::new(0usize);
-    let forget_big_res: Cell<Option<Errno>> = Cell::new(None);
+    let forget_big_res: Cell<Option<OsError>> = Cell::new(None);
     let forget_small_ok = Cell::new(false);
     let chan_fifo_first = Cell::new(0u32);
     let second_waiter_waker: Cell<Option<core::task::Waker>> = Cell::new(None);
@@ -1495,7 +1507,8 @@ fn test_adversarial_sp1_gauntlet(map: &mut MemoryMap) -> Result<(), i32> {
     p_hold.forget_permits();
     let _ = exec.poll_ready_tasks(8);
     check(
-        forget_big_res.get() == Some(Errno::EINVAL) && forget_small_ok.get(),
+        matches!(forget_big_res.get(), Some(e) if e.kind() == ErrorKind::InvalidInput)
+            && forget_small_ok.get(),
         220,
     )?;
 

@@ -32,8 +32,9 @@ mod linux_only {
     use carbyne_io::{IoPool, IoPoolConfig, bind_tcp_listener, open_tcp_socket};
     use carbyne_net::{IpAddr, Ipv4Addr, SocketAddr};
     use carbyne_rand::{Rng, Seed};
-    use carbyne_runtime::{ShardConfig, UringReactor, UringReactorConfig};
-    use carbyne_sys::sys::{close_fd, openat2_raw, read_fd, write_all};
+    use carbyne_runtime::{ShardConfig, TimerPrecision, UringReactor, UringReactorConfig};
+    use carbyne_sys::os::fs::{close as close_fd, read as read_fd, write as write_fd};
+    use carbyne_sys::os::linux::openat2_raw;
     use carbyne_sys::{ProcessArgs, ShardId, write_stderr_all, write_stdout_all};
     use carbyne_time::{Clock, Duration, OsClock, UnixTimestamp};
     use carbyne_tls::key_schedule::{
@@ -44,7 +45,7 @@ mod linux_only {
         ClientConfig, ContentType, HandshakeInfo, KeyExchangePolicy, KeySchedule, NamedGroup,
         RecordCipher, RevocationPolicy, STATELESS_TICKET_WIRE_LEN, ServerConfig, ServerName,
         TicketKey, TicketKeyRing, TlsIdentity, TlsSessionCache, TlsSigningKey, TlsStream,
-        TrafficKeyMaterial, TrustStore, build_cert_der, compute_finished_verify_data,
+        TrafficKeyMaterial, TrustPolicy, TrustStore, build_cert_der, compute_finished_verify_data,
         next_traffic_secret, parse_pem_block, parse_private_key_pem, verify_finished_data,
     };
 
@@ -362,7 +363,17 @@ mod linux_only {
         cbuf[path.len()] = 0;
         let cstr = CStr::from_bytes_until_nul(&cbuf).map_err(|_| ())?;
         let fd = openat2_raw(AT_FDCWD, cstr, O_WRONLY_CREAT_TRUNC, 0o644, 0).map_err(|_| ())?;
-        let res = write_all(fd, data).map_err(|_| ());
+        let mut off = 0usize;
+        let mut res = Ok(());
+        while off < data.len() {
+            match write_fd(fd, &data[off..]) {
+                Ok(0) | Err(_) => {
+                    res = Err(());
+                    break;
+                }
+                Ok(n) => off += n,
+            }
+        }
         let _ = close_fd(fd);
         res
     }
@@ -680,9 +691,12 @@ mod linux_only {
         shard_cfg.max_tasks = 8;
         shard_cfg.max_timers = 8;
         shard_cfg.max_inflight_io = 16;
-        let mut reactor =
-            UringReactor::new_in(&mut arena, clock, UringReactorConfig::new(shard_cfg))
-                .expect("uring");
+        let mut reactor = UringReactor::new_in(
+            &mut arena,
+            clock,
+            UringReactorConfig::new(shard_cfg, TimerPrecision::Precise),
+        )
+        .expect("uring");
 
         // -------------------------------------------------------------------------
         // Client Mode
@@ -714,7 +728,7 @@ mod linux_only {
             let sess_cache_val = TlsSessionCache::new_in(&mut arena, 8).expect("sess_cache");
             let sess_cache: &_ = arena.alloc_val(RefCell::new(sess_cache_val)).expect("sc");
 
-            let mut ccfg_val = ClientConfig::new(trust)
+            let mut ccfg_val = ClientConfig::new(TrustPolicy::Custom(trust))
                 .with_kex(kex)
                 .with_ciphers(ciphers)
                 .with_alpn(alpn_list.as_slice());

@@ -9,15 +9,19 @@ use carbyne_io::{
 };
 use carbyne_net::SocketAddr;
 use carbyne_path::{
-    FallocateMode, FileMode, OpenFlags, OpenHow, RenameFlags, ResolveFlags, UnlinkFlags,
+    FallocateMode, FileMode, LeafName, OpenFlags, OpenHow, RenameFlags, ResolveFlags, UnlinkFlags,
 };
 use carbyne_rand::Seed;
 use carbyne_runtime::ArenaRuntimeExt;
 use carbyne_runtime::sync::{Gate, LocalChannel, LocalMutex, Semaphore};
 use carbyne_runtime::{Either, ShardCtx, race};
 use carbyne_sim::{RunOutcome, SimConfig, SimEngine, SwarmProfile};
-use carbyne_sys::{Errno, ProcessArgs, write_stderr_all};
+use carbyne_sys::{ErrorKind, OsError, ProcessArgs, write_stderr_all};
 use carbyne_time::Duration;
+
+fn leaf(s: &core::ffi::CStr) -> LeafName<'_> {
+    LeafName::from_cstr(s).unwrap_or_else(|| fail(12, b"invalid leaf name"))
+}
 
 pub(crate) const SCENARIO_COUNT: usize = 76;
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -26,7 +30,7 @@ const FNV_PRIME: u64 = 0x0100_0000_01b3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ScenarioRecord {
     pub(crate) populated: bool,
-    pub(crate) status: Result<u64, Errno>,
+    pub(crate) status: Result<u64, ErrorKind>,
     pub(crate) digest: u64,
 }
 
@@ -49,7 +53,7 @@ impl ReportTable {
         }
     }
 
-    pub(crate) fn record(&self, idx: usize, status: Result<u64, Errno>, digest: u64) {
+    pub(crate) fn record(&self, idx: usize, status: Result<u64, OsError>, digest: u64) {
         let Some(slot) = self.slots.get(idx) else {
             fail(10, b"scenario index out of bounds");
         };
@@ -60,7 +64,7 @@ impl ReportTable {
 
         slot.set(ScenarioRecord {
             populated: true,
-            status,
+            status: status.map_err(OsError::kind),
             digest,
         });
     }
@@ -228,17 +232,25 @@ pub(crate) async fn execute_68_scenarios<'a>(
 
             // S01: `mkdir_at("sub")` -> `Ok(0)`
             let (r01, b) = ctx
-                .mkdir_at(root, b"sub", FileMode::PRIVATE_DIR, buf, None)
+                .mkdir_at(root, leaf(c"sub"), FileMode::PRIVATE_DIR, buf, None)
                 .await;
             buf = b;
             report.record(1, r01.map(|()| 0), 0);
 
-            // S02: `mkdir_at("sub")` duplicate -> `EEXIST`
+            // S02: `mkdir_at("sub")` duplicate -> `AlreadyExists`
             let (r02, b) = ctx
-                .mkdir_at(root, b"sub", FileMode::PRIVATE_DIR, buf, None)
+                .mkdir_at(root, leaf(c"sub"), FileMode::PRIVATE_DIR, buf, None)
                 .await;
             buf = b;
             report.record(2, r02.map(|()| 0), 0);
+
+            let (sub_res, b) = ctx
+                .open_dir_at(root, b"sub", OpenHow::open_dir(), buf, None)
+                .await;
+            buf = b;
+            let Ok(sub_dir) = sub_res else {
+                fail_scenario(21, b"open_dir_at sub failed", 3);
+            };
 
             // S03: `open_file_at("sub/a.bin", create_read_write)` -> `Ok(1)`
             let (r03, b) = ctx
@@ -277,7 +289,7 @@ pub(crate) async fn execute_68_scenarios<'a>(
             let exp_digest_1k = fnv1a(buf.as_slice());
             let (r05, b) = ctx.write_all_at(&file_a, 0, buf, None).await;
             buf = b;
-            report.record(5, r05.map(|()| 1024).map_err(|e| e.errno), exp_digest_1k);
+            report.record(5, r05.map(|()| 1024).map_err(|e| e.err), exp_digest_1k);
 
             // S06: `read_at(0, 1024B)` -> `Ok(1024)` + exact byte digest
             buf.clear();
@@ -300,36 +312,36 @@ pub(crate) async fn execute_68_scenarios<'a>(
             buf.as_mut_slice().fill(0xCC);
             let (r09, b) = ctx.write_all_at(&file_a, 2048, buf, None).await;
             buf = b;
-            report.record(9, r09.map(|()| 512).map_err(|e| e.errno), 0);
+            report.record(9, r09.map(|()| 512).map_err(|e| e.err), 0);
 
             // S10: `read_at(1024, 1024B)` across sparse zero hole -> `Ok(1024)` + zero digest
             let (r10, d10, b) = read_exact_digest(ctx, &file_a, 1024, 1024, buf).await;
             buf = b;
             report.record(10, r10.map(|n| n as u64), d10);
 
-            // S11: `statx("sub/a.bin")` -> `Ok(12560)` (`is_regular && !is_dir`)
-            let (r11, b) = ctx.statx(root, b"sub/a.bin", buf, None).await;
+            // S11: `stat_at(&sub_dir, "a.bin")` -> `Ok(12560)` (`is_regular() && !is_dir()`)
+            let (r11, b) = ctx.stat_at(&sub_dir, leaf(c"a.bin"), buf, None).await;
             buf = b;
             let s11 = r11.map(|st| {
-                u64::from(st.is_regular) * 10_000 + u64::from(st.is_dir) * 1_000 + st.size
+                u64::from(st.is_file()) * 10_000 + u64::from(st.is_dir()) * 1_000 + st.size
             });
 
             report.record(11, s11, 0);
 
-            // S12: `statx("sub")` -> `Ok(1000)` (`is_dir && !is_regular`)
-            let (r12, b) = ctx.statx(root, b"sub", buf, None).await;
+            // S12: `stat_at(root, "sub")` -> `Ok(1000)` (`is_dir() && !is_regular()`)
+            let (r12, b) = ctx.stat_at(root, leaf(c"sub"), buf, None).await;
             buf = b;
-            let s12 = r12.map(|st| u64::from(st.is_dir) * 1_000 + u64::from(st.is_regular));
+            let s12 = r12.map(|st| u64::from(st.is_dir()) * 1_000 + u64::from(st.is_file()));
             report.record(12, s12, 0);
 
-            // S13: `statx("sub/nope")` -> `ENOENT`
-            let (r13, b) = ctx.statx(root, b"sub/nope", buf, None).await;
+            // S13: `stat_at(&sub_dir, "nope")` -> `NotFound`
+            let (r13, b) = ctx.stat_at(&sub_dir, leaf(c"nope"), buf, None).await;
             buf = b;
             report.record(13, r13.map(|st| st.size), 0);
 
             // S14: `ftruncate(&file_a, 512)` shrink -> `Ok(512)`
             let f14 = ctx.ftruncate(&file_a, 512, None).await;
-            let (st14, b) = ctx.statx(root, b"sub/a.bin", buf, None).await;
+            let (st14, b) = ctx.stat_at(&sub_dir, leaf(c"a.bin"), buf, None).await;
             buf = b;
             report.record(14, f14.and_then(|()| st14.map(|s| s.size)), 0);
 
@@ -343,7 +355,7 @@ pub(crate) async fn execute_68_scenarios<'a>(
             let fa16 = ctx
                 .fallocate(&file_a, FallocateMode::ALLOCATE, 0, 4096, None)
                 .await;
-            let (st16, b) = ctx.statx(root, b"sub/a.bin", buf, None).await;
+            let (st16, b) = ctx.stat_at(&sub_dir, leaf(c"a.bin"), buf, None).await;
             buf = b;
             report.record(16, fa16.and_then(|()| st16.map(|s| s.size)), 0);
 
@@ -351,7 +363,7 @@ pub(crate) async fn execute_68_scenarios<'a>(
             let fa17 = ctx
                 .fallocate(&file_a, FallocateMode::KEEP_SIZE, 4096, 4096, None)
                 .await;
-            let (st17, b) = ctx.statx(root, b"sub/a.bin", buf, None).await;
+            let (st17, b) = ctx.stat_at(&sub_dir, leaf(c"a.bin"), buf, None).await;
             buf = b;
             report.record(17, fa17.and_then(|()| st17.map(|s| s.size)), 0);
 
@@ -361,11 +373,12 @@ pub(crate) async fn execute_68_scenarios<'a>(
             let fs3 = ctx.fsync_dir(root, None).await;
             report.record(18, fs1.and(fs2).and(fs3).map(|()| 0), 0);
             let _ = ctx.close_raw(file_a.into_raw(), None).await;
+            let _ = ctx.close_raw(sub_dir.into_raw(), None).await;
         }
 
         if miri_part == 3 || miri_part == 5 {
             let (_, b) = ctx
-                .mkdir_at(root, b"sub", FileMode::PRIVATE_DIR, buf, None)
+                .mkdir_at(root, leaf(c"sub"), FileMode::PRIVATE_DIR, buf, None)
                 .await;
             let (f_res, b) = ctx
                 .open_file_at(
@@ -547,51 +560,67 @@ pub(crate) async fn execute_68_scenarios<'a>(
             buf = b;
             report.record(32, r32.map(|_| 1), 0);
 
-            // S33: `unlink_at("sub", flags=0)` directory without `AT_REMOVEDIR` -> `EISDIR`
+            // S33: `unlink_at("sub", flags=0)` directory without `REMOVEDIR` -> `IsADirectory`
             let (r33, b) = ctx
-                .unlink_at(root, b"sub", UnlinkFlags::NONE, buf, None)
+                .unlink_at(root, leaf(c"sub"), UnlinkFlags::NONE, buf, None)
                 .await;
             buf = b;
             report.record(33, r33.map(|()| 0), 0);
 
-            // S34: `unlink_at("sub", AT_REMOVEDIR=0x200)` non-empty directory -> `ENOTEMPTY`
+            // S34: `unlink_at("sub", REMOVEDIR)` non-empty directory -> `DirectoryNotEmpty`
             let (r34, b) = ctx
-                .unlink_at(root, b"sub", UnlinkFlags::REMOVEDIR, buf, None)
+                .unlink_at(root, leaf(c"sub"), UnlinkFlags::REMOVEDIR, buf, None)
                 .await;
             buf = b;
             report.record(34, r34.map(|()| 0), 0);
 
-            // S35: `unlink_at("sub/a.bin", AT_REMOVEDIR=0x200)` regular file with `AT_REMOVEDIR` -> `ENOTDIR`
-            let (r35, b) = ctx
-                .unlink_at(root, b"sub/a.bin", UnlinkFlags::REMOVEDIR, buf, None)
+            // S35: `unlink_at(&sub_dir, "a.bin", REMOVEDIR)` regular file with `REMOVEDIR` -> `NotADirectory`
+            let (sub_res2, b) = ctx
+                .open_dir_at(root, b"sub", OpenHow::open_dir(), buf, None)
                 .await;
             buf = b;
+            let Ok(sub_dir2) = sub_res2 else {
+                fail_scenario(21, b"open_dir_at sub failed", 35);
+            };
+            let (r35, b) = ctx
+                .unlink_at(&sub_dir2, leaf(c"a.bin"), UnlinkFlags::REMOVEDIR, buf, None)
+                .await;
+            buf = b;
+            let _ = ctx.close_raw(sub_dir2.into_raw(), None).await;
             report.record(35, r35.map(|()| 0), 0);
         }
 
         if run_vfs_3 {
-            // S36: `rename_at2("sub/a.bin", "sub/b.bin", 0)` + verify `sub/a.bin` `ENOENT` -> `Ok(4096)`
+            let (sub_res3, b) = ctx
+                .open_dir_at(root, b"sub", OpenHow::open_dir(), buf, None)
+                .await;
+            buf = b;
+            let Ok(sub_dir3) = sub_res3 else {
+                fail_scenario(21, b"open_dir_at sub failed", 36);
+            };
+
+            // S36: `rename_at(&sub_dir3, "a.bin", &sub_dir3, "b.bin", NONE)` + verify `a.bin` `NotFound` -> `Ok(4096)`
             let (rn36, b) = ctx
-                .rename_at2(
-                    root,
-                    b"sub/a.bin",
-                    root,
-                    b"sub/b.bin",
+                .rename_at(
+                    &sub_dir3,
+                    leaf(c"a.bin"),
+                    &sub_dir3,
+                    leaf(c"b.bin"),
                     RenameFlags::NONE,
                     buf,
                     None,
                 )
                 .await;
             buf = b;
-            let (old_st, b) = ctx.statx(root, b"sub/a.bin", buf, None).await;
+            let (old_st, b) = ctx.stat_at(&sub_dir3, leaf(c"a.bin"), buf, None).await;
             buf = b;
-            let (new_st, b) = ctx.statx(root, b"sub/b.bin", buf, None).await;
+            let (new_st, b) = ctx.stat_at(&sub_dir3, leaf(c"b.bin"), buf, None).await;
             buf = b;
 
             let s36 = match (rn36, old_st, new_st) {
-                (Ok(()), Err(Errno::ENOENT), Ok(st)) => Ok(st.size),
+                (Ok(()), Err(e), Ok(st)) if e.kind() == ErrorKind::NotFound => Ok(st.size),
                 (Err(e), _, _) => Err(e),
-                _ => Err(Errno::EIO),
+                _ => Err(OsError::from_sim(ErrorKind::Io)),
             };
 
             report.record(36, s36, 0);
@@ -613,17 +642,17 @@ pub(crate) async fn execute_68_scenarios<'a>(
             }
 
             let (_, b) = ctx
-                .mkdir_at(root, b"sub2", FileMode::PRIVATE_DIR, buf, None)
+                .mkdir_at(root, leaf(c"sub2"), FileMode::PRIVATE_DIR, buf, None)
                 .await;
             buf = b;
 
-            // S37: `rename_at2` with `RENAME_NOREPLACE = 1` onto existing `sub/c.bin` -> `EEXIST`
+            // S37: `rename_at` with `NOREPLACE` onto existing `sub/c.bin` -> `AlreadyExists`
             let (r37, b) = ctx
-                .rename_at2(
-                    root,
-                    b"sub/b.bin",
-                    root,
-                    b"sub/c.bin",
+                .rename_at(
+                    &sub_dir3,
+                    leaf(c"b.bin"),
+                    &sub_dir3,
+                    leaf(c"c.bin"),
                     RenameFlags::NOREPLACE,
                     buf,
                     None,
@@ -632,13 +661,13 @@ pub(crate) async fn execute_68_scenarios<'a>(
             buf = b;
             report.record(37, r37.map(|()| 0), 0);
 
-            // S38: `rename_at2` regular file `sub/b.bin` onto existing directory `sub2` -> `EISDIR`
+            // S38: `rename_at` regular file `sub/b.bin` onto existing directory `sub2` -> `IsADirectory`
             let (r38, b) = ctx
-                .rename_at2(
+                .rename_at(
+                    &sub_dir3,
+                    leaf(c"b.bin"),
                     root,
-                    b"sub/b.bin",
-                    root,
-                    b"sub2",
+                    leaf(c"sub2"),
                     RenameFlags::NONE,
                     buf,
                     None,
@@ -647,13 +676,13 @@ pub(crate) async fn execute_68_scenarios<'a>(
             buf = b;
             report.record(38, r38.map(|()| 0), 0);
 
-            // S39: `rename_at2` directory `sub2` onto existing regular file `sub/b.bin` -> `ENOTDIR`
+            // S39: `rename_at` directory `sub2` onto existing regular file `sub/b.bin` -> `NotADirectory`
             let (r39, b) = ctx
-                .rename_at2(
+                .rename_at(
                     root,
-                    b"sub2",
-                    root,
-                    b"sub/b.bin",
+                    leaf(c"sub2"),
+                    &sub_dir3,
+                    leaf(c"b.bin"),
                     RenameFlags::NONE,
                     buf,
                     None,
@@ -662,28 +691,37 @@ pub(crate) async fn execute_68_scenarios<'a>(
             buf = b;
             report.record(39, r39.map(|()| 0), 0);
 
-            // S40: `rename_at2` directory `sub2` onto non-empty directory `sub` -> `ENOTEMPTY`
+            // S40: `rename_at` directory `sub2` onto non-empty directory `sub` -> `DirectoryNotEmpty`
             let (r40, b) = ctx
-                .rename_at2(root, b"sub2", root, b"sub", RenameFlags::NONE, buf, None)
-                .await;
-            buf = b;
-            report.record(40, r40.map(|()| 0), 0);
-
-            // S41: `rename_at2("sub/b.bin", "sub/c.bin", 0)` atomic file overwrite -> `Ok(4096)`
-            let (rn41, b) = ctx
-                .rename_at2(
+                .rename_at(
                     root,
-                    b"sub/b.bin",
+                    leaf(c"sub2"),
                     root,
-                    b"sub/c.bin",
+                    leaf(c"sub"),
                     RenameFlags::NONE,
                     buf,
                     None,
                 )
                 .await;
             buf = b;
-            let (st41, b) = ctx.statx(root, b"sub/c.bin", buf, None).await;
+            report.record(40, r40.map(|()| 0), 0);
+
+            // S41: `rename_at(&sub_dir3, "b.bin", &sub_dir3, "c.bin", NONE)` atomic file overwrite -> `Ok(4096)`
+            let (rn41, b) = ctx
+                .rename_at(
+                    &sub_dir3,
+                    leaf(c"b.bin"),
+                    &sub_dir3,
+                    leaf(c"c.bin"),
+                    RenameFlags::NONE,
+                    buf,
+                    None,
+                )
+                .await;
             buf = b;
+            let (st41, b) = ctx.stat_at(&sub_dir3, leaf(c"c.bin"), buf, None).await;
+            buf = b;
+            let _ = ctx.close_raw(sub_dir3.into_raw(), None).await;
             report.record(41, rn41.and_then(|()| st41.map(|s| s.size)), 0);
 
             // S42: `open_file_direct_at("sub/c.bin")` + `read_at` + `close_raw` -> `Ok(512)` + digest
@@ -717,7 +755,7 @@ pub(crate) async fn execute_68_scenarios<'a>(
 
             let r44 = Submission::read_at(&direct_cap, 0, 100, buf.base_addr())
                 .map(|_| 1u64)
-                .map_err(|_| Errno::EINVAL);
+                .map_err(|_| OsError::from_sim(ErrorKind::InvalidInput));
             report.record(44, r44, 0);
 
             let _ = buf.resize_zeroed(4096);
@@ -725,25 +763,25 @@ pub(crate) async fn execute_68_scenarios<'a>(
                 Ok(sl) => {
                     let res = Submission::write_at(&direct_cap, 0, 4095, sl.as_ptr().addr())
                         .map(|_| 1u64)
-                        .map_err(|_| Errno::EINVAL);
+                        .map_err(|_| OsError::from_sim(ErrorKind::InvalidInput));
                     buf = sl.into_inner();
                     res
                 }
                 Err((_, recovered)) => {
                     buf = recovered;
-                    Err(Errno::EINVAL)
+                    Err(OsError::from_sim(ErrorKind::InvalidInput))
                 }
             };
 
             report.record(45, r45, 0);
             let _ = ctx.close_raw(direct_cap.into_raw(), None).await;
 
-            // S46: `read_at` on closed/invalid `EBADF` handle -> `EBADF`
+            // S46: `read_at` on closed/invalid `BadHandle` handle -> `BadHandle`
             let (r46, b) = ctx.read_at(&env.bad_file, 0, buf, None).await;
             buf = b;
             report.record(46, r46.map(|n| n as u64), 0);
 
-            // S47: Quota-bounded / 64K `tmpfs` storage exhaustion -> `ENOSPC`
+            // S47: Quota-bounded / 64K `tmpfs` storage exhaustion -> `NoSpace`
             let (qf_res, b) = ctx
                 .open_file_at(
                     env.quota_dir,
@@ -761,7 +799,7 @@ pub(crate) async fn execute_68_scenarios<'a>(
 
             let _ = buf.resize_zeroed(4096);
             buf.as_mut_slice().fill(0xEE);
-            let mut s47_res: Result<u64, Errno> = Ok(0);
+            let mut s47_res: Result<u64, OsError> = Ok(0);
 
             for blk in 0..64u64 {
                 let (wr, b2) = ctx.write_at(&qf, blk * 4096, buf, None).await;
@@ -776,7 +814,7 @@ pub(crate) async fn execute_68_scenarios<'a>(
             let (_, b) = ctx
                 .unlink_at(
                     env.quota_dir,
-                    b"quota_fill.bin",
+                    leaf(c"quota_fill.bin"),
                     UnlinkFlags::NONE,
                     buf,
                     None,
@@ -892,7 +930,7 @@ pub(crate) async fn execute_68_scenarios<'a>(
             }
         }
 
-        // S50 + S51 client side: `shutdown(Write)` then attempt `send_some` -> `Err(Errno::EPIPE)`!
+        // S50 + S51 client side: `shutdown(Write)` then attempt `send_some` -> `BrokenPipe`.
         if ctx.shutdown(&cli0, ShutdownHow::Write, None).await.is_err() {
             fail_scenario(41, b"cli0 shutdown(Write) failed", 50);
         }
@@ -913,7 +951,7 @@ pub(crate) async fn execute_68_scenarios<'a>(
     }
 
     if run_tcp_2 {
-        // S52: Abortive TCP close with unread RX bytes -> peer `recv_some` observes `Err(Errno::ECONNRESET)`!
+        // S52: Abortive TCP close with unread RX bytes -> peer `recv_some` observes `ConnectionReset`.
         let Some(cli_rst) = env.clients[1].take() else {
             fail_scenario(42, b"missing cli_rst", 52);
         };
@@ -961,7 +999,7 @@ pub(crate) async fn execute_68_scenarios<'a>(
         scope_rst.join_all().await;
         let _ = ctx.close_raw(cli_rst.into_raw(), None).await;
 
-        // S53: `connect` to closed listener port -> `Err(Errno::ECONNREFUSED)`!
+        // S53: `connect` to closed listener port -> `ConnectionRefused`.
         let _ = ctx.close_raw(env.dead_listener.into_raw(), None).await;
         let Some(cli_refused) = env.clients[2].take() else {
             fail_scenario(49, b"missing cli_refused", 53);
@@ -971,12 +1009,12 @@ pub(crate) async fn execute_68_scenarios<'a>(
         report.record(53, r53.map(|()| 0), 0);
         let _ = ctx.close_raw(cli_refused.into_raw(), None).await;
 
-        // S54: `accept` with 5 ms `Deadline` on idle listener -> `Err(Errno::ETIMEDOUT)`!
+        // S54: `accept` with 5 ms `Deadline` on idle listener -> `TimedOut`.
         let dl54 = ctx.deadline_in(Duration::from_millis_saturating(5));
         let r54 = ctx.accept(&env.listener_main, Some(dl54)).await;
         report.record(54, r54.map(|_| 1), 0);
 
-        // S55: `recv_some` with 5 ms `Deadline` on idle established TCP socket -> `Err(Errno::ETIMEDOUT)`!
+        // S55: `recv_some` with 5 ms `Deadline` on idle established TCP socket -> `TimedOut`.
         let Some(cli_idle) = env.clients[3].take() else {
             fail_scenario(50, b"missing cli_idle", 55);
         };
@@ -1036,12 +1074,7 @@ pub(crate) async fn execute_68_scenarios<'a>(
                 fail_scenario(58, b"ms_acc.next failed", 56);
             };
 
-            #[allow(clippy::cast_possible_wrap)]
-            let h = if is_virt_l {
-                RawIoHandle::unpack_virtual_u32(raw_v)
-            } else {
-                RawIoHandle::OsFd(carbyne_sys::Fd::from_raw(raw_v as i32))
-            };
+            let h = decode_accepted_handle(is_virt_l, raw_v);
 
             let _ = ctx.close_raw(h, None).await;
             accepted_cnt += 1;
@@ -1084,7 +1117,7 @@ pub(crate) async fn execute_68_scenarios<'a>(
         let _ = env.udp_a_addr;
         report.record(58, ur_r.map(|n| n as u64), dg58);
 
-        // S59: UDP `recv_from` with 5 ms `Deadline` on idle UDP socket -> `Err(Errno::ETIMEDOUT)`!
+        // S59: UDP `recv_from` with 5 ms `Deadline` on idle UDP socket -> `TimedOut`.
         let Some(urx_idle) = pool.acquire_one() else {
             fail_scenario(62, b"acquire urx_idle failed", 59);
         };
@@ -1115,7 +1148,7 @@ pub(crate) async fn execute_68_scenarios<'a>(
         )
         .await
         {
-            Either::Left(_) => Err(Errno::ETIMEDOUT),
+            Either::Left(_) => Err(OsError::from_sim(ErrorKind::TimedOut)),
             Either::Right(v) => Ok(v),
         };
 
@@ -1174,7 +1207,7 @@ pub(crate) async fn execute_68_scenarios<'a>(
             .acquire(ctx, 1, Some(dl64))
             .await
             .map(|_| 1u64)
-            .map_err(|_| Errno::ETIMEDOUT);
+            .map_err(|_| OsError::from_sim(ErrorKind::TimedOut));
         drop(p_all);
         if env.sem.available() != 4 {
             fail_scenario(67, b"Semaphore permit leak after timeout", 64);
@@ -1212,7 +1245,7 @@ pub(crate) async fn execute_68_scenarios<'a>(
             .lock(ctx, Some(dl66))
             .await
             .map(|_| 1u64)
-            .map_err(|_| Errno::ETIMEDOUT);
+            .map_err(|_| OsError::from_sim(ErrorKind::TimedOut));
         drop(m_guard);
         report.record(66, r66, 0);
 
@@ -1229,7 +1262,7 @@ pub(crate) async fn execute_68_scenarios<'a>(
             .send(ctx, 99, Some(dl67))
             .await
             .map(|()| 1u64)
-            .map_err(|_| Errno::ETIMEDOUT);
+            .map_err(|_| OsError::from_sim(ErrorKind::TimedOut));
         let mut sum_ch = 0u64;
         while let Some(v) = env.chan.try_recv() {
             sum_ch += v;
@@ -1246,7 +1279,7 @@ pub(crate) async fn execute_68_scenarios<'a>(
 
         if miri_part == 7 {
             let (_, b) = ctx
-                .mkdir_at(root, b"sub", FileMode::PRIVATE_DIR, vbuf, None)
+                .mkdir_at(root, leaf(c"sub"), FileMode::PRIVATE_DIR, vbuf, None)
                 .await;
             let (f_res, b) = ctx
                 .open_file_at(
@@ -1267,6 +1300,14 @@ pub(crate) async fn execute_68_scenarios<'a>(
                 let _ = ctx.close_raw(fc.into_raw(), None).await;
             }
         }
+
+        let (sub4_res, b) = ctx
+            .open_dir_at(root, b"sub", OpenHow::open_dir(), vbuf, None)
+            .await;
+        vbuf = b;
+        let Ok(sub_dir4) = sub4_res else {
+            fail_scenario(72, b"open_dir_at sub for S68..S75 failed", 68);
+        };
 
         // S68: `ftruncate` on valid `O_RDONLY` regular file handle -> `EINVAL`
         let (ro68_res, b) = ctx
@@ -1325,108 +1366,62 @@ pub(crate) async fn execute_68_scenarios<'a>(
                 None,
             )
             .await;
-        let (st70, b) = ctx.statx(root, b"sub/punch.bin", vbuf, None).await;
+        let (st70, b) = ctx.stat_at(&sub_dir4, leaf(c"punch.bin"), vbuf, None).await;
         let (_, dg70, b) = read_exact_digest(ctx, &punch_f, 0, 4096, b).await;
         vbuf = b;
         let _ = ctx.close_raw(punch_f.into_raw(), None).await;
         let (_, b) = ctx
-            .unlink_at(root, b"sub/punch.bin", UnlinkFlags::NONE, vbuf, None)
+            .unlink_at(&sub_dir4, leaf(c"punch.bin"), UnlinkFlags::NONE, vbuf, None)
             .await;
         vbuf = b;
         report.record(70, r70.and_then(|()| st70.map(|s| s.size)), dg70);
 
-        // S71: `open_file_at("sub/c.bin/", read_only)` trailing slash on regular file -> `ENOTDIR`
+        // S71: `open_file_at("sub/c.bin/", read_only)` trailing slash on regular file -> `NotADirectory`
         let (r71, b) = ctx
             .open_file_at(root, b"sub/c.bin/", OpenHow::read_only(), None, vbuf, None)
             .await;
         vbuf = b;
         report.record(71, r71.map(|_| 1), 0);
 
-        // S72: `statx(root, b"", flags=0)` empty path without `AT_EMPTY_PATH` -> `ENOENT`
-        let Ok(sub72) = Submission::statx(root, b"", carbyne_io::STATX_BASIC_STATS, 0, &mut vbuf)
-        else {
-            fail_scenario(74, b"Submission::statx S72 failed", 72);
-        };
-
-        let (res72, dma72) = ctx
-            .submit_io(sub72, carbyne_io::DmaResource::ReadBuf(vbuf), None)
-            .await;
-        let Some(recovered72) = dma72.into_io_buf() else {
-            fail_scenario(74, b"into_io_buf S72 failed", 72);
-        };
-
-        vbuf = recovered72;
-        report.record(72, res72.map(u64::from), 0);
-
-        // S73: `statx(root, b"", AT_EMPTY_PATH = 0x1000)` -> `Ok(1)` (`is_dir == true`)
-        let Ok(sub73) =
-            Submission::statx(root, b"", carbyne_io::STATX_BASIC_STATS, 0x1000, &mut vbuf)
-        else {
-            fail_scenario(74, b"Submission::statx S73 failed", 73);
-        };
-
-        let (res73, dma73) = ctx
-            .submit_io(sub73, carbyne_io::DmaResource::ReadBuf(vbuf), None)
-            .await;
-        let Some(mut recovered73) = dma73.into_io_buf() else {
-            fail_scenario(74, b"into_io_buf S73 failed", 73);
-        };
-
-        #[allow(unsafe_code)]
-        // SAFETY: Kernel/simulator wrote `statx` header into `0..STATX_PATH_OFFSET`.
-        unsafe {
-            recovered73.set_init_len(carbyne_io::STATX_PATH_OFFSET);
+        // S72: `LeafName::new(b"")` rejected at construction + `stat_at(root, "missing_s72")` -> `NotFound`
+        if LeafName::from_cstr(c"").is_some() || LeafName::from_cstr(c"a/b").is_some() {
+            fail_scenario(74, b"LeafName failed to reject empty or slash path", 72);
         }
-
-        let s73 = res73.and_then(|_| {
-            carbyne_io::decode_statx_buffer(recovered73.as_slice())
-                .ok_or(Errno::EINVAL)
-                .map(|st| u64::from(st.is_dir))
-        });
-
-        vbuf = recovered73;
-        report.record(73, s73, 0);
-
-        // S74: `statx` on confined symlink `sym_c -> sub/c.bin`: default follows (`is_regular, 4096`),
-        // `AT_SYMLINK_NOFOLLOW (0x100)` stats symlink itself (`is_symlink == true`)!
-        let (st_follow, b) = ctx.statx(root, b"sym_c", vbuf, None).await;
+        let (res72, b) = ctx.stat_at(root, leaf(c"missing_s72"), vbuf, None).await;
         vbuf = b;
-        let Ok(sub74) = Submission::statx(
-            root,
-            b"sym_c",
-            carbyne_io::STATX_BASIC_STATS,
-            0x0100,
-            &mut vbuf,
-        ) else {
-            fail_scenario(75, b"Submission::statx S74 failed", 74);
-        };
+        report.record(72, res72.map(|st| st.size), 0);
 
-        let (res74_nf, dma74) = ctx
-            .submit_io(sub74, carbyne_io::DmaResource::ReadBuf(vbuf), None)
+        // S73: `fstat_dir(root)` -> `Ok(1)` (`is_dir() == true`)
+        let (res73, b) = ctx.fstat_dir(root, vbuf, None).await;
+        vbuf = b;
+        report.record(73, res73.map(|st| u64::from(st.is_dir())), 0);
+
+        // S74: `stat_at` on confined symlink `sym_c -> sub/c.bin` is always NOFOLLOW (`is_symlink()`),
+        // while `open_file_at` + `fstat` follows to regular file (`is_file()`, 4096).
+        let (st_nf, b) = ctx.stat_at(root, leaf(c"sym_c"), vbuf, None).await;
+        vbuf = b;
+        let nf_is_sym = st_nf.is_ok_and(carbyne_io::FileStat::is_symlink);
+        let (f_sym, b) = ctx
+            .open_file_at(root, b"sym_c", OpenHow::read_only(), None, vbuf, None)
             .await;
-        let Some(mut recovered74) = dma74.into_io_buf() else {
-            fail_scenario(75, b"into_io_buf S74 failed", 74);
-        };
-
-        #[allow(unsafe_code)]
-        // SAFETY: `statx` wrote `0..STATX_PATH_OFFSET`.
-        unsafe {
-            recovered74.set_init_len(carbyne_io::STATX_PATH_OFFSET);
-        }
-
-        let nf_is_sym = res74_nf.is_ok()
-            && carbyne_io::decode_statx_buffer(recovered74.as_slice())
-                .is_some_and(|s| s.is_symlink);
-        vbuf = recovered74;
-        let s74 = match st_follow {
-            Ok(sf) if sf.is_regular && nf_is_sym => Ok(sf.size),
-            Ok(_) => Err(Errno::EINVAL),
+        vbuf = b;
+        let s74 = match f_sym {
+            Ok(f) => {
+                let (st_f, b) = ctx.fstat(&f, vbuf, None).await;
+                vbuf = b;
+                let _ = ctx.close_raw(f.into_raw(), None).await;
+                match st_f {
+                    Ok(sf) if sf.is_file() && nf_is_sym => Ok(sf.size),
+                    Ok(_) => Err(OsError::from_sim(ErrorKind::InvalidInput)),
+                    Err(e) => Err(e),
+                }
+            }
             Err(e) => Err(e),
         };
 
         report.record(74, s74, 0);
 
-        // S75: `rename_at2` with `RENAME_EXCHANGE = 2` atomically exchanging `sub/ex1` (512B) & `sub/ex2` (1024B)
+        // S75: `rename_at` with `EXCHANGE` atomically exchanging `sub/ex1` (512B) & `sub/ex2` (1024B)
         let (ex1_r, b) = ctx
             .open_file_at(
                 root,
@@ -1457,54 +1452,77 @@ pub(crate) async fn execute_68_scenarios<'a>(
         }
 
         let (rx75, b) = ctx
-            .rename_at2(
-                root,
-                b"sub/ex1",
-                root,
-                b"sub/ex2",
+            .rename_at(
+                &sub_dir4,
+                leaf(c"ex1"),
+                &sub_dir4,
+                leaf(c"ex2"),
                 RenameFlags::EXCHANGE,
                 vbuf,
                 None,
             )
             .await;
         vbuf = b;
-        let (st_ex1, b) = ctx.statx(root, b"sub/ex1", vbuf, None).await;
+        let (st_ex1, b) = ctx.stat_at(&sub_dir4, leaf(c"ex1"), vbuf, None).await;
         vbuf = b;
-        let (st_ex2, b) = ctx.statx(root, b"sub/ex2", vbuf, None).await;
+        let (st_ex2, b) = ctx.stat_at(&sub_dir4, leaf(c"ex2"), vbuf, None).await;
         vbuf = b;
         let (_, b) = ctx
-            .unlink_at(root, b"sub/ex1", UnlinkFlags::NONE, vbuf, None)
+            .unlink_at(&sub_dir4, leaf(c"ex1"), UnlinkFlags::NONE, vbuf, None)
             .await;
         let (_, b) = ctx
-            .unlink_at(root, b"sub/ex2", UnlinkFlags::NONE, b, None)
+            .unlink_at(&sub_dir4, leaf(c"ex2"), UnlinkFlags::NONE, b, None)
             .await;
         let (_, b) = ctx
-            .unlink_at(root, b"sub/c.bin", UnlinkFlags::NONE, b, None)
+            .unlink_at(&sub_dir4, leaf(c"c.bin"), UnlinkFlags::NONE, b, None)
+            .await;
+        let _ = ctx.close_raw(sub_dir4.into_raw(), None).await;
+        let (_, b) = ctx
+            .unlink_at(root, leaf(c"sub"), UnlinkFlags::REMOVEDIR, b, None)
             .await;
         let (_, b) = ctx
-            .unlink_at(root, b"sub", UnlinkFlags::REMOVEDIR, b, None)
+            .unlink_at(root, leaf(c"sub2"), UnlinkFlags::REMOVEDIR, b, None)
             .await;
         let (_, b) = ctx
-            .unlink_at(root, b"sub2", UnlinkFlags::REMOVEDIR, b, None)
+            .unlink_at(root, leaf(c"sym_out"), UnlinkFlags::NONE, b, None)
             .await;
         let (_, b) = ctx
-            .unlink_at(root, b"sym_out", UnlinkFlags::NONE, b, None)
+            .unlink_at(root, leaf(c"sym_in"), UnlinkFlags::NONE, b, None)
             .await;
         let (_, b) = ctx
-            .unlink_at(root, b"sym_in", UnlinkFlags::NONE, b, None)
-            .await;
-        let (_, b) = ctx
-            .unlink_at(root, b"sym_c", UnlinkFlags::NONE, b, None)
+            .unlink_at(root, leaf(c"sym_c"), UnlinkFlags::NONE, b, None)
             .await;
         drop(b);
 
         let s75 = match (rx75, st_ex1, st_ex2) {
             (Ok(()), Ok(s1), Ok(s2)) if s1.size == 1024 && s2.size == 512 => Ok(s1.size + s2.size),
             (Err(e), _, _) => Err(e),
-            _ => Err(Errno::EIO),
+            _ => Err(OsError::from_sim(ErrorKind::Io)),
         };
 
         report.record(75, s75, 0);
+    }
+}
+
+fn decode_accepted_handle(is_virt: bool, raw_v: u32) -> RawIoHandle {
+    if is_virt {
+        return RawIoHandle::unpack_virtual_u32(raw_v);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use carbyne_sys::os::linux::FromRawFd;
+        #[allow(clippy::cast_possible_wrap)]
+        RawIoHandle::OsFd(carbyne_sys::Fd::from_raw_fd(raw_v as i32))
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        use carbyne_sys::os::darwin::FromRawFd;
+        #[allow(clippy::cast_possible_wrap)]
+        RawIoHandle::OsFd(carbyne_sys::Fd::from_raw_fd(raw_v as i32))
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    {
+        RawIoHandle::unpack_virtual_u32(raw_v)
     }
 }
 
@@ -1514,7 +1532,7 @@ async fn read_exact_digest<'a>(
     offset: u64,
     want: usize,
     mut buf: carbyne_io::IoBuf<'a>,
-) -> (Result<usize, Errno>, u64, carbyne_io::IoBuf<'a>) {
+) -> (Result<usize, OsError>, u64, carbyne_io::IoBuf<'a>) {
     let mut total = 0usize;
     let mut hash = FNV_OFFSET;
     while total < want {
@@ -1548,7 +1566,7 @@ async fn recv_exact_digest<'a>(
     conn: &TcpConn,
     want: usize,
     mut buf: carbyne_io::IoBuf<'a>,
-) -> (Result<(), Errno>, u64, carbyne_io::IoBuf<'a>) {
+) -> (Result<(), OsError>, u64, carbyne_io::IoBuf<'a>) {
     let mut filled = 0usize;
     let mut hash = FNV_OFFSET;
     while filled < want {
@@ -1557,7 +1575,13 @@ async fn recv_exact_digest<'a>(
         let req_len = rem.min(buf.capacity());
         let sl = match buf.slice_mut(0..req_len) {
             Ok(s) => s,
-            Err((_, recovered)) => return (Err(Errno::EINVAL), 0, recovered),
+            Err((_, recovered)) => {
+                return (
+                    Err(OsError::from_sim(ErrorKind::InvalidInput)),
+                    0,
+                    recovered,
+                );
+            }
         };
 
         #[allow(clippy::cast_possible_truncation)]
@@ -1571,7 +1595,7 @@ async fn recv_exact_digest<'a>(
 
         buf = recovered;
         match res {
-            Ok(0) => return (Err(Errno::EPIPE), 0, buf),
+            Ok(0) => return (Err(OsError::from_sim(ErrorKind::BrokenPipe)), 0, buf),
             Ok(n) => {
                 let got = (n as usize).min(rem);
                 #[allow(unsafe_code)]
@@ -1831,12 +1855,12 @@ pub(crate) fn run_sim_conformance(
 }
 
 pub(crate) fn verify_expected_golden(golden: &[ScenarioRecord; SCENARIO_COUNT], miri_part: u8) {
-    let checks: &[(usize, Result<u64, Errno>)] = &[
-        (0, Err(Errno::ENOENT)),
+    let checks: &[(usize, Result<u64, ErrorKind>)] = &[
+        (0, Err(ErrorKind::NotFound)),
         (1, Ok(0)),
-        (2, Err(Errno::EEXIST)),
+        (2, Err(ErrorKind::AlreadyExists)),
         (3, Ok(1)),
-        (4, Err(Errno::EEXIST)),
+        (4, Err(ErrorKind::AlreadyExists)),
         (5, Ok(1024)),
         (6, Ok(1024)),
         (7, Ok(0)),
@@ -1845,66 +1869,66 @@ pub(crate) fn verify_expected_golden(golden: &[ScenarioRecord; SCENARIO_COUNT], 
         (10, Ok(1024)),
         (11, Ok(12_560)),
         (12, Ok(1_000)),
-        (13, Err(Errno::ENOENT)),
+        (13, Err(ErrorKind::NotFound)),
         (14, Ok(512)),
         (15, Ok(1024)),
         (16, Ok(4096)),
         (17, Ok(4096)),
         (18, Ok(0)),
-        (19, Err(Errno::EBADF)),
-        (20, Err(Errno::EBADF)),
-        (21, Err(Errno::EBADF)),
-        (22, Err(Errno::EBADF)),
-        (23, Err(Errno::EISDIR)),
-        (24, Err(Errno::ENOTDIR)),
-        (25, Err(Errno::ENOTDIR)),
-        (26, Err(Errno::EXDEV)),
-        (27, Err(Errno::EXDEV)),
-        (28, Err(Errno::EXDEV)),
-        (29, Err(Errno::ELOOP)),
-        (30, Err(Errno::EXDEV)),
+        (19, Err(ErrorKind::BadHandle)),
+        (20, Err(ErrorKind::BadHandle)),
+        (21, Err(ErrorKind::BadHandle)),
+        (22, Err(ErrorKind::BadHandle)),
+        (23, Err(ErrorKind::IsADirectory)),
+        (24, Err(ErrorKind::NotADirectory)),
+        (25, Err(ErrorKind::NotADirectory)),
+        (26, Err(ErrorKind::NotCapable)),
+        (27, Err(ErrorKind::NotCapable)),
+        (28, Err(ErrorKind::NotCapable)),
+        (29, Err(ErrorKind::TooManySymlinks)),
+        (30, Err(ErrorKind::NotCapable)),
         (31, Ok(4096)),
-        (32, Err(Errno::EEXIST)),
-        (33, Err(Errno::EISDIR)),
-        (34, Err(Errno::ENOTEMPTY)),
-        (35, Err(Errno::ENOTDIR)),
+        (32, Err(ErrorKind::AlreadyExists)),
+        (33, Err(ErrorKind::IsADirectory)),
+        (34, Err(ErrorKind::DirectoryNotEmpty)),
+        (35, Err(ErrorKind::NotADirectory)),
         (36, Ok(4096)),
-        (37, Err(Errno::EEXIST)),
-        (38, Err(Errno::EISDIR)),
-        (39, Err(Errno::ENOTDIR)),
-        (40, Err(Errno::ENOTEMPTY)),
+        (37, Err(ErrorKind::AlreadyExists)),
+        (38, Err(ErrorKind::IsADirectory)),
+        (39, Err(ErrorKind::NotADirectory)),
+        (40, Err(ErrorKind::DirectoryNotEmpty)),
         (41, Ok(4096)),
         (42, Ok(512)),
-        (43, Err(Errno::EINVAL)),
-        (44, Err(Errno::EINVAL)),
-        (45, Err(Errno::EINVAL)),
-        (46, Err(Errno::EBADF)),
-        (47, Err(Errno::ENOSPC)),
+        (43, Err(ErrorKind::InvalidInput)),
+        (44, Err(ErrorKind::InvalidInput)),
+        (45, Err(ErrorKind::InvalidInput)),
+        (46, Err(ErrorKind::BadHandle)),
+        (47, Err(ErrorKind::NoSpace)),
         (48, Ok(2048)),
         (49, Ok(512)),
         (50, Ok(0)),
-        (51, Err(Errno::EPIPE)),
-        (52, Err(Errno::ECONNRESET)),
-        (53, Err(Errno::ECONNREFUSED)),
-        (54, Err(Errno::ETIMEDOUT)),
-        (55, Err(Errno::ETIMEDOUT)),
+        (51, Err(ErrorKind::BrokenPipe)),
+        (52, Err(ErrorKind::ConnectionReset)),
+        (53, Err(ErrorKind::ConnectionRefused)),
+        (54, Err(ErrorKind::TimedOut)),
+        (55, Err(ErrorKind::TimedOut)),
         (56, Ok(3)),
         (57, Ok(24)),
         (58, Ok(32)),
-        (59, Err(Errno::ETIMEDOUT)),
+        (59, Err(ErrorKind::TimedOut)),
         (60, Ok(1)),
         (61, Ok(42)),
         (62, Ok(8)),
         (63, Ok(1)),
-        (64, Err(Errno::ETIMEDOUT)),
+        (64, Err(ErrorKind::TimedOut)),
         (65, Ok(1)),
-        (66, Err(Errno::ETIMEDOUT)),
-        (67, Err(Errno::ETIMEDOUT)),
-        (68, Err(Errno::EINVAL)),
-        (69, Err(Errno::EINVAL)),
+        (66, Err(ErrorKind::TimedOut)),
+        (67, Err(ErrorKind::TimedOut)),
+        (68, Err(ErrorKind::InvalidInput)),
+        (69, Err(ErrorKind::InvalidInput)),
         (70, Ok(4096)),
-        (71, Err(Errno::ENOTDIR)),
-        (72, Err(Errno::ENOENT)),
+        (71, Err(ErrorKind::NotADirectory)),
+        (72, Err(ErrorKind::NotFound)),
         (73, Ok(1)),
         (74, Ok(4096)),
         (75, Ok(1536)),

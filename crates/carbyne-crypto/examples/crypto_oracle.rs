@@ -16,8 +16,8 @@
     clippy::similar_names
 )]
 
-#[cfg(target_os = "linux")]
-mod linux_only {
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+mod oracle_impl {
     use core::hint::black_box;
     use core::mem::MaybeUninit;
 
@@ -39,7 +39,7 @@ mod linux_only {
     use carbyne_rand::Rng;
     #[cfg(not(target_arch = "x86_64"))]
     use carbyne_sys::monotonic_nanos;
-    use carbyne_sys::sys::read_fd;
+    use carbyne_sys::os::fs::read as read_fd;
     use carbyne_sys::{CpuFeatures, Fd, ProcessArgs, write_stdout_all};
 
     // =============================================================================
@@ -1633,6 +1633,35 @@ mod linux_only {
         }
     }
 
+    fn run_dit_check() -> i32 {
+        let supported = CpuFeatures::cached().has_arm_dit();
+        let before = carbyne_crypto::is_dit_active();
+        {
+            let _outer = carbyne_crypto::DitGuard::enter();
+            if supported && !carbyne_crypto::is_dit_active() {
+                return 31;
+            }
+            {
+                let _inner = carbyne_crypto::DitGuard::enter();
+                if supported && !carbyne_crypto::is_dit_active() {
+                    return 32;
+                }
+            }
+            if supported && !carbyne_crypto::is_dit_active() {
+                return 33;
+            }
+        }
+        if carbyne_crypto::is_dit_active() != before {
+            return 34;
+        }
+        #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+        if !supported {
+            return 35;
+        }
+        let _ = write_stdout_all(b"dit ok\n");
+        0
+    }
+
     pub(crate) fn run(args: ProcessArgs) -> i32 {
         // Keep audit anchors live against GC/LTO so `llvm-objdump` always finds them.
         let _ = black_box([
@@ -1658,9 +1687,10 @@ mod linux_only {
             Some(b"--ctgrind-canary") => run_ctgrind_canary(),
             Some(b"--dudect") => run_dudect_suite(),
             Some(b"--zeroize") => run_zeroize_check(),
+            Some(b"--dit") => run_dit_check(),
             _ => {
                 let _ = write_stdout_all(
-                    b"usage: crypto_oracle [--oracle|--ctgrind|--ctgrind-canary|--dudect|--zeroize]\n",
+                    b"usage: crypto_oracle [--oracle|--ctgrind|--ctgrind-canary|--dudect|--zeroize|--dit]\n",
                 );
 
                 1
@@ -1669,14 +1699,14 @@ mod linux_only {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn main(args: carbyne_sys::ProcessArgs) -> i32 {
-    linux_only::run(args)
+    oracle_impl::run(args)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 fn main(_args: carbyne_sys::ProcessArgs) -> i32 {
-    let _ = carbyne_sys::write_stderr_all(b"crypto_oracle requires linux\n");
+    let _ = carbyne_sys::write_stderr_all(b"crypto_oracle requires linux or darwin\n");
     1
 }
 

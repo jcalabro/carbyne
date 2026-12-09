@@ -8,7 +8,7 @@ use carbyne_collections::InlineVec;
 use carbyne_dns::DnsError;
 use carbyne_io::{IoPool, StreamBuf, TcpConn};
 use carbyne_runtime::ShardCtx;
-use carbyne_sys::Errno;
+use carbyne_sys::OsError;
 use carbyne_time::{Deadline, Duration};
 use carbyne_tls::{TlsError, TlsStream, TlsStreamError};
 
@@ -24,7 +24,7 @@ use crate::types::{DEFAULT_MAX_HEADERS, Headers, HttpLimits, Method, StatusCode,
 /// Error returned by HTTP/1.x, HTTP/2, or HTTPS client requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientError {
-    Io(Errno),
+    Io(OsError),
     Tls(TlsError),
     Dns(DnsError),
     PoolExhausted,
@@ -259,7 +259,7 @@ impl TransportRef<'_, '_> {
         match self {
             Self::Plain(conn) => {
                 let (res, returned) = ctx.send_all(conn, tx_buf, deadline).await;
-                (res.map_err(|e| ClientError::Io(e.errno)), returned)
+                (res.map_err(|e| ClientError::Io(e.err)), returned)
             }
             Self::Tls(tls) => {
                 let res = tls

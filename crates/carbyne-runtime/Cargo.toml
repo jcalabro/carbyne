@@ -17,6 +17,10 @@ test = false
 doctest = false
 bench = false
 
+[features]
+default = []
+hosted = ["carbyne-sys/hosted"]
+
 [dependencies]
 carbyne-sys = { workspace = true }
 carbyne-alloc = { workspace = true }

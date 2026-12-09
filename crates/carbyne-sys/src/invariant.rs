@@ -6,7 +6,7 @@
 //! Never use `invariant!` on untrusted user/wire input, capacity limits, or OS I/O errors; return
 //! typed `Result::Err(...)` values for all external/runtime failures.
 
-use crate::sys::{Fd, write_all};
+use crate::os::start::write_stderr_all;
 
 /// Writes a compact diagnostic to `stderr` without `core::fmt` overhead and traps immediately.
 ///
@@ -26,7 +26,7 @@ pub fn invariant_failed(expr: &'static str, file: &'static str, line: u32) -> ! 
     pos = push_bytes(&mut buf, pos, b"\n");
 
     if let Some(msg) = buf.get(..pos) {
-        let _ = write_all(Fd::STDERR, msg);
+        let _ = write_stderr_all(msg);
     }
 
     trap()
@@ -55,7 +55,7 @@ pub fn invariant_failed_msg(
     pos = push_bytes(&mut buf, pos, b"\n");
 
     if let Some(out) = buf.get(..pos) {
-        let _ = write_all(Fd::STDERR, out);
+        let _ = write_stderr_all(out);
     }
 
     trap()

@@ -19,21 +19,14 @@
 
 pub mod debug;
 pub mod disk_sched;
+pub mod platform;
 pub mod process;
 pub mod sched;
 pub mod scope;
-#[cfg(target_os = "linux")]
-pub mod sharded;
 pub mod signal;
 pub mod sync;
 pub mod task;
-#[cfg(target_os = "linux")]
-pub mod thread;
 pub mod trace;
-#[cfg(target_os = "linux")]
-pub mod uring;
-#[cfg(target_os = "linux")]
-pub mod uring_reactor;
 pub mod waker;
 
 use core::cell::{Cell, RefCell, UnsafeCell};
@@ -48,27 +41,26 @@ use carbyne_alloc::{Align, AllocError, Arena};
 use carbyne_collections::{CapError, FullError, InlineVec, SlotKey, SlotMap};
 use carbyne_io::{
     CancelAction, Completion, CompletionDisposition, CompletionFlags, DirCap, DmaResource, FileCap,
-    FileStat, InFlightSlotState, InFlightTable, IoBuf, RawIoHandle, STATX_BASIC_STATS,
-    SendAllError, ShardId, ShutdownHow, StageError, StageErrorKind, StagedOpView, Submission,
-    TcpConn, TcpListenerCap, UdpSock, decode_statx_buffer,
+    FileStat, InFlightSlotState, InFlightTable, Interest, IoBuf, RawIoHandle, SendAllError,
+    ShardId, ShutdownHow, StageError, StageErrorKind, StagedOpView, Submission, TcpConn,
+    TcpListenerCap, UdpSock,
 };
 use carbyne_net::SocketAddr;
-use carbyne_path::{FallocateMode, FileMode, IntoPathSlice, OpenHow, RenameFlags, UnlinkFlags};
+use carbyne_path::{
+    FallocateMode, FileMode, IntoPathSlice, LeafName, OpenHow, RenameFlags, UnlinkFlags,
+};
 use carbyne_rand::{Rng, Seed};
-use carbyne_sys::{Errno, Fd};
+use carbyne_sys::{ErrorKind, OsError};
 use carbyne_time::{Deadline, Duration, Instant, TimerToken, TimerWheel, TimerWheelError};
 
 pub use carbyne_ops as ops;
-#[cfg(target_os = "linux")]
-pub use carbyne_sys::sys::topology::{
-    CpuSet, ReusePortSteer, attach_reuseport_cbpf, parse_cpu_list,
-};
 pub use carbyne_sys::topology::{CoreInfo, SINGLE_SHARD_TOPOLOGY, TopologyConfig, TopologyMap};
 pub use debug::{
     __CARBYNE_DEBUG_ROOT, DEBUG_ROOT_MAGIC, DEBUG_ROOT_VERSION, DebugRoot, Log2Hist,
     MAX_DEBUG_SHARDS, ShardDebugHeader, TaskExecState, TaskHeader, WaitKind, WaitReason,
 };
 pub use disk_sched::{DiskGroupStats, DiskIoScheduler, DiskSchedConfig, QueuedDiskOp};
+pub use platform::*;
 pub use sched::{
     DEFAULT_COOP_BUDGET, DEFAULT_TASK_QUOTA, MAX_SCHED_GROUPS, MIN_COOP_OP_COST_NS,
     SchedGroupConfig, SchedGroupId, shares,
@@ -77,15 +69,24 @@ pub use scope::{
     Either, IoFuture, IoMultishot, Sleep, TaskHandle, TaskScope, YieldNow, race, send_all_on_conn,
     with_deadline,
 };
-#[cfg(target_os = "linux")]
-pub use sharded::{ShardRuntime, ShardedConfig, ShardedError, ShardedMaps, ShardedRuntime};
 pub use task::{
     InlineSlabConfig, MAX_INLINE_TASK_BYTES, MEDIUM_TASK_BYTES, SMALL_TASK_BYTES, TASK_SLAB_ALIGN,
     TaskId, TaskPool,
 };
-#[cfg(target_os = "linux")]
-pub use uring_reactor::{UringReactor, UringReactorConfig};
 pub use waker::RemoteWakeNotify;
+
+/// Explicit reactor timer-coalescing policy (required on every reactor config; no hidden default).
+///
+/// Server and latency-critical shards select [`TimerPrecision::Precise`]; client and
+/// battery-powered targets select [`TimerPrecision::Coalesced`] with an explicit leeway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TimerPrecision {
+    /// Wake as close to the requested deadline as the OS allows (`PR_SET_TIMERSLACK(1)` on Linux;
+    /// `NOTE_CRITICAL` on Darwin).
+    Precise,
+    /// Allow the OS and simulator to coalesce timer wakeups up to `leeway` late to conserve power.
+    Coalesced { leeway: Duration },
+}
 
 use sched::GroupScheduler;
 use task::{
@@ -556,7 +557,7 @@ impl fmt::Debug for ShardCtx<'_> {
 }
 
 impl<'a> ShardCtx<'a> {
-    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
     #[inline]
     pub(crate) const fn raw_state_ptr(self) -> *const () {
         ptr::from_ref(self.state).cast::<()>()
@@ -567,9 +568,8 @@ impl<'a> ShardCtx<'a> {
     /// # Safety
     ///
     /// `raw` must point to a live `ShardState<'a>` on the current shard thread.
-    #[cfg(target_os = "linux")]
+    #[allow(dead_code, unsafe_code)]
     #[inline]
-    #[allow(unsafe_code)]
     pub(crate) const unsafe fn from_raw_state_ptr(raw: *const ()) -> Self {
         // SAFETY: Caller guarantees `raw` points to a live `ShardState<'a>` on this shard thread.
         let state_ref = unsafe { &*raw.cast::<ShardState<'a>>() };
@@ -2090,7 +2090,7 @@ impl<'a> ShardCtx<'a> {
             return IoFuture {
                 ctx: self,
                 op_key: None,
-                immediate: Some((Err(Errno::ETIMEDOUT), dma)),
+                immediate: Some((Err(OsError::timed_out()), dma)),
                 deadline: None,
                 timer_token: None,
                 cancel_requested_on_timeout: false,
@@ -2119,8 +2119,8 @@ impl<'a> ShardCtx<'a> {
                 dma: returned_dma,
             }) => {
                 let err = match kind {
-                    StageErrorKind::Full => Errno::EAGAIN,
-                    StageErrorKind::InvalidDma => Errno::EINVAL,
+                    StageErrorKind::Full => OsError::would_block(),
+                    StageErrorKind::InvalidDma => OsError::invalid_input(),
                 };
 
                 IoFuture {
@@ -2142,7 +2142,7 @@ impl<'a> ShardCtx<'a> {
         sub: Submission,
         buf: IoBuf<'a>,
         deadline: Option<Deadline>,
-    ) -> (Result<usize, Errno>, IoBuf<'a>) {
+    ) -> (Result<usize, OsError>, IoBuf<'a>) {
         let (res, dma) = self
             .submit_io(sub, DmaResource::ReadBuf(buf), deadline)
             .await;
@@ -2161,35 +2161,35 @@ impl<'a> ShardCtx<'a> {
         }
     }
 
-    /// Reads up to `buf.capacity()` bytes from `file` at `offset`, returning `(Result<usize, Errno>, IoBuf)`.
+    /// Reads up to `buf.capacity()` bytes from `file` at `offset`, returning `(Result<usize, OsError>, IoBuf)`.
     pub async fn read_at(
         self,
         file: &FileCap,
         offset: u64,
         buf: IoBuf<'a>,
         deadline: Option<Deadline>,
-    ) -> (Result<usize, Errno>, IoBuf<'a>) {
+    ) -> (Result<usize, OsError>, IoBuf<'a>) {
         #[allow(clippy::cast_possible_truncation)]
         let sub_res = Submission::read_at(file, offset, buf.capacity() as u32, buf.base_addr());
         let Ok(sub) = sub_res else {
-            return (Err(Errno::EINVAL), buf);
+            return (Err(OsError::invalid_input()), buf);
         };
 
         self.submit_read_buf(sub, buf, deadline).await
     }
 
-    /// Writes `buf.as_slice()` (`0..buf.len()`) to `file` at `offset`, returning `(Result<usize, Errno>, IoBuf)`.
+    /// Writes `buf.as_slice()` (`0..buf.len()`) to `file` at `offset`, returning `(Result<usize, OsError>, IoBuf)`.
     pub async fn write_at(
         self,
         file: &FileCap,
         offset: u64,
         buf: IoBuf<'a>,
         deadline: Option<Deadline>,
-    ) -> (Result<usize, Errno>, IoBuf<'a>) {
+    ) -> (Result<usize, OsError>, IoBuf<'a>) {
         #[allow(clippy::cast_possible_truncation)]
         let sub_res = Submission::write_at(file, offset, buf.len() as u32, buf.base_addr());
         let Ok(sub) = sub_res else {
-            return (Err(Errno::EINVAL), buf);
+            return (Err(OsError::invalid_input()), buf);
         };
 
         let (res, dma) = self
@@ -2208,7 +2208,7 @@ impl<'a> ShardCtx<'a> {
         file: &FileCap,
         datasync_only: bool,
         deadline: Option<Deadline>,
-    ) -> Result<(), Errno> {
+    ) -> Result<(), OsError> {
         let (res, _) = self
             .submit_io(
                 Submission::fsync(file, datasync_only),
@@ -2221,7 +2221,7 @@ impl<'a> ShardCtx<'a> {
 
     /// Flushes directory metadata (`fsync(dir_fd)`), ensuring newly created/renamed/unlinked dentries
     /// survive power loss on both real filesystems and `SimStorage`.
-    pub async fn fsync_dir(self, dir: &DirCap, deadline: Option<Deadline>) -> Result<(), Errno> {
+    pub async fn fsync_dir(self, dir: &DirCap, deadline: Option<Deadline>) -> Result<(), OsError> {
         let (res, _) = self
             .submit_io(Submission::fsync_dir(dir), DmaResource::None, deadline)
             .await;
@@ -2244,7 +2244,7 @@ impl<'a> ShardCtx<'a> {
                 Err((_, recovered)) => {
                     return (
                         Err(SendAllError {
-                            errno: Errno::EINVAL,
+                            err: OsError::invalid_input(),
                             bytes_sent: sent,
                         }),
                         recovered,
@@ -2263,7 +2263,7 @@ impl<'a> ShardCtx<'a> {
             let Ok(sub) = sub_res else {
                 return (
                     Err(SendAllError {
-                        errno: Errno::EINVAL,
+                        err: OsError::invalid_input(),
                         bytes_sent: sent,
                     }),
                     slice.into_inner(),
@@ -2282,17 +2282,17 @@ impl<'a> ShardCtx<'a> {
                 Ok(0) => {
                     return (
                         Err(SendAllError {
-                            errno: Errno::EIO,
+                            err: OsError::io(),
                             bytes_sent: sent,
                         }),
                         buf,
                     );
                 }
                 Ok(n) => sent = sent.saturating_add(n as usize),
-                Err(errno) => {
+                Err(err) => {
                     return (
                         Err(SendAllError {
-                            errno,
+                            err,
                             bytes_sent: sent,
                         }),
                         buf,
@@ -2304,7 +2304,7 @@ impl<'a> ShardCtx<'a> {
         (Ok(()), buf)
     }
 
-    /// Opens a file confined beneath `dir` via Zombie-safe `OpenAt2` path staging, returning `(Result<FileCap, Errno>, IoBuf)`.
+    /// Opens a file confined beneath `dir` via Zombie-safe `OpenAt2` path staging, returning `(Result<FileCap, OsError>, IoBuf)`.
     pub async fn open_file_at<'p>(
         self,
         dir: &DirCap,
@@ -2313,7 +2313,7 @@ impl<'a> ShardCtx<'a> {
         direct_align: Option<Align>,
         mut scratch_buf: IoBuf<'a>,
         deadline: Option<Deadline>,
-    ) -> (Result<FileCap, Errno>, IoBuf<'a>) {
+    ) -> (Result<FileCap, OsError>, IoBuf<'a>) {
         let is_virt = matches!(dir.raw_handle(), RawIoHandle::Virtual { .. });
         let sub =
             match Submission::open_at2(dir, path, how, direct_align.is_some(), &mut scratch_buf) {
@@ -2347,7 +2347,7 @@ impl<'a> ShardCtx<'a> {
         how: OpenHow,
         mut scratch_buf: IoBuf<'a>,
         deadline: Option<Deadline>,
-    ) -> (Result<DirCap, Errno>, IoBuf<'a>) {
+    ) -> (Result<DirCap, OsError>, IoBuf<'a>) {
         let is_virt = matches!(dir.raw_handle(), RawIoHandle::Virtual { .. });
         let sub = match Submission::open_at2(dir, path, how, false, &mut scratch_buf) {
             Ok(s) => s,
@@ -2367,16 +2367,16 @@ impl<'a> ShardCtx<'a> {
         )
     }
 
-    /// Unlinks a relative path beneath `dir`.
-    pub async fn unlink_at<'p>(
+    /// Unlinks a confined [`LeafName`] entry beneath `dir`.
+    pub async fn unlink_at(
         self,
         dir: &DirCap,
-        path: impl IntoPathSlice<'p>,
+        name: LeafName<'_>,
         flags: UnlinkFlags,
         mut scratch_buf: IoBuf<'a>,
         deadline: Option<Deadline>,
-    ) -> (Result<(), Errno>, IoBuf<'a>) {
-        let sub = match Submission::unlink_at(dir, path, flags, &mut scratch_buf) {
+    ) -> (Result<(), OsError>, IoBuf<'a>) {
+        let sub = match Submission::unlink_at(dir, name, flags, &mut scratch_buf) {
             Ok(s) => s,
             Err(e) => return (Err(e), scratch_buf),
         };
@@ -2391,23 +2391,23 @@ impl<'a> ShardCtx<'a> {
         (res.map(|_| ()), out_buf)
     }
 
-    /// Atomically renames `old_path` in `old_dir` to `new_path` in `new_dir`.
+    /// Atomically renames confined [`LeafName`] `old_name` in `old_dir` to `new_name` in `new_dir`.
     #[allow(clippy::too_many_arguments)]
-    pub async fn rename_at2<'o, 'n>(
+    pub async fn rename_at(
         self,
         old_dir: &DirCap,
-        old_path: impl IntoPathSlice<'o>,
+        old_name: LeafName<'_>,
         new_dir: &DirCap,
-        new_path: impl IntoPathSlice<'n>,
+        new_name: LeafName<'_>,
         flags: RenameFlags,
         mut scratch_buf: IoBuf<'a>,
         deadline: Option<Deadline>,
-    ) -> (Result<(), Errno>, IoBuf<'a>) {
-        let sub = match Submission::rename_at2(
+    ) -> (Result<(), OsError>, IoBuf<'a>) {
+        let sub = match Submission::rename_at(
             old_dir,
-            old_path,
+            old_name,
             new_dir,
-            new_path,
+            new_name,
             flags,
             &mut scratch_buf,
         ) {
@@ -2425,16 +2425,16 @@ impl<'a> ShardCtx<'a> {
         (res.map(|_| ()), out_buf)
     }
 
-    /// Creates a directory beneath `dir`.
-    pub async fn mkdir_at<'p>(
+    /// Creates a confined [`LeafName`] directory beneath `dir`.
+    pub async fn mkdir_at(
         self,
         dir: &DirCap,
-        path: impl IntoPathSlice<'p>,
+        name: LeafName<'_>,
         mode: FileMode,
         mut scratch_buf: IoBuf<'a>,
         deadline: Option<Deadline>,
-    ) -> (Result<(), Errno>, IoBuf<'a>) {
-        let sub = match Submission::mkdir_at(dir, path, mode, &mut scratch_buf) {
+    ) -> (Result<(), OsError>, IoBuf<'a>) {
+        let sub = match Submission::mkdir_at(dir, name, mode, &mut scratch_buf) {
             Ok(s) => s,
             Err(e) => return (Err(e), scratch_buf),
         };
@@ -2459,7 +2459,7 @@ impl<'a> ShardCtx<'a> {
         direct_align: Option<Align>,
         mut scratch_buf: IoBuf<'a>,
         deadline: Option<Deadline>,
-    ) -> (Result<FileCap, Errno>, IoBuf<'a>) {
+    ) -> (Result<FileCap, OsError>, IoBuf<'a>) {
         let is_virt = matches!(dir.raw_handle(), RawIoHandle::Virtual { .. });
         let sub = match Submission::open_at2_direct(
             dir,
@@ -2500,15 +2500,15 @@ impl<'a> ShardCtx<'a> {
         (cap_res, out_buf)
     }
 
-    /// Queries [`FileStat`] metadata for `path` beneath `dir` via Zombie-safe `Statx`.
-    pub async fn statx<'p>(
+    /// Queries [`FileStat`] metadata for confined [`LeafName`] beneath `dir` (always nofollow).
+    pub async fn stat_at(
         self,
         dir: &DirCap,
-        path: impl IntoPathSlice<'p>,
+        name: LeafName<'_>,
         mut scratch_buf: IoBuf<'a>,
         deadline: Option<Deadline>,
-    ) -> (Result<FileStat, Errno>, IoBuf<'a>) {
-        let sub = match Submission::statx(dir, path, STATX_BASIC_STATS, 0, &mut scratch_buf) {
+    ) -> (Result<FileStat, OsError>, IoBuf<'a>) {
+        let sub = match Submission::stat_at(dir, name, &mut scratch_buf) {
             Ok(s) => s,
             Err(e) => return (Err(e), scratch_buf),
         };
@@ -2522,11 +2522,60 @@ impl<'a> ShardCtx<'a> {
 
         match res {
             Ok(_) => {
-                let parsed = decode_statx_buffer(out_buf.as_slice()).ok_or(Errno::EIO);
+                let parsed = FileStat::decode_wire(out_buf.as_slice()).ok_or_else(OsError::io);
                 (parsed, out_buf)
             }
             Err(err) => (Err(err), out_buf),
         }
+    }
+
+    async fn fstat_raw(
+        self,
+        handle: RawIoHandle,
+        mut scratch_buf: IoBuf<'a>,
+        deadline: Option<Deadline>,
+    ) -> (Result<FileStat, OsError>, IoBuf<'a>) {
+        let sub = match Submission::fstat(handle, &mut scratch_buf) {
+            Ok(s) => s,
+            Err(e) => return (Err(e), scratch_buf),
+        };
+
+        let (res, dma) = self
+            .submit_io(sub, DmaResource::ReadBuf(scratch_buf), deadline)
+            .await;
+        let Some(out_buf) = dma.into_io_buf() else {
+            carbyne_sys::exit(134);
+        };
+
+        match res {
+            Ok(_) => {
+                let parsed = FileStat::decode_wire(out_buf.as_slice()).ok_or_else(OsError::io);
+                (parsed, out_buf)
+            }
+            Err(err) => (Err(err), out_buf),
+        }
+    }
+
+    /// Queries [`FileStat`] metadata for an already-open [`FileCap`].
+    pub async fn fstat(
+        self,
+        file: &FileCap,
+        scratch_buf: IoBuf<'a>,
+        deadline: Option<Deadline>,
+    ) -> (Result<FileStat, OsError>, IoBuf<'a>) {
+        self.fstat_raw(file.raw_handle(), scratch_buf, deadline)
+            .await
+    }
+
+    /// Queries [`FileStat`] metadata for an already-open [`DirCap`].
+    pub async fn fstat_dir(
+        self,
+        dir: &DirCap,
+        scratch_buf: IoBuf<'a>,
+        deadline: Option<Deadline>,
+    ) -> (Result<FileStat, OsError>, IoBuf<'a>) {
+        self.fstat_raw(dir.raw_handle(), scratch_buf, deadline)
+            .await
     }
 
     /// Truncates or extends `file` to `len` bytes.
@@ -2535,7 +2584,7 @@ impl<'a> ShardCtx<'a> {
         file: &FileCap,
         len: u64,
         deadline: Option<Deadline>,
-    ) -> Result<(), Errno> {
+    ) -> Result<(), OsError> {
         let (res, _) = self
             .submit_io(
                 Submission::ftruncate(file, len),
@@ -2554,7 +2603,7 @@ impl<'a> ShardCtx<'a> {
         offset: u64,
         len: u64,
         deadline: Option<Deadline>,
-    ) -> Result<(), Errno> {
+    ) -> Result<(), OsError> {
         let (res, _) = self
             .submit_io(
                 Submission::fallocate(file, mode, offset, len),
@@ -2571,7 +2620,7 @@ impl<'a> ShardCtx<'a> {
         self,
         listener: &TcpListenerCap,
         deadline: Option<Deadline>,
-    ) -> Result<TcpConn, Errno> {
+    ) -> Result<TcpConn, OsError> {
         let is_virt = matches!(listener.raw_handle(), RawIoHandle::Virtual { .. });
         let (res, _) = self
             .submit_io(
@@ -2601,7 +2650,7 @@ impl<'a> ShardCtx<'a> {
         self,
         handle: RawIoHandle,
         deadline: Option<Deadline>,
-    ) -> Result<(), Errno> {
+    ) -> Result<(), OsError> {
         let (res, _) = self
             .submit_io(Submission::close_raw(handle), DmaResource::None, deadline)
             .await;
@@ -2614,7 +2663,7 @@ impl<'a> ShardCtx<'a> {
         conn: &TcpConn,
         buf: IoBuf<'a>,
         deadline: Option<Deadline>,
-    ) -> (Result<usize, Errno>, IoBuf<'a>) {
+    ) -> (Result<usize, OsError>, IoBuf<'a>) {
         #[allow(clippy::cast_possible_truncation)]
         let sub = Submission::recv(conn, buf.capacity() as u32, 0, false);
         self.submit_read_buf(sub, buf, deadline).await
@@ -2627,7 +2676,7 @@ impl<'a> ShardCtx<'a> {
         mut buf: IoBuf<'a>,
         max_len: usize,
         deadline: Option<Deadline>,
-    ) -> (Result<usize, Errno>, IoBuf<'a>) {
+    ) -> (Result<usize, OsError>, IoBuf<'a>) {
         buf.clear();
         let req = max_len.min(buf.capacity());
         if req == 0 {
@@ -2640,21 +2689,21 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Receives bytes from `conn` directly into the writable tail of `stream` via zero-copy DMA.
-    /// Returns `Err(Errno::ENOBUFS)` if `stream` has no remaining capacity even after compaction.
+    /// Returns `Err(OsError::out_of_memory())` if `stream` has no remaining capacity even after compaction.
     pub async fn recv_into_stream(
         self,
         conn: &TcpConn,
         stream: &mut carbyne_io::StreamBuf<'a>,
         deadline: Option<Deadline>,
-    ) -> Result<usize, Errno> {
+    ) -> Result<usize, OsError> {
         let Some(tail) = stream.take_recv_tail() else {
-            return Err(Errno::ENOBUFS);
+            return Err(OsError::out_of_memory());
         };
 
         let tail_len = tail.capacity();
         let Ok(tail_u32) = u32::try_from(tail_len) else {
             stream.restore_buf(tail.into_inner());
-            return Err(Errno::EINVAL);
+            return Err(OsError::invalid_input());
         };
 
         let sub = Submission::recv(conn, tail_u32, 0, false);
@@ -2666,7 +2715,7 @@ impl<'a> ShardCtx<'a> {
                 let added = n as usize;
                 stream.restore_buf(buf);
                 if added > tail_len {
-                    return Err(Errno::EIO);
+                    return Err(OsError::io());
                 }
 
                 Ok(added)
@@ -2678,7 +2727,7 @@ impl<'a> ShardCtx<'a> {
                     Ok(0)
                 } else {
                     // Driver did not commit initialized bytes into the `ReadSlice`.
-                    Err(Errno::EIO)
+                    Err(OsError::io())
                 }
             }
             (Err(e), dma) => {
@@ -2693,22 +2742,21 @@ impl<'a> ShardCtx<'a> {
                     stream.restore_buf(buf);
                 }
 
-                Err(Errno::EIO)
+                Err(OsError::io())
             }
         }
     }
 
-    /// Awaits poll readiness (`POLLIN` / `POLLOUT` / `POLLHUP`) on `handle`, returning the
-    /// triggered poll event mask (`revents`).
+    /// Awaits poll readiness (`Interest`) on `handle`, returning the triggered event bits.
     pub async fn poll_ready(
         self,
         handle: RawIoHandle,
-        events: u32,
+        interest: Interest,
         deadline: Option<Deadline>,
-    ) -> Result<u32, Errno> {
+    ) -> Result<u32, OsError> {
         let (res, _) = self
             .submit_io(
-                Submission::poll_add(handle, events),
+                Submission::poll_add(handle, interest),
                 DmaResource::None,
                 deadline,
             )
@@ -2724,7 +2772,7 @@ impl<'a> ShardCtx<'a> {
         mut buf: IoBuf<'a>,
         max_len: usize,
         deadline: Option<Deadline>,
-    ) -> (Result<usize, Errno>, IoBuf<'a>) {
+    ) -> (Result<usize, OsError>, IoBuf<'a>) {
         buf.clear();
         let req = max_len.min(buf.capacity());
         #[allow(clippy::cast_possible_truncation)]
@@ -2755,7 +2803,7 @@ impl<'a> ShardCtx<'a> {
                 Err((_, recovered_buf)) => {
                     return (
                         Err(SendAllError {
-                            errno: Errno::EINVAL,
+                            err: OsError::invalid_input(),
                             bytes_sent: written,
                         }),
                         recovered_buf,
@@ -2783,7 +2831,7 @@ impl<'a> ShardCtx<'a> {
                 Ok(0) => {
                     return (
                         Err(SendAllError {
-                            errno: Errno::EPIPE,
+                            err: OsError::broken_pipe(),
                             bytes_sent: written,
                         }),
                         buf,
@@ -2792,10 +2840,10 @@ impl<'a> ShardCtx<'a> {
                 Ok(n) => {
                     written = written.saturating_add(n as usize);
                 }
-                Err(errno) => {
+                Err(err) => {
                     return (
                         Err(SendAllError {
-                            errno,
+                            err,
                             bytes_sent: written,
                         }),
                         buf,
@@ -2814,7 +2862,7 @@ impl<'a> ShardCtx<'a> {
         mut buf: IoBuf<'a>,
         deadline: Option<Deadline>,
         mut zero_copy: bool,
-    ) -> (Result<usize, Errno>, IoBuf<'a>) {
+    ) -> (Result<usize, OsError>, IoBuf<'a>) {
         loop {
             #[allow(clippy::cast_possible_truncation)]
             let sub = Submission::send(conn, buf.len() as u32, 0, zero_copy);
@@ -2825,7 +2873,10 @@ impl<'a> ShardCtx<'a> {
                 carbyne_sys::exit(134);
             };
 
-            if zero_copy && matches!(res, Err(Errno::ENOMEM | Errno::EOPNOTSUPP)) {
+            if zero_copy
+                && let Err(e) = res
+                && matches!(e.kind(), ErrorKind::OutOfMemory | ErrorKind::Unsupported)
+            {
                 zero_copy = false;
                 buf = out_buf;
                 continue;
@@ -2851,7 +2902,7 @@ impl<'a> ShardCtx<'a> {
         self,
         listener: &TcpListenerCap,
         deadline: Option<Deadline>,
-    ) -> Result<TcpConn, Errno> {
+    ) -> Result<TcpConn, OsError> {
         let is_virt = matches!(listener.raw_handle(), RawIoHandle::Virtual { .. });
         let raw_val = self.accept_raw(listener, deadline).await?;
         Ok(TcpConn::from_raw(decode_returned_handle(is_virt, raw_val)))
@@ -2862,7 +2913,7 @@ impl<'a> ShardCtx<'a> {
         self,
         listener: &TcpListenerCap,
         deadline: Option<Deadline>,
-    ) -> Result<u32, Errno> {
+    ) -> Result<u32, OsError> {
         let (res, _) = self
             .submit_io(
                 Submission::accept(listener, false),
@@ -2879,7 +2930,7 @@ impl<'a> ShardCtx<'a> {
         conn: &TcpConn,
         peer: SocketAddr,
         deadline: Option<Deadline>,
-    ) -> Result<(), Errno> {
+    ) -> Result<(), OsError> {
         let (res, _) = self
             .submit_io(Submission::connect(conn, peer), DmaResource::None, deadline)
             .await;
@@ -2892,7 +2943,7 @@ impl<'a> ShardCtx<'a> {
         conn: &TcpConn,
         how: ShutdownHow,
         deadline: Option<Deadline>,
-    ) -> Result<(), Errno> {
+    ) -> Result<(), OsError> {
         let (res, _) = self
             .submit_io(Submission::shutdown(conn, how), DmaResource::None, deadline)
             .await;
@@ -2906,7 +2957,7 @@ impl<'a> ShardCtx<'a> {
         peer: SocketAddr,
         buf: IoBuf<'a>,
         deadline: Option<Deadline>,
-    ) -> (Result<usize, Errno>, IoBuf<'a>) {
+    ) -> (Result<usize, OsError>, IoBuf<'a>) {
         #[allow(clippy::cast_possible_truncation)]
         let sub = Submission::send_to(sock, peer, buf.len() as u32, 0);
         let (res, dma) = self
@@ -2925,7 +2976,7 @@ impl<'a> ShardCtx<'a> {
         sock: &UdpSock,
         buf: IoBuf<'a>,
         deadline: Option<Deadline>,
-    ) -> (Result<usize, Errno>, IoBuf<'a>) {
+    ) -> (Result<usize, OsError>, IoBuf<'a>) {
         #[allow(clippy::cast_possible_truncation)]
         let sub = Submission::recv_from(sock, buf.capacity() as u32, 0);
         self.submit_read_buf(sub, buf, deadline).await
@@ -2939,15 +2990,15 @@ impl<'a> ShardCtx<'a> {
         sock: &UdpSock,
         mut buf: IoBuf<'a>,
         deadline: Option<Deadline>,
-    ) -> (Result<(usize, SocketAddr), Errno>, IoBuf<'a>) {
+    ) -> (Result<(usize, SocketAddr), OsError>, IoBuf<'a>) {
         let prefix = carbyne_net::SockAddrStorage::SIZE as usize;
         if buf.capacity() < prefix {
-            return (Err(Errno::EINVAL), buf);
+            return (Err(OsError::invalid_input()), buf);
         }
 
         buf.clear();
         if buf.resize_zeroed(prefix).is_err() {
-            return (Err(Errno::EINVAL), buf);
+            return (Err(OsError::invalid_input()), buf);
         }
 
         #[allow(clippy::cast_possible_truncation)]
@@ -2970,12 +3021,12 @@ impl<'a> ShardCtx<'a> {
 
         let Some(total) = prefix.checked_add(n) else {
             out_buf.clear();
-            return (Err(Errno::EIO), out_buf);
+            return (Err(OsError::io()), out_buf);
         };
 
         if total > out_buf.capacity() || out_buf.len() < total {
             out_buf.clear();
-            return (Err(Errno::EIO), out_buf);
+            return (Err(OsError::io()), out_buf);
         }
 
         let mut storage = carbyne_net::SockAddrStorage::zeroed();
@@ -2985,7 +3036,7 @@ impl<'a> ShardCtx<'a> {
 
         let Ok(peer) = storage.to_socket_addr(carbyne_net::SockAddrStorage::SIZE) else {
             out_buf.clear();
-            return (Err(Errno::EAFNOSUPPORT), out_buf);
+            return (Err(OsError::unsupported()), out_buf);
         };
 
         if n > 0 {
@@ -3000,7 +3051,7 @@ impl<'a> ShardCtx<'a> {
     pub(crate) fn try_take_io_completed(
         self,
         key: SlotKey,
-    ) -> Option<(Result<u32, Errno>, DmaResource<'a>)> {
+    ) -> Option<(Result<u32, OsError>, DmaResource<'a>)> {
         self.state.with_io(|table| table.take_completed(key))
     }
 
@@ -3008,7 +3059,7 @@ impl<'a> ShardCtx<'a> {
     pub(crate) fn cancel_staged_or_request_async_cancel(
         self,
         key: SlotKey,
-    ) -> Result<(Option<Result<u32, Errno>>, DmaResource<'a>), ()> {
+    ) -> Result<(Option<Result<u32, OsError>>, DmaResource<'a>), ()> {
         self.state.with_io(|table| {
             if table.slot_state(key) == InFlightSlotState::Submitted {
                 let _ = table.request_cancel_keep_waiter(key);
@@ -3054,7 +3105,7 @@ impl<'a> ShardCtx<'a> {
             return IoMultishot {
                 ctx: self,
                 op_key: None,
-                immediate_err: Some(Errno::EINVAL),
+                immediate_err: Some(OsError::invalid_input()),
                 io_opcode,
                 handle_id,
             };
@@ -3075,8 +3126,8 @@ impl<'a> ShardCtx<'a> {
                 ctx: self,
                 op_key: None,
                 immediate_err: Some(match kind {
-                    StageErrorKind::Full => Errno::EAGAIN,
-                    StageErrorKind::InvalidDma => Errno::EINVAL,
+                    StageErrorKind::Full => OsError::would_block(),
+                    StageErrorKind::InvalidDma => OsError::invalid_input(),
                 }),
                 io_opcode,
                 handle_id,
@@ -3088,7 +3139,7 @@ impl<'a> ShardCtx<'a> {
     pub(crate) fn pop_io_multishot_item(
         self,
         key: SlotKey,
-    ) -> Option<(Result<u32, Errno>, CompletionFlags)> {
+    ) -> Option<(Result<u32, OsError>, CompletionFlags)> {
         self.state.with_io(|table| table.pop_multishot_cqe(key))
     }
 }
@@ -4704,12 +4755,11 @@ impl Drop for ShardExecutor<'_> {
 }
 
 #[inline]
-#[allow(clippy::cast_possible_wrap)]
-const fn decode_returned_handle(is_virt: bool, raw_val: u32) -> RawIoHandle {
+fn decode_returned_handle(is_virt: bool, raw_val: u32) -> RawIoHandle {
     if is_virt {
         RawIoHandle::unpack_virtual_u32(raw_val)
     } else {
-        RawIoHandle::OsFd(Fd::from_raw(raw_val as i32))
+        decode_returned_os_fd(raw_val)
     }
 }
 

@@ -81,7 +81,7 @@
             ];
             buildInputs = darwinBuildInputs;
           } // pythonEnv);
-        } // pkgs.lib.optionalAttrs isLinux {
+
           crypto = pkgs.mkShell ({
             packages = [
               rustToolchain
@@ -89,22 +89,25 @@
               pkgs.uv
               pkgs.just
               pkgs.lld
-              pkgs.mold-unwrapped
-              pkgs.valgrind
-              pkgs.qemu-user
               pkgs.openssl
               pkgs.openssl.dev
               pkgs.go
+            ] ++ pkgs.lib.optionals isLinux [
+              pkgs.mold-unwrapped
+              pkgs.valgrind
+              pkgs.qemu-user
             ];
+            buildInputs = darwinBuildInputs;
 
             RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
             CARBYNE_CRYPTO_SHELL = "1";
             CARBYNE_OPENSSL_INCLUDE_DIR = "${pkgs.openssl.dev}/include";
             CARBYNE_OPENSSL_LIB_DIR = "${pkgs.openssl.out}/lib";
-            CARBYNE_ARM64_VALGRIND_DIR = "${pkgsArm64.valgrind}";
             GOTOOLCHAIN = "local";
+          } // pkgs.lib.optionalAttrs isLinux {
+            CARBYNE_ARM64_VALGRIND_DIR = "${pkgsArm64.valgrind}";
           } // pythonEnv);
-
+        } // pkgs.lib.optionalAttrs isLinux {
           providers = pkgs.mkShell ({
             packages = [
               rustToolchain

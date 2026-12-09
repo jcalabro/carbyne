@@ -92,6 +92,7 @@ impl<D: Digest> Hkdf<D> {
             return Ok(());
         }
 
+        let _dit = crate::dit::DitGuard::enter();
         let base_mac = Hmac::<D>::new(self.prk.as_ref());
         let mut prev = D::ZERO_OUTPUT;
         let mut has_prev = false;

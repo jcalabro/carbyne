@@ -22,10 +22,11 @@ use carbyne_sim::{
 #[cfg(not(miri))]
 use carbyne_sim::{
     FaultFilter, FaultShrinker, LinkState, RecordedFault, ScheduleExplorer, SimCliMode,
-    SimCliOptions, SimSmp, SwarmCampaignConfig, SwarmFailure, SwarmRunner, decode_statx_buffer,
-    parse_u64_dec_or_hex,
+    SimCliOptions, SimSmp, SwarmCampaignConfig, SwarmFailure, SwarmRunner, parse_u64_dec_or_hex,
 };
-use carbyne_sys::Errno;
+use carbyne_sys::ErrorKind;
+#[cfg(not(miri))]
+use carbyne_sys::OsError;
 #[cfg(not(miri))]
 use carbyne_time::Deadline;
 use carbyne_time::{Duration, Instant};
@@ -348,7 +349,7 @@ fn test_hard_power_cord_pull_crash_and_reboot() {
             {
                 let (res, b2) = ctx0.recv_some(&cli0, buf, None).await;
                 drop(b2);
-                if res == Err(Errno::ECONNRESET) {
+                if res.is_err_and(|e| e.kind() == ErrorKind::ConnectionReset) {
                     rst_ref.set(true);
                 }
             }
@@ -637,7 +638,7 @@ fn test_fault_shrinker_and_dfs_explorer() {
             let res = if cqe_wins_race {
                 Ok(0)
             } else {
-                Err(Errno::ECANCELED)
+                Err(OsError::from_sim(ErrorKind::Canceled))
             };
 
             let _ = exec.reap_completions(&[carbyne_io::Completion::for_key(
@@ -748,7 +749,7 @@ fn test_confinement_multishot_sendzc_and_cli() {
                 )
                 .await;
             buf = b1;
-            if esc1 == Err(Errno::EXDEV) {
+            if esc1.is_err_and(|e| e.kind() == ErrorKind::NotCapable) {
                 flags_ref.set(flags_ref.get() | 1);
             }
 
@@ -773,7 +774,9 @@ fn test_confinement_multishot_sendzc_and_cli() {
                 .open_file_at(&root0, b"escape_link", no_sym_how, None, buf, None)
                 .await;
             buf = b3;
-            if esc2 == Err(Errno::EXDEV) && esc3 == Err(Errno::ELOOP) {
+            if esc2.is_err_and(|e| e.kind() == ErrorKind::NotCapable)
+                && esc3.is_err_and(|e| e.kind() == ErrorKind::TooManySymlinks)
+            {
                 flags_ref.set(flags_ref.get() | 2);
             }
 
@@ -805,7 +808,9 @@ fn test_confinement_multishot_sendzc_and_cli() {
                 let _ = ctx0.close_raw(dfile.into_raw(), None).await;
             }
 
-            if let Ok(st_sub) = Submission::statx(&root0, b"direct.bin", 0x7FF, 0, &mut buf) {
+            if let Some(leaf) = carbyne_path::LeafName::from_cstr(c"direct.bin")
+                && let Ok(st_sub) = Submission::stat_at(&root0, leaf, &mut buf)
+            {
                 let (st_res, dma) = ctx0
                     .submit_io(st_sub, DmaResource::ReadBuf(buf), None)
                     .await;
@@ -815,8 +820,8 @@ fn test_confinement_multishot_sendzc_and_cli() {
 
                 buf = rb;
                 if st_res.is_ok()
-                    && let Some(stat) = decode_statx_buffer(buf.as_slice())
-                    && stat.is_regular
+                    && let Some(stat) = carbyne_io::FileStat::decode_wire(buf.as_slice())
+                    && stat.is_file()
                     && stat.size == 512
                 {
                     flags_ref.set(flags_ref.get() | 8);
@@ -1588,14 +1593,16 @@ fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
         carbyne_sys::exit(160);
     };
 
-    // Duplicate same-family bind must fail with EADDRINUSE, and dual-stack bind must conflict too.
+    // Duplicate same-family bind must fail with AddrInUse, and dual-stack bind must conflict too.
     check(
-        sim.bind_tcp_listener_v6(0, 8080) == Err(Errno::EADDRINUSE),
+        sim.bind_tcp_listener_v6(0, 8080)
+            .is_err_and(|e| e.kind() == ErrorKind::AddrInUse),
         161,
     );
 
     check(
-        sim.bind_tcp_listener(0, 8080) == Err(Errno::EADDRINUSE),
+        sim.bind_tcp_listener(0, 8080)
+            .is_err_and(|e| e.kind() == ErrorKind::AddrInUse),
         162,
     );
 
@@ -1646,29 +1653,38 @@ fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
 
     if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::new(0)) {
         let _ = sim.spawn_on(1, ShardId::new(0), async move {
-            // 1. AF_INET socket connecting to IPv6 address must fail with EAFNOSUPPORT.
-            if ctx1.connect(&cli_v4_bad, addr_v6, None).await == Err(Errno::EAFNOSUPPORT) {
+            // 1. AF_INET socket connecting to IPv6 address must fail with Unsupported.
+            if ctx1
+                .connect(&cli_v4_bad, addr_v6, None)
+                .await
+                .is_err_and(|e| e.kind() == ErrorKind::Unsupported)
+            {
                 done_ref.set(done_ref.get() | 2);
             }
 
             let _ = ctx1.close_raw(cli_v4_bad.into_raw(), None).await;
 
-            // 2. AF_INET UDP socket sending to IPv6 address -> EAFNOSUPPORT; >4096 B UDP datagram -> EMSGSIZE.
+            // 2. AF_INET UDP socket sending to IPv6 address -> Unsupported; >4096 B UDP datagram -> MessageTooLarge.
             if let Some(mut ubuf) = pool1.acquire_one() {
                 let _ = ubuf.put_slice(b"hi");
                 let (r_af, mut ubuf) = ctx1.send_to(&udp_v4, addr_v6, ubuf, None).await;
                 let _ = ubuf.resize_zeroed(4_097);
                 let (r_big, ubuf) = ctx1.send_to(&udp_v4, udp_srv_addr4, ubuf, None).await;
                 drop(ubuf);
-                if r_af == Err(Errno::EAFNOSUPPORT) && r_big == Err(Errno::EMSGSIZE) {
+                if r_af.is_err_and(|e| e.kind() == ErrorKind::Unsupported)
+                    && r_big.is_err_and(|e| e.kind() == ErrorKind::MessageTooLarge)
+                {
                     done_ref.set(done_ref.get() | 4);
                 }
             }
 
             let _ = ctx1.close_raw(udp_v4.into_raw(), None).await;
 
-            // 3. AF_INET6 socket connecting to IPv4 fails with EAFNOSUPPORT, then connecting to IPv6 succeeds!
-            if ctx1.connect(&cli_v6_ok, addr_v4, None).await == Err(Errno::EAFNOSUPPORT)
+            // 3. AF_INET6 socket connecting to IPv4 fails with Unsupported, then connecting to IPv6 succeeds!
+            if ctx1
+                .connect(&cli_v6_ok, addr_v4, None)
+                .await
+                .is_err_and(|e| e.kind() == ErrorKind::Unsupported)
                 && ctx1.connect(&cli_v6_ok, addr_v6, None).await.is_ok()
                 && let Some(mut tbuf) = pool1.acquire_one()
             {
@@ -1743,7 +1759,115 @@ fn test_sim_net_family_isolation_emsgsize_and_coalesce() {
     }
 }
 
-fn main(_args: carbyne_sys::ProcessArgs) -> i32 {
+fn run_timer_precision_probe(seed: Seed, precision: carbyne_runtime::TimerPrecision) -> (u64, u64) {
+    let mut backing = map_sim_memory(4 * 1024 * 1024).unwrap();
+    let mut arena = backing.arena();
+    let cfg = SimConfig::new(seed, 1, 1).with_timer_precision(precision);
+    let mut sim = SimEngine::new_in(&mut arena, cfg).unwrap();
+
+    let wake_ns = arena.alloc_val(Cell::new(0u64)).unwrap();
+    let wake_ref: &_ = wake_ns;
+    if let Some((ctx, _)) = sim.shard_handles(0, ShardId::new(0)) {
+        let _ = sim.spawn_on(0, ShardId::new(0), async move {
+            let start = ctx.now();
+            let _ = ctx.sleep(Duration::from_millis_saturating(5)).await;
+            wake_ref.set(ctx.now().as_nanos().saturating_sub(start.as_nanos()));
+        });
+    }
+
+    let _ = sim.run_until(Instant::from_nanos(100_000_000), 1024);
+    (wake_ns.get(), sim.digest())
+}
+
+fn test_timer_precision_coalesced() {
+    let seed = Seed::from_u64(0x7100_C0A1_E5CE);
+    let target_ns = Duration::from_millis_saturating(5).as_nanos();
+    let leeway = Duration::from_millis_saturating(12);
+
+    let (precise_dt, _) = run_timer_precision_probe(seed, carbyne_runtime::TimerPrecision::Precise);
+    check(precise_dt == target_ns, 174);
+
+    let (coal_dt_a, dig_a) =
+        run_timer_precision_probe(seed, carbyne_runtime::TimerPrecision::Coalesced { leeway });
+    let (coal_dt_b, dig_b) =
+        run_timer_precision_probe(seed, carbyne_runtime::TimerPrecision::Coalesced { leeway });
+
+    check(coal_dt_a == coal_dt_b && dig_a == dig_b, 175);
+    check(
+        coal_dt_a >= target_ns && coal_dt_a <= target_ns + leeway.as_nanos(),
+        176,
+    );
+    check(coal_dt_a > target_ns, 177);
+}
+
+#[cfg(not(miri))]
+fn test_parallel_swarm_campaign(page_size: usize) {
+    let mut cfg = SwarmCampaignConfig::new(Seed::from_u64(0x9A7A_11E1), 16);
+    cfg.arena_bytes = 6 * 1024 * 1024;
+    let workload = |arena: &mut carbyne_alloc::Arena<'_>,
+                    seed: Seed,
+                    profile: SwarmProfile,
+                    filter: Option<FaultFilter<'_>>|
+     -> Result<carbyne_sim::SingleSeedRun, SwarmFailure> {
+        let mut scfg = SimConfig::new(seed, 2, 1);
+        scfg.profile = profile;
+        let Ok(mut sim) = SimEngine::new_in(arena, scfg) else {
+            return Err(SwarmFailure::SafetyViolation { seed, code: 1 });
+        };
+        sim.set_fault_filter(filter);
+        if let Ok(root) = sim.open_node_root_dir(0)
+            && let Some((ctx, pool)) = sim.shard_handles(0, ShardId::new(0))
+        {
+            let _ = sim.spawn_on(0, ShardId::new(0), async move {
+                let Some(buf) = pool.acquire_one() else {
+                    return;
+                };
+                let (f_res, mut buf) = ctx
+                    .open_file_at(
+                        &root,
+                        b"par.wal",
+                        OpenHow::create_read_write(FileMode::PRIVATE_FILE),
+                        None,
+                        buf,
+                        None,
+                    )
+                    .await;
+                if let Ok(f) = f_res {
+                    let _ = buf.resize_zeroed(512);
+                    let (_, b2) = ctx.write_at(&f, 0, buf, None).await;
+                    buf = b2;
+                    let _ = ctx.fsync(&f, false, None).await;
+                    let _ = ctx.close_raw(f.into_raw(), None).await;
+                }
+                drop(buf);
+                let _ = ctx.close_raw(root.into_raw(), None).await;
+            });
+        }
+        let _ = sim.run_until(Instant::from_nanos(20_000_000), 1024);
+        let mut wm = sim.watermarks();
+        wm.committed_ops = wm.committed_ops.saturating_add(1);
+        Ok(carbyne_sim::SingleSeedRun {
+            digest: sim.digest(),
+            trace_digest: sim.trace_digest(),
+            watermarks: wm,
+        })
+    };
+
+    let Ok(seq) = SwarmRunner::run_campaign(cfg, workload) else {
+        carbyne_sys::exit(178);
+    };
+    let Ok(par) = SwarmRunner::run_campaign_parallel(cfg, 4, page_size, workload) else {
+        carbyne_sys::exit(179);
+    };
+    check(seq.seeds_run == 16 && par.seeds_run == 16, 180);
+    check(seq.campaign_digest == par.campaign_digest, 181);
+}
+
+fn main(args: carbyne_sys::ProcessArgs) -> i32 {
+    let _ = args;
+    test_timer_precision_coalesced();
+    #[cfg(not(miri))]
+    test_parallel_swarm_campaign(args.page_size());
     test_inductive_event_wheel_oracle();
     #[cfg(not(miri))]
     test_triple_determinism_and_aslr_canary();

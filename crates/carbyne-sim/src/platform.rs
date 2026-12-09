@@ -12,7 +12,7 @@ use crate::swarm::{
     SingleSeedRun, SwarmCampaignConfig, SwarmFailure, SwarmProgressReporter, SwarmSummary,
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 #[repr(align(128))]
 struct WorkerLiveStats {
     seeds_done: core::sync::atomic::AtomicU32,
@@ -25,7 +25,7 @@ struct WorkerLiveStats {
     node_crashes: core::sync::atomic::AtomicU64,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 impl WorkerLiveStats {
     const fn new() -> Self {
         Self {
@@ -41,7 +41,7 @@ impl WorkerLiveStats {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run_campaign_parallel_with_progress<F, C>(
     cfg: SwarmCampaignConfig,
@@ -396,7 +396,7 @@ where
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 pub(crate) fn run_campaign_parallel_with_progress<F, C>(
     cfg: SwarmCampaignConfig,
     _threads: u16,

@@ -259,6 +259,7 @@ pub enum TlsError {
     HandshakeNotComplete,
     Closed,
     BufferFull,
+    UnsupportedSystemTrust,
     Internal,
 }
 
@@ -273,6 +274,9 @@ impl fmt::Display for TlsError {
             Self::HandshakeNotComplete => f.write_str("TLS handshake is not complete"),
             Self::Closed => f.write_str("TLS connection is closed"),
             Self::BufferFull => f.write_str("TLS connection buffer is full"),
+            Self::UnsupportedSystemTrust => {
+                f.write_str("system trust policy is unsupported in this configuration")
+            }
             Self::Internal => f.write_str("internal TLS state error"),
         }
     }
@@ -513,12 +517,22 @@ pub struct ClientHelloInfo<'a> {
 pub type CertResolverFn<'a> =
     fn(&ClientHelloInfo<'_>) -> Result<&'a TlsIdentity<'a>, AlertDescription>;
 
+/// Explicit certificate trust verification policy for [`ClientConfig`] (no hidden default).
+#[derive(Debug, Clone, Copy)]
+pub enum TrustPolicy<'a> {
+    /// Zero-allocation verification against an explicit caller-provided [`TrustStore`].
+    Custom(&'a TrustStore<'a>),
+    /// Verify against OS system trust anchors (`SecTrustEvaluateWithError` on Apple platforms in
+    /// Milestone 3; caller-loaded system roots on Linux).
+    System,
+}
+
 /// Correct-by-construction TLS 1.3 client configuration.
 ///
-/// Always requires a [`TrustStore`] so certificate verification can never be silently omitted.
+/// Always requires an explicit [`TrustPolicy`] so certificate verification can never be silently omitted.
 #[derive(Debug, Clone)]
 pub struct ClientConfig<'a> {
-    pub trust_store: &'a TrustStore<'a>,
+    pub trust_policy: TrustPolicy<'a>,
     pub kex: KeyExchangePolicy,
     pub ciphers: CipherPolicy,
     pub sig_algs: &'a [SignatureScheme],
@@ -535,9 +549,9 @@ pub struct ClientConfig<'a> {
 
 impl<'a> ClientConfig<'a> {
     #[must_use]
-    pub const fn new(trust_store: &'a TrustStore<'a>) -> Self {
+    pub const fn new(trust_policy: TrustPolicy<'a>) -> Self {
         Self {
-            trust_store,
+            trust_policy,
             kex: KeyExchangePolicy::PqFirst,
             ciphers: CipherPolicy::Default,
             sig_algs: &SignatureScheme::HANDSHAKE_DEFAULTS,
@@ -555,9 +569,9 @@ impl<'a> ClientConfig<'a> {
 
     /// Creates a strict CNSA 2.0 configuration (`MLKEM1024` + `TLS_AES_256_GCM_SHA384`).
     #[must_use]
-    pub const fn cnsa20(trust_store: &'a TrustStore<'a>) -> Self {
+    pub const fn cnsa20(trust_policy: TrustPolicy<'a>) -> Self {
         Self {
-            trust_store,
+            trust_policy,
             kex: KeyExchangePolicy::Cnsa20,
             ciphers: CipherPolicy::Aes256Only,
             sig_algs: &SignatureScheme::HANDSHAKE_DEFAULTS,
@@ -4332,9 +4346,17 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             RevocationPolicy::OptionalStaple | RevocationPolicy::RequireValidOcspStaple => None,
         };
 
+        let trust_store = match cfg.trust_policy {
+            TrustPolicy::Custom(store) => store,
+            TrustPolicy::System => {
+                let _ = self.queue_fatal_alert_hs(hs, AlertDescription::InternalError);
+                return Err(TlsError::UnsupportedSystemTrust);
+            }
+        };
+
         let (pk, leaf_issuer) = match verify_cert_chain_full_with::<C>(
             chain.as_slice(),
-            cfg.trust_store,
+            trust_store,
             now,
             VerifyPurpose::ServerAuth(server_name),
             crl_opt,

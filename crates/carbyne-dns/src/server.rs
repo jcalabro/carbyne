@@ -13,7 +13,7 @@ use carbyne_net::{
     encode_dns_tcp_frame,
 };
 use carbyne_runtime::ShardCtx;
-use carbyne_sys::Errno;
+use carbyne_sys::OsError;
 use carbyne_time::Deadline;
 
 /// Single static DNS zone record stored inline.
@@ -270,9 +270,9 @@ impl<const MAX_RECORDS: usize> StaticDnsZone<MAX_RECORDS> {
         sock: &UdpSock,
         pool: &'a IoPool<'a>,
         deadline: Option<Deadline>,
-    ) -> Result<bool, Errno> {
+    ) -> Result<bool, OsError> {
         let Some(rx_buf) = pool.acquire_one() else {
-            return Err(Errno::ENOBUFS);
+            return Err(OsError::out_of_memory());
         };
 
         let (res, rx_buf) = ctx.recv_from_peer(sock, rx_buf, deadline).await;
@@ -286,7 +286,7 @@ impl<const MAX_RECORDS: usize> StaticDnsZone<MAX_RECORDS> {
 
         let Some(mut tx_buf) = pool.acquire_one() else {
             drop(rx_buf);
-            return Err(Errno::ENOBUFS);
+            return Err(OsError::out_of_memory());
         };
 
         let answered =
@@ -308,9 +308,9 @@ impl<const MAX_RECORDS: usize> StaticDnsZone<MAX_RECORDS> {
         conn: &TcpConn,
         pool: &'a IoPool<'a>,
         deadline: Option<Deadline>,
-    ) -> Result<bool, Errno> {
+    ) -> Result<bool, OsError> {
         let Some(raw_rx) = pool.acquire_one() else {
-            return Err(Errno::ENOBUFS);
+            return Err(OsError::out_of_memory());
         };
 
         let mut stream = StreamBuf::new(raw_rx);
@@ -318,7 +318,7 @@ impl<const MAX_RECORDS: usize> StaticDnsZone<MAX_RECORDS> {
             match decode_dns_tcp_frame(stream.readable()) {
                 Ok(Some((frame, _consumed))) => {
                     let Some(mut tx_buf) = pool.acquire_one() else {
-                        return Err(Errno::ENOBUFS);
+                        return Err(OsError::out_of_memory());
                     };
 
                     let answered = self.build_tcp_reply_into_iobuf(frame, &mut tx_buf);
@@ -326,7 +326,7 @@ impl<const MAX_RECORDS: usize> StaticDnsZone<MAX_RECORDS> {
                         let (sres, tx_ret) = ctx.send_all(conn, tx_buf, deadline).await;
                         drop(tx_ret);
                         if let Err(err) = sres {
-                            return Err(err.errno);
+                            return Err(err.err);
                         }
                     }
 
@@ -338,7 +338,7 @@ impl<const MAX_RECORDS: usize> StaticDnsZone<MAX_RECORDS> {
                         return Ok(false);
                     }
                 }
-                Err(_) => return Err(Errno::EPROTO),
+                Err(_) => return Err(OsError::protocol()),
             }
         }
     }

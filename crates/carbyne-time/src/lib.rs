@@ -25,6 +25,7 @@ mod instant;
 #[forbid(unsafe_code)]
 mod wheel;
 
+pub use carbyne_sys::os::time::ClockId;
 pub use civil::{
     Date, DateTime, HlcTimestamp, HybridLogicalClock, TimeOfDay, TimeParseError, UtcOffset,
     Weekday, format_http_date, format_http_date_into, parse_http_date, parse_http_date_with_pivot,

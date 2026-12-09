@@ -5,10 +5,10 @@ use core::task::Waker;
 
 use carbyne_alloc::{Align, AllocError, Arena, Zeroable};
 use carbyne_collections::{CapError, RingBuf, SlotKey, SlotMap};
-use carbyne_sys::Errno;
+use carbyne_sys::{ErrorKind, OsError};
 
 use super::buf::{ForeignIoBuf, IoBuf, IoSlice, IoSliceMut, RawIoLease};
-use super::op::{Completion, CompletionFlags, OpCode, OpDescriptor, Submission};
+use super::op::{Completion, CompletionFlags, OpCode, OpDescriptor, STAT_PATH_OFFSET, Submission};
 
 const STATE_MASK: u8 = 0b0000_0111;
 const STATE_STAGED: u8 = 1;
@@ -24,27 +24,34 @@ const FLAG_GOT_NOTIF: u8 = 1 << 7;
 
 #[inline]
 #[allow(clippy::cast_possible_wrap)]
-const fn encode_res(res: Result<u32, Errno>) -> i32 {
+fn store_slot_result(
+    raw_res: &mut i32,
+    slot_errors: &mut [OsError],
+    idx: usize,
+    res: Result<u32, OsError>,
+) {
     match res {
-        Ok(n) => n as i32,
-        Err(err) => -(err.as_raw() as i32),
+        Ok(n) => {
+            *raw_res = n as i32;
+        }
+        Err(err) => {
+            *raw_res = -1;
+            if let Some(e_slot) = slot_errors.get_mut(idx) {
+                *e_slot = err;
+            }
+        }
     }
 }
 
 #[inline]
-#[allow(clippy::cast_possible_truncation)]
-const fn decode_res(raw: i32) -> Result<u32, Errno> {
-    if raw >= 0 {
-        Ok(raw.cast_unsigned())
+fn load_slot_result(raw_res: i32, slot_errors: &[OsError], idx: usize) -> Result<u32, OsError> {
+    if raw_res >= 0 {
+        Ok(raw_res.cast_unsigned())
     } else {
-        let neg = raw.wrapping_neg().cast_unsigned();
-        let code = if neg > u16::MAX as u32 {
-            u16::MAX
-        } else {
-            neg as u16
-        };
-
-        Err(Errno::from_raw(code))
+        Err(slot_errors
+            .get(idx)
+            .copied()
+            .unwrap_or_else(OsError::invalid_input))
     }
 }
 
@@ -353,7 +360,7 @@ fn validate_submission_dma(sub: &Submission, dma: &DmaResource<'_>) -> bool {
         | OpDescriptor::RecvFrom { len, .. } => {
             dma.writable_len().is_some_and(|cap| (len as usize) <= cap)
         }
-        OpDescriptor::Statx {
+        OpDescriptor::StatAt {
             path_offset,
             path_len,
             ..
@@ -365,9 +372,12 @@ fn validate_submission_dma(sub: &Submission, dma: &DmaResource<'_>) -> bool {
                 return false;
             };
 
-            let req = end.max(super::op::STATX_PATH_OFFSET);
+            let req = end.max(STAT_PATH_OFFSET);
             dma.writable_len().is_some_and(|cap| req <= cap)
         }
+        OpDescriptor::Fstat { .. } => dma
+            .writable_len()
+            .is_some_and(|cap| STAT_PATH_OFFSET <= cap),
         OpDescriptor::WriteAt { len, .. }
         | OpDescriptor::Send { len, .. }
         | OpDescriptor::SendTo { len, .. } => dma
@@ -378,7 +388,7 @@ fn validate_submission_dma(sub: &Submission, dma: &DmaResource<'_>) -> bool {
         | OpDescriptor::MkdirAt { path_len, .. } => dma
             .readable_len()
             .is_some_and(|avail| (path_len as usize).saturating_add(1) <= avail),
-        OpDescriptor::RenameAt2 {
+        OpDescriptor::RenameAt {
             old_len,
             new_offset,
             new_len,
@@ -404,7 +414,6 @@ fn validate_submission_dma(sub: &Submission, dma: &DmaResource<'_>) -> bool {
         | OpDescriptor::Close { .. }
         | OpDescriptor::Connect { .. }
         | OpDescriptor::Shutdown { .. }
-        | OpDescriptor::MsgRing { .. }
         | OpDescriptor::AsyncCancel { .. }
         | OpDescriptor::PollAdd { .. } => dma.is_none(),
     }
@@ -626,7 +635,7 @@ pub enum CompletionDisposition {
     /// Intermediate `F_MORE` item on a multishot operation; wakes waiter while keeping slot `Submitted`.
     MultishotItem {
         key: SlotKey,
-        result: Result<u32, Errno>,
+        result: Result<u32, OsError>,
         flags: CompletionFlags,
         waiter_task: Option<SlotKey>,
     },
@@ -669,21 +678,18 @@ const AUX_CANCEL_QUEUED: u8 = 1 << 2;
 const AUX_OPENS_HANDLE: u8 = 1 << 3;
 const AUX_DIRECT_SLOT: u8 = 1 << 4;
 const AUX_IS_ACCEPT: u8 = 1 << 5;
-const AUX_IS_STATX: u8 = 1 << 6;
+const AUX_IS_STAT: u8 = 1 << 6;
 const AUX_IS_RECV_FROM: u8 = 1 << 7;
 const MS_NONE_U32: u32 = u32::MAX;
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct MsNode {
-    raw_res: i32,
+    result: Result<u32, OsError>,
     raw_flags: u32,
     next: u32,
 }
 
-// SAFETY: All fields of `MsNode` are primitive integers.
-#[allow(unsafe_code)]
-unsafe impl Zeroable for MsNode {}
+const _: () = assert!(size_of::<MsNode>() == 16);
 
 /// 16-byte `Copy` Struct-of-Arrays hot entry inside `SlotMap` (`4` entries per 64B cache line).
 #[repr(C)]
@@ -736,8 +742,8 @@ impl HotSlot {
                         aux |= AUX_DIRECT_SLOT;
                     }
                 }
-                OpDescriptor::Statx { .. } => {
-                    aux |= AUX_IS_STATX;
+                OpDescriptor::StatAt { .. } | OpDescriptor::Fstat { .. } => {
+                    aux |= AUX_IS_STAT;
                 }
                 OpDescriptor::RecvFrom {
                     with_peer: true, ..
@@ -773,6 +779,7 @@ impl HotSlot {
 /// machine (`Staged -> Submitted -> Completed | Zombie`).
 pub struct InFlightTable<'a, 'pool> {
     slots: SlotMap<'a, HotSlot>,
+    slot_errors: &'a mut [OsError],
     dmas: &'a mut [Option<RawIoLease<'pool>>],
     slice_windows: &'a mut [(u32, u32)],
     submissions: &'a mut [Submission],
@@ -862,9 +869,9 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
     }
 
     /// Safely reclaims all slots when zero kernel DMA operations (`Submitted` / `Zombie`) are in flight.
-    pub fn reclaim_non_inflight(&mut self) -> Result<(), Errno> {
+    pub fn reclaim_non_inflight(&mut self) -> Result<(), OsError> {
         if self.submitted_count != 0 || self.zombie_count != 0 {
-            return Err(Errno::EBUSY);
+            return Err(OsError::from_carbyne(ErrorKind::Busy));
         }
 
         self.clear_and_reclaim_all();
@@ -882,6 +889,9 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
                 .ok_or(AllocError::LayoutOverflow)?
         };
 
+        let err_bytes = cap
+            .checked_mul(size_of::<OsError>())
+            .ok_or(AllocError::LayoutOverflow)?;
         let dma_bytes = cap
             .checked_mul(size_of::<RawIoLease<'pool>>())
             .ok_or(AllocError::LayoutOverflow)?;
@@ -908,6 +918,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             let mut probe = arena.checkpoint();
             let _ = SlotMap::<HotSlot>::new_in(&mut probe, capacity)?;
             probe.ensure_chunks_fit(&[
+                (err_bytes, Align::of::<OsError>()),
                 (dma_bytes, Align::of::<RawIoLease<'pool>>()),
                 (win_bytes, Align::of::<(u32, u32)>()),
                 (sub_bytes, Align::of::<Submission>()),
@@ -927,6 +938,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         }
 
         let slots = SlotMap::new_in(arena, capacity)?;
+        let slot_errors = arena.alloc_with(cap, |_| OsError::invalid_input())?;
         let dmas = arena.alloc_with(cap, |_| None)?;
         let slice_windows = arena.alloc_with(cap, |_| (0u32, 0u32))?;
         let submissions = arena.alloc_with(cap, |_| Submission::nop())?;
@@ -934,13 +946,18 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         let staged_queue = RingBuf::new_in(arena, ring_cap)?;
         let cancel_queue = RingBuf::new_in(arena, ring_cap)?;
         let orphaned_opens = RingBuf::new_in(arena, ring_cap)?;
-        let ms_nodes = arena.alloc_zeroed::<MsNode>(ring_cap)?;
+        let ms_nodes = arena.alloc_with(ring_cap, |_| MsNode {
+            result: Ok(0),
+            raw_flags: 0,
+            next: MS_NONE_U32,
+        })?;
         let ms_heads = arena.alloc_with(cap, |_| MS_NONE_U32)?;
         let ms_tails = arena.alloc_with(cap, |_| MS_NONE_U32)?;
         let debug_meta = arena.alloc_zeroed::<InFlightOpMeta>(cap)?;
 
         Ok(Self {
             slots,
+            slot_errors,
             dmas,
             slice_windows,
             submissions,
@@ -1741,7 +1758,12 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
     }
 
     #[allow(clippy::cast_possible_truncation)]
-    fn push_multishot_item(&mut self, idx: usize, res: Result<u32, Errno>, flags: CompletionFlags) {
+    fn push_multishot_item(
+        &mut self,
+        idx: usize,
+        res: Result<u32, OsError>,
+        flags: CompletionFlags,
+    ) {
         let node_idx = if self.ms_free_head != MS_NONE_U32 {
             let n_idx = self.ms_free_head;
             if let Some(node) = self.ms_nodes.get(n_idx as usize) {
@@ -1761,7 +1783,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
 
         if let Some(node) = self.ms_nodes.get_mut(node_idx as usize) {
             *node = MsNode {
-                raw_res: encode_res(res),
+                result: res,
                 raw_flags: flags.bits(),
                 next: MS_NONE_U32,
             };
@@ -1787,7 +1809,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
     pub fn pop_multishot_cqe(
         &mut self,
         key: SlotKey,
-    ) -> Option<(Result<u32, Errno>, CompletionFlags)> {
+    ) -> Option<(Result<u32, OsError>, CompletionFlags)> {
         if !self.slots.contains_key(key) {
             return None;
         }
@@ -1815,16 +1837,14 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
 
         self.ms_free_head = head;
         self.ms_in_use = self.ms_in_use.saturating_sub(1);
-        Some((
-            decode_res(node.raw_res),
-            CompletionFlags::from_raw(node.raw_flags),
-        ))
+        Some((node.result, CompletionFlags::from_raw(node.raw_flags)))
     }
 
     #[inline]
-    #[allow(clippy::cast_sign_loss)]
-    fn record_orphan_if_opened(&mut self, aux: u8, raw_res: i32) {
-        if (aux & AUX_OPENS_HANDLE) != 0 && raw_res >= 0 {
+    fn record_orphan_if_opened(&mut self, aux: u8, opened_val: Option<u32>) {
+        if (aux & AUX_OPENS_HANDLE) != 0
+            && let Some(raw_val) = opened_val
+        {
             let opcode = if (aux & AUX_IS_ACCEPT) != 0 {
                 OpCode::Accept
             } else {
@@ -1834,7 +1854,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             let _ = self.orphaned_opens.try_push(OrphanedOpen {
                 opcode,
                 allocate_direct_slot: (aux & AUX_DIRECT_SLOT) != 0,
-                raw_val: raw_res as u32,
+                raw_val,
             });
         }
     }
@@ -1854,11 +1874,11 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         }
 
         while cur != MS_NONE_U32 {
-            let (raw_res, next) = self
+            let (opened_val, next) = self
                 .ms_nodes
                 .get(cur as usize)
-                .map_or((-1, MS_NONE_U32), |n| (n.raw_res, n.next));
-            self.record_orphan_if_opened(aux, raw_res);
+                .map_or((None, MS_NONE_U32), |n| (n.result.ok(), n.next));
+            self.record_orphan_if_opened(aux, opened_val);
             if let Some(recycled) = self.ms_nodes.get_mut(cur as usize) {
                 recycled.next = self.ms_free_head;
             }
@@ -1914,8 +1934,8 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         }
 
         let aux = slot.aux_flags;
-        let bytes = if (aux & AUX_IS_STATX) != 0 {
-            crate::STATX_PATH_OFFSET
+        let bytes = if (aux & AUX_IS_STAT) != 0 {
+            STAT_PATH_OFFSET
         } else if (aux & AUX_IS_RECV_FROM) != 0 {
             (carbyne_net::SockAddrStorage::SIZE as usize).saturating_add(raw_n as usize)
         } else {
@@ -1945,9 +1965,10 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             return (CompletionDisposition::IgnoredInternalOrStale, None);
         };
 
+        let idx = key.index() as usize;
         let sf = slot.state_flags;
         if sf == STATE_SUBMITTED {
-            slot.raw_res = encode_res(cqe.result);
+            store_slot_result(&mut slot.raw_res, self.slot_errors, idx, cqe.result);
             slot.state_flags = STATE_COMPLETED;
             let waiter_task = slot.waiter_task.take();
             let had_ext = slot.has_ext_waker();
@@ -1956,7 +1977,6 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             self.submitted_count = self.submitted_count.wrapping_sub(1);
             self.completed_count = self.completed_count.wrapping_add(1);
 
-            let idx = key.index() as usize;
             if self.track_debug_meta
                 && let Some(meta) = self.debug_meta.get_mut(idx)
             {
@@ -2013,7 +2033,12 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
 
             if let Some(slot) = self.slots.get_mut(key) {
                 if slot.state_flags == STATE_SUBMITTED && !slot.has_ext_waker() {
-                    slot.raw_res = encode_res(cqe.result);
+                    store_slot_result(
+                        &mut slot.raw_res,
+                        self.slot_errors,
+                        key.index() as usize,
+                        cqe.result,
+                    );
                     slot.state_flags = STATE_COMPLETED;
                     let waiter_task = slot.waiter_task.take();
                     fast_done = fast_done.wrapping_add(1);
@@ -2060,7 +2085,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
     #[inline]
     pub fn reap_cqe_buf_batch<F>(&mut self, cqes: &[Completion], mut on_reaped: F) -> usize
     where
-        F: FnMut(usize, SlotKey, Result<u32, Errno>, Option<IoBuf<'pool>>, Option<SlotKey>),
+        F: FnMut(usize, SlotKey, Result<u32, OsError>, Option<IoBuf<'pool>>, Option<SlotKey>),
     {
         if self.track_debug_meta {
             return self.reap_cqe_fallback_slice(0, cqes, on_reaped);
@@ -2111,7 +2136,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         mut on_reaped: F,
     ) -> usize
     where
-        F: FnMut(usize, SlotKey, Result<u32, Errno>, Option<IoBuf<'pool>>, Option<SlotKey>),
+        F: FnMut(usize, SlotKey, Result<u32, OsError>, Option<IoBuf<'pool>>, Option<SlotKey>),
     {
         let mut count = 0usize;
         for (off, &cqe) in rest.iter().enumerate() {
@@ -2157,7 +2182,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
                             return (CompletionDisposition::PendingMoreCqes, None);
                         }
                     } else {
-                        slot.raw_res = encode_res(cqe.result);
+                        store_slot_result(&mut slot.raw_res, self.slot_errors, idx, cqe.result);
                         let mut next_sf = sf | FLAG_GOT_PRIMARY;
                         if cqe.flags.has_more() {
                             next_sf |= FLAG_EXPECT_NOTIF;
@@ -2214,7 +2239,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
                     );
                 }
 
-                slot.raw_res = encode_res(cqe.result);
+                store_slot_result(&mut slot.raw_res, self.slot_errors, idx, cqe.result);
                 slot.state_flags = (sf & !STATE_MASK) | STATE_COMPLETED;
                 let waiter_task = slot.waiter_task.take();
                 let had_ext = slot.has_ext_waker();
@@ -2339,7 +2364,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
     pub fn take_completed(
         &mut self,
         key: SlotKey,
-    ) -> Option<(Result<u32, Errno>, DmaResource<'pool>)> {
+    ) -> Option<(Result<u32, OsError>, DmaResource<'pool>)> {
         let slot = self.slots.get_mut(key)?;
         if (slot.state_flags & STATE_MASK) != STATE_COMPLETED {
             return None;
@@ -2357,8 +2382,9 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
 
         let _ = self.slots.remove(key);
         self.drain_multishot_list(idx, 0);
+        let res = load_slot_result(raw_res, self.slot_errors, idx);
         let dma = self.take_dma_raw(idx, dma_tag);
-        Some((decode_res(raw_res), dma))
+        Some((res, dma))
     }
 
     /// Single-pass batch harvest of completed `keys`, retiring `SlotMap` entries and reconstructing
@@ -2366,8 +2392,9 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
     #[inline]
     pub fn take_completed_batch<F>(&mut self, keys: &[SlotKey], mut on_item: F) -> usize
     where
-        F: FnMut(usize, Result<u32, Errno>, DmaResource<'pool>),
+        F: FnMut(usize, Result<u32, OsError>, DmaResource<'pool>),
     {
+        let slot_errors = &*self.slot_errors;
         let dmas = &mut *self.dmas;
         let wins = &*self.slice_windows;
         let debug_meta = &mut *self.debug_meta;
@@ -2378,7 +2405,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             |slot| (slot.state_flags & STATE_MASK) == STATE_COMPLETED,
             |i, key, slot| {
                 let idx = key.index() as usize;
-                let res = decode_res(slot.raw_res);
+                let res = load_slot_result(slot.raw_res, slot_errors, idx);
                 let dma_tag = slot.dma_tag;
 
                 let dma = if dma_tag != DMA_TAG_NONE
@@ -2420,8 +2447,9 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         &mut self,
         keys: &[SlotKey],
         bufs_out: &mut [Option<IoBuf<'pool>>],
-        results_out: &mut [Result<u32, Errno>],
+        results_out: &mut [Result<u32, OsError>],
     ) -> usize {
+        let slot_errors = &*self.slot_errors;
         let dmas = &mut *self.dmas;
         let debug_meta = &mut *self.debug_meta;
         let track_meta = self.track_debug_meta;
@@ -2431,7 +2459,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             |slot| (slot.state_flags & STATE_MASK) == STATE_COMPLETED,
             |i, key, slot| {
                 let idx = key.index() as usize;
-                let res = decode_res(slot.raw_res);
+                let res = load_slot_result(slot.raw_res, slot_errors, idx);
                 if let Some(r_dst) = results_out.get_mut(i) {
                     *r_dst = res;
                 }
@@ -2469,7 +2497,7 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
     pub fn cancel_and_try_reclaim(
         &mut self,
         key: SlotKey,
-    ) -> Result<(Option<Result<u32, Errno>>, DmaResource<'pool>), CancelAction> {
+    ) -> Result<(Option<Result<u32, OsError>>, DmaResource<'pool>), CancelAction> {
         let Some(slot_mut) = self.slots.get_mut(key) else {
             return Err(CancelAction::NotFound);
         };
@@ -2500,13 +2528,12 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
 
             let _ = self.slots.remove(key);
             self.drain_multishot_list(idx, 0);
-            let dma = self.take_dma_raw(idx, dma_tag);
-
             let opt_res = if st == STATE_COMPLETED {
-                Some(decode_res(raw_res))
+                Some(load_slot_result(raw_res, self.slot_errors, idx))
             } else {
                 None
             };
+            let dma = self.take_dma_raw(idx, dma_tag);
 
             return Ok((opt_res, dma));
         }
@@ -2588,7 +2615,12 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
                 }
 
                 let _ = self.slots.remove(key);
-                self.record_orphan_if_opened(aux, raw_res);
+                let opened = if raw_res >= 0 {
+                    Some(raw_res.cast_unsigned())
+                } else {
+                    None
+                };
+                self.record_orphan_if_opened(aux, opened);
                 self.drain_multishot_list(idx, aux);
                 let _ = self.take_dma_raw(idx, dma_tag);
                 CancelAction::ReclaimedCompleted
@@ -2675,14 +2707,14 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             | OpDescriptor::SendTo { len, .. }
             | OpDescriptor::RecvFrom { len, .. } => (0, len),
             OpDescriptor::AsyncCancel { target_key } => (target_key.to_u64(), 0),
-            OpDescriptor::MsgRing { user_data, .. } => (user_data, 0),
-            OpDescriptor::PollAdd { events, .. } => (u64::from(events), 0),
+            OpDescriptor::PollAdd { interest, .. } => (u64::from(interest.bits()), 0),
             OpDescriptor::Nop
             | OpDescriptor::Fsync { .. }
             | OpDescriptor::OpenAt2 { .. }
-            | OpDescriptor::Statx { .. }
+            | OpDescriptor::StatAt { .. }
+            | OpDescriptor::Fstat { .. }
             | OpDescriptor::UnlinkAt { .. }
-            | OpDescriptor::RenameAt2 { .. }
+            | OpDescriptor::RenameAt { .. }
             | OpDescriptor::MkdirAt { .. }
             | OpDescriptor::Close { .. }
             | OpDescriptor::Accept { .. }

@@ -1,7 +1,9 @@
 #![no_std]
 #![no_main]
 
-use carbyne_sys::{AuxKey, ProcessArgs, SyntheticAux, SyntheticStackFrame};
+#[cfg(target_os = "linux")]
+use carbyne_sys::os::linux::{AuxKey, SyntheticAux, SyntheticStackFrame};
+use carbyne_sys::{CodeSpace, ErrorKind, OsError, ProcessArgs};
 use core::ffi::CStr;
 
 carbyne_sys::entry!(main);
@@ -63,18 +65,30 @@ fn verify_live_args(proc_args: ProcessArgs) -> Result<(), i32> {
 
     let page_sz = proc_args.page_size();
     check(page_sz >= 4096 && page_sz.is_power_of_two(), 21)?;
+    check(page_sz == carbyne_sys::os::mem::page_size(), 21)?;
 
-    if let Some(rnd) = proc_args.random_bytes() {
+    let start = proc_args.start_info();
+    check(start.page_size() == page_sz, 21)?;
+
+    if let Some(rnd) = start.startup_random() {
         check(rnd.len() == 16, 22)?;
     }
 
-    if let Some(exec_path) = proc_args.executable_path() {
+    if let Some(exec_path) = start.executable_path() {
         check(!exec_path.is_empty(), 23)?;
+    }
+
+    #[cfg(target_vendor = "apple")]
+    {
+        let mut apple = carbyne_sys::os::darwin::apple_strings(&start);
+        let first = apple.next().ok_or(24)?;
+        check(!first.is_empty(), 25)?;
     }
 
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn verify_edge_case_frames() -> Result<(), i32> {
     // 1. Null and misaligned initial stack pointers return empty `ProcessArgs` safely.
     let null_args = SyntheticStackFrame::<0>::parse_null();
@@ -128,7 +142,7 @@ fn verify_edge_case_frames() -> Result<(), i32> {
 
     check(az.page_size() == 16384, 45)?;
     check(az.is_secure(), 46)?;
-    check(az.random_bytes().is_none(), 47)?;
+    check(az.startup_random().is_none(), 47)?;
 
     // 3. Malformed loader frames: inflated `argc` (early NULL) and invalid `AT_PAGESZ`.
     let mut frame_a = SyntheticStackFrame::<10>::new();
@@ -159,6 +173,7 @@ fn verify_edge_case_frames() -> Result<(), i32> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn verify_synthetic_soundness_and_env_prefixes() -> Result<(), i32> {
     let mut bad_frame = SyntheticStackFrame::<8>::new();
     check(
@@ -212,12 +227,13 @@ fn verify_synthetic_soundness_and_env_prefixes() -> Result<(), i32> {
 
 // Deterministic property test: generates 64 distinct synthetic ELF startup frames
 // from a xorshift64 PRNG and verifies forward/reverse iteration, lookups, and auxv.
-#[cfg(miri)]
+#[cfg(all(target_os = "linux", miri))]
 const PROP_SEEDS: usize = 16;
 
-#[cfg(not(miri))]
+#[cfg(all(target_os = "linux", not(miri)))]
 const PROP_SEEDS: usize = 64;
 
+#[cfg(target_os = "linux")]
 const fn next_u64(state: &mut u64) -> u64 {
     let mut x = *state;
 
@@ -229,6 +245,7 @@ const fn next_u64(state: &mut u64) -> u64 {
     x
 }
 
+#[cfg(target_os = "linux")]
 fn verify_property_frames() -> Result<(), i32> {
     let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
 
@@ -297,7 +314,7 @@ fn verify_property_frames() -> Result<(), i32> {
         check(parsed.env_count() == env_count, 61)?;
         check(parsed.page_size() == page_sz, 62)?;
         check(parsed.aux_value(AuxKey::UID) == Some(1000 + case_idx), 63)?;
-        check(parsed.random_bytes() == Some(&rnd), 64)?;
+        check(parsed.startup_random() == Some(&rnd), 64)?;
         check(parsed.executable_path() == Some(b"/bin/carbyne_prop"), 64)?;
         check(parsed.aux_entries().len() == 4, 65)?;
 
@@ -709,13 +726,198 @@ fn verify_zeroize() -> Result<(), i32> {
     Ok(())
 }
 
+fn verify_os_error_and_contract(args: ProcessArgs) -> Result<(), i32> {
+    use carbyne_sys::os;
+
+    check(size_of::<OsError>() == 8, 120)?;
+    check(size_of::<Result<u32, OsError>>() == 8, 121)?;
+
+    // Every defined Linux errno in 1..=133 (41 and 58 are unassigned in asm-generic/errno.h)
+    // must map to a concrete non-`Other` `ErrorKind`.
+    for code in 1..=133i32 {
+        if code == 41 || code == 58 {
+            continue;
+        }
+
+        let err = OsError::from_linux(code);
+        check(err.space() == CodeSpace::Linux, 122)?;
+        check(err.code() == code.cast_unsigned(), 123)?;
+        check(err.kind() != ErrorKind::Other, 124)?;
+    }
+
+    // Every Darwin errno in 1..=107 (including XNU 15.4+ ENOTCAPABLE = 107) must classify cleanly.
+    for code in 1..=107i32 {
+        let err = OsError::from_darwin(code);
+        check(err.space() == CodeSpace::Darwin, 125)?;
+        check(err.code() == code.cast_unsigned(), 126)?;
+        check(err.kind() != ErrorKind::Other, 127)?;
+    }
+
+    check(
+        os::error::classify_darwin(107) == ErrorKind::NotCapable,
+        128,
+    )?;
+    check(
+        OsError::from_linux_with_kind(18, ErrorKind::NotCapable).kind() == ErrorKind::NotCapable,
+        129,
+    )?;
+    check(os::error::classify_linux(9999) == ErrorKind::Other, 130)?;
+    check(os::error::classify_darwin(9999) == ErrorKind::Other, 131)?;
+
+    let sim_err = OsError::sim(ErrorKind::Io, 42);
+    check(
+        sim_err.kind() == ErrorKind::Io
+            && sim_err.space() == CodeSpace::Sim
+            && sim_err.code() == 42,
+        132,
+    )?;
+
+    let carbyne_err = OsError::carbyne(ErrorKind::InvalidInput, 7);
+    check(
+        carbyne_err.kind() == ErrorKind::InvalidInput
+            && carbyne_err.space() == CodeSpace::Carbyne
+            && carbyne_err.code() == 7,
+        133,
+    )?;
+
+    // LeafName confinement validation.
+    check(os::fs::LeafName::from_cstr(c"").is_none(), 134)?;
+    check(os::fs::LeafName::from_cstr(c".").is_none(), 135)?;
+    check(os::fs::LeafName::from_cstr(c"..").is_none(), 136)?;
+    check(os::fs::LeafName::from_cstr(c"a/b").is_none(), 137)?;
+    check(os::fs::LeafName::from_cstr(c"/etc").is_none(), 138)?;
+    check(os::fs::LeafName::from_cstr(c"wal.log").is_some(), 139)?;
+
+    // FileStat wire round-trip.
+    let st = os::fs::FileStat {
+        size: 4096,
+        blocks: 8,
+        blksize: 4096,
+        mode: 0o100_644,
+        nlink: 1,
+        uid: 501,
+        gid: 20,
+        ino: 9999,
+        dev: 17,
+        kind: os::fs::FileKind::Regular,
+        mtime_sec: 1_700_000_000,
+        mtime_nsec: 123_456_789,
+        atime_sec: 1_700_000_001,
+        atime_nsec: 1,
+        ctime_sec: 1_700_000_002,
+        ctime_nsec: 2,
+    };
+    let mut wire = [0u8; os::fs::FILE_STAT_WIRE_BYTES];
+    check(
+        st.encode_wire(&mut wire) == Some(os::fs::FILE_STAT_WIRE_BYTES),
+        140,
+    )?;
+    check(os::fs::FileStat::decode_wire(&wire) == Some(st), 141)?;
+
+    // Clocks: Monotonic, Boot, Wall.
+    let src = os::time::OsClockSource::from_args(args);
+    let m0 = src
+        .now_nanos(os::time::ClockId::Monotonic)
+        .map_err(|_| 142)?;
+    let b0 = src.now_nanos(os::time::ClockId::Boot).map_err(|_| 143)?;
+    let w0 = src.now_nanos(os::time::ClockId::Wall).map_err(|_| 144)?;
+    check(m0 > 0 && b0 > 0 && w0 > 0, 145)?;
+
+    // Wait/wake edge cases (timeout == 0 handled in user space, uncontended wake -> Ok(0)).
+    let word = core::sync::atomic::AtomicU32::new(7);
+    let t0 = os::wait::wait_on_u32(&word, 7, Some(0));
+    check(matches!(t0, Err(e) if e.kind() == ErrorKind::TimedOut), 146)?;
+    check(os::wait::wait_on_u32(&word, 8, None).is_ok(), 147)?;
+    #[cfg(not(miri))]
+    {
+        check(os::wait::wake_one(&word) == Ok(0), 148)?;
+        check(os::wait::wake_all(&word) == Ok(0), 149)?;
+    }
+
+    // Embedded attach (includes Darwin O_RESOLVE_BENEATH self-test).
+    #[cfg(not(miri))]
+    {
+        os::embed::attach().map_err(|_| 150)?;
+        let topo = os::topology::discover(os::topology::TopologyConfig::physical_cores_only());
+        check(topo.num_shards() >= 1 && topo.performance_cores() >= 1, 151)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(not(miri))]
+#[allow(unsafe_code)]
+fn verify_large_mem_thresholds() -> Result<(), i32> {
+    use carbyne_sys::os::mem::{MemProt, reserve, unmap};
+
+    const LEN: usize = 256 * 1024;
+    let src_nn = reserve(LEN, MemProt::READ_WRITE).map_err(|_| 152)?;
+    let dst_nn = reserve(LEN, MemProt::READ_WRITE).map_err(|_| 153)?;
+
+    let res = (|| -> Result<(), i32> {
+        // SAFETY: Both `reserve` regions are uniquely owned and valid for `LEN` bytes.
+        let src = unsafe { core::slice::from_raw_parts_mut(src_nn.as_ptr(), LEN) };
+        // SAFETY: Same.
+        let dst = unsafe { core::slice::from_raw_parts_mut(dst_nn.as_ptr(), LEN) };
+
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = u8::try_from((i.wrapping_mul(31).wrapping_add(7)) & 0xff).unwrap_or(0);
+        }
+
+        let sizes = [
+            32usize, 63, 64, 65, 95, 96, 97, 127, 128, 129, 255, 256, 257, 65_535, 65_536, 65_537,
+            65_600, 131_071, 131_072, 131_073, 131_201,
+        ];
+        let offsets = [0usize, 1, 15, 16, 31, 63, 64, 65, 127];
+
+        for &n in &sizes {
+            for &off in &offsets {
+                let start = 128 + off;
+                let end = start + n;
+                dst[start - 1] = 0xAA;
+                dst[end] = 0x55;
+                dst[start] = 0xCC;
+                dst[end - 1] = 0xCC;
+
+                let dst_ptr = dst[start..end].as_mut_ptr();
+                let src_ptr = src[start..end].as_ptr();
+                // SAFETY: `[start..end]` is strictly within `LEN` and non-overlapping.
+                let ret_cp =
+                    unsafe { carbyne_sys::mem::copy_nonoverlapping_bytes(dst_ptr, src_ptr, n) };
+                check(ret_cp == dst_ptr, 154)?;
+                check(dst[start - 1] == 0xAA && dst[end] == 0x55, 154)?;
+                check(dst[start..end] == src[start..end], 155)?;
+
+                let fill_ptr = dst[start..end].as_mut_ptr();
+                // SAFETY: `[start..end]` is strictly within `LEN`.
+                let ret_fill = unsafe { carbyne_sys::mem::fill_bytes(fill_ptr, 0x3C, n) };
+                check(ret_fill == fill_ptr, 156)?;
+                check(dst[start - 1] == 0xAA && dst[end] == 0x55, 156)?;
+                check(dst[start..end].iter().all(|&b| b == 0x3C), 157)?;
+            }
+        }
+        Ok(())
+    })();
+
+    // SAFETY: Matches `reserve(LEN, ...)`.
+    let _ = unsafe { unmap(dst_nn, LEN) };
+    // SAFETY: Matches `reserve(LEN, ...)`.
+    let _ = unsafe { unmap(src_nn, LEN) };
+    res
+}
+
 fn run(args: ProcessArgs) -> Result<(), i32> {
     verify_live_args(args)?;
+    #[cfg(target_os = "linux")]
     verify_edge_case_frames()?;
+    #[cfg(target_os = "linux")]
     verify_property_frames()?;
+    verify_os_error_and_contract(args)?;
     verify_mem_routines()?;
     verify_provenance_memmove()?;
     verify_simd_boundaries()?;
+    #[cfg(not(miri))]
+    verify_large_mem_thresholds()?;
     verify_zeroize()?;
     Ok(())
 }

@@ -59,6 +59,7 @@ fn nonce_to_words(nonce: &[u8; 12]) -> [u32; 3] {
 #[must_use]
 #[allow(clippy::indexing_slicing)]
 pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+    let _dit = crate::dit::DitGuard::enter();
     let mut kw = key_to_words(key);
     let nw = nonce_to_words(nonce);
     let mut initial = [
@@ -87,6 +88,7 @@ pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64
 #[must_use]
 #[allow(clippy::indexing_slicing)]
 pub fn hchacha20(key: &[u8; 32], nonce16: &[u8; 16]) -> [u8; 32] {
+    let _dit = crate::dit::DitGuard::enter();
     let mut kw = key_to_words(key);
     let (n_chunks, _) = nonce16.as_chunks::<4>();
     let nw = [
@@ -142,6 +144,7 @@ pub fn chacha20_xor_in_place_with_features(
         return;
     }
 
+    let _dit = crate::dit::DitGuard::enter();
     let blocks = (buf.len() as u64).div_ceil(64);
     carbyne_sys::invariant!(u64::from(counter).saturating_add(blocks) <= (1u64 << 32));
     let features = features.intersection(CpuFeatures::cached());

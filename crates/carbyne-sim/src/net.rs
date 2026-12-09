@@ -8,7 +8,7 @@ use carbyne_io::{
 use carbyne_net::{
     IpAddr, Ipv4Addr, Ipv6Addr, SockAddrStorage, SocketAddr, SocketAddrV4, SocketAddrV6,
 };
-use carbyne_sys::Errno;
+use carbyne_sys::{ErrorKind, OsError};
 
 use super::fault::{FaultController, FaultKind};
 
@@ -119,7 +119,7 @@ pub struct NetCompletion {
     pub shard_id: u16,
     pub op_key: SlotKey,
     pub delay_ns: u64,
-    pub result: Result<u32, Errno>,
+    pub result: Result<u32, OsError>,
     pub flags: CompletionFlags,
 }
 
@@ -173,7 +173,7 @@ struct SocketEntry {
     shutdown_rd: bool,
     shutdown_wr: bool,
     peer_eof: bool,
-    rst_err: Option<Errno>,
+    rst_err: Option<OsError>,
     last_tx_deliver_ns: u64,
     rx_head: usize,
     rx_len: usize,
@@ -602,7 +602,7 @@ impl<'a> SimNet<'a> {
         &mut self,
         node_id: u16,
         port: u16,
-    ) -> Result<(TcpListenerCap, SocketAddr), Errno> {
+    ) -> Result<(TcpListenerCap, SocketAddr), OsError> {
         self.bind_tcp_listener_inner(node_id, port, None)
     }
 
@@ -611,7 +611,7 @@ impl<'a> SimNet<'a> {
         &mut self,
         node_id: u16,
         port: u16,
-    ) -> Result<(TcpListenerCap, SocketAddr), Errno> {
+    ) -> Result<(TcpListenerCap, SocketAddr), OsError> {
         self.bind_tcp_listener_inner(node_id, port, Some(true))
     }
 
@@ -622,7 +622,7 @@ impl<'a> SimNet<'a> {
         node_id: u16,
         port: u16,
         version: carbyne_net::IpVersion,
-    ) -> Result<(TcpListenerCap, SocketAddr), Errno> {
+    ) -> Result<(TcpListenerCap, SocketAddr), OsError> {
         self.bind_tcp_listener_inner(node_id, port, Some(version.is_v6()))
     }
 
@@ -631,12 +631,12 @@ impl<'a> SimNet<'a> {
         node_id: u16,
         port: u16,
         ipv6_only: Option<bool>,
-    ) -> Result<(TcpListenerCap, SocketAddr), Errno> {
+    ) -> Result<(TcpListenerCap, SocketAddr), OsError> {
         let (bound_port, is_eph) = if port == 0 {
             (self.alloc_ephemeral_port(node_id, true)?, true)
         } else {
             if self.port_in_use_family(node_id, port, true, ipv6_only) {
-                return Err(Errno::EADDRINUSE);
+                return Err(OsError::from_sim(ErrorKind::AddrInUse));
             }
 
             (port, false)
@@ -648,7 +648,7 @@ impl<'a> SimNet<'a> {
                 *used = used.saturating_sub(1);
             }
 
-            return Err(Errno::EMFILE);
+            return Err(OsError::from_sim(ErrorKind::TooManyOpenFiles));
         };
 
         if let Some(s) = self.sockets.get_mut(idx as usize) {
@@ -671,7 +671,7 @@ impl<'a> SimNet<'a> {
     }
 
     /// Creates a dual-stack unbound client TCP stream socket on `node_id` ready for `ctx.connect(...)`.
-    pub fn open_tcp_socket(&mut self, node_id: u16) -> Result<TcpConn, Errno> {
+    pub fn open_tcp_socket(&mut self, node_id: u16) -> Result<TcpConn, OsError> {
         let (idx, generation) = self.alloc_socket(node_id, SockKind::TcpUnbound, 0)?;
         let raw = RawIoHandle::unpack_virtual_u32(RawIoHandle::pack_virtual_u32(
             idx | NET_HANDLE_TAG,
@@ -686,7 +686,7 @@ impl<'a> SimNet<'a> {
         &mut self,
         node_id: u16,
         version: carbyne_net::IpVersion,
-    ) -> Result<TcpConn, Errno> {
+    ) -> Result<TcpConn, OsError> {
         let (idx, generation) = self.alloc_socket(node_id, SockKind::TcpUnbound, 0)?;
         if let Some(s) = self.sockets.get_mut(idx as usize) {
             s.ipv6_only = Some(version.is_v6());
@@ -705,7 +705,7 @@ impl<'a> SimNet<'a> {
         &mut self,
         node_id: u16,
         port: u16,
-    ) -> Result<(UdpSock, SocketAddr), Errno> {
+    ) -> Result<(UdpSock, SocketAddr), OsError> {
         self.bind_udp_socket_inner(node_id, port, None)
     }
 
@@ -714,7 +714,7 @@ impl<'a> SimNet<'a> {
         &mut self,
         node_id: u16,
         port: u16,
-    ) -> Result<(UdpSock, SocketAddr), Errno> {
+    ) -> Result<(UdpSock, SocketAddr), OsError> {
         self.bind_udp_socket_inner(node_id, port, Some(true))
     }
 
@@ -725,7 +725,7 @@ impl<'a> SimNet<'a> {
         node_id: u16,
         port: u16,
         version: carbyne_net::IpVersion,
-    ) -> Result<(UdpSock, SocketAddr), Errno> {
+    ) -> Result<(UdpSock, SocketAddr), OsError> {
         self.bind_udp_socket_inner(node_id, port, Some(version.is_v6()))
     }
 
@@ -734,12 +734,12 @@ impl<'a> SimNet<'a> {
         node_id: u16,
         port: u16,
         ipv6_only: Option<bool>,
-    ) -> Result<(UdpSock, SocketAddr), Errno> {
+    ) -> Result<(UdpSock, SocketAddr), OsError> {
         let (bound_port, is_eph) = if port == 0 {
             (self.alloc_ephemeral_port(node_id, false)?, true)
         } else {
             if self.port_in_use_family(node_id, port, false, ipv6_only) {
-                return Err(Errno::EADDRINUSE);
+                return Err(OsError::from_sim(ErrorKind::AddrInUse));
             }
 
             (port, false)
@@ -750,7 +750,7 @@ impl<'a> SimNet<'a> {
                 *used = used.saturating_sub(1);
             }
 
-            return Err(Errno::EMFILE);
+            return Err(OsError::from_sim(ErrorKind::TooManyOpenFiles));
         };
 
         if let Some(s) = self.sockets.get_mut(idx as usize) {
@@ -860,7 +860,7 @@ impl<'a> SimNet<'a> {
                     shard_id,
                     op_key,
                     delay_ns: 1,
-                    result: Err(Errno::ENOTSOCK),
+                    result: Err(OsError::from_sim(ErrorKind::BadHandle)),
                     flags: CompletionFlags::NONE,
                 });
             }
@@ -1047,7 +1047,7 @@ impl<'a> SimNet<'a> {
                             shard_id: w.shard_id,
                             op_key: w.op_key,
                             delay_ns: 0,
-                            result: Err(Errno::ECONNREFUSED),
+                            result: Err(OsError::from_sim(ErrorKind::ConnectionRefused)),
                             flags: CompletionFlags::NONE,
                         });
                     }
@@ -1189,14 +1189,14 @@ impl<'a> SimNet<'a> {
                     && s.generation == dst_gen
                     && s.kind != SockKind::Free
                 {
-                    s.rst_err = Some(Errno::ECONNRESET);
+                    s.rst_err = Some(OsError::from_sim(ErrorKind::ConnectionReset));
                     if let Some(w) = s.wait_connect.take() {
                         out.push_comp(NetCompletion {
                             node_id: w.node_id,
                             shard_id: w.shard_id,
                             op_key: w.op_key,
                             delay_ns: 0,
-                            result: Err(Errno::ECONNRESET),
+                            result: Err(OsError::from_sim(ErrorKind::ConnectionReset)),
                             flags: CompletionFlags::NONE,
                         });
                     }
@@ -1209,7 +1209,7 @@ impl<'a> SimNet<'a> {
                             shard_id: w.shard_id,
                             op_key: w.op_key,
                             delay_ns: 0,
-                            result: Err(Errno::ECONNRESET),
+                            result: Err(OsError::from_sim(ErrorKind::ConnectionReset)),
                             flags: CompletionFlags::NONE,
                         });
                     }
@@ -1277,7 +1277,7 @@ impl<'a> SimNet<'a> {
         fill: NetRxFill,
         dma_out: &mut [u8],
         faults: &mut FaultController<'_>,
-    ) -> Result<u32, Errno> {
+    ) -> Result<u32, OsError> {
         let s_idx = fill.sock_idx as usize;
         if fill.is_udp {
             let pkt_idx = self.sockets.get_mut(s_idx).and_then(|s| {
@@ -1318,7 +1318,11 @@ impl<'a> SimNet<'a> {
                 return Err(err);
             }
 
-            return if peer_eof { Ok(0) } else { Err(Errno::EAGAIN) };
+            return if peer_eof {
+                Ok(0)
+            } else {
+                Err(OsError::from_sim(ErrorKind::WouldBlock))
+            };
         }
 
         let cap = avail.min(fill.max_len as usize).min(dma_out.len());
@@ -1497,7 +1501,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::EBADF),
+                result: Err(OsError::from_sim(ErrorKind::BadHandle)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -1514,7 +1518,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::EINVAL),
+                result: Err(OsError::from_sim(ErrorKind::InvalidInput)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -1618,7 +1622,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::EBADF),
+                result: Err(OsError::from_sim(ErrorKind::BadHandle)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -1636,7 +1640,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::EAFNOSUPPORT),
+                result: Err(OsError::from_sim(ErrorKind::Unsupported)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -1649,7 +1653,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::ENETUNREACH),
+                result: Err(OsError::from_sim(ErrorKind::NetworkUnreachable)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -1663,7 +1667,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::EISCONN),
+                result: Err(OsError::from_sim(ErrorKind::AlreadyExists)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -1676,7 +1680,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::EALREADY),
+                result: Err(OsError::from_sim(ErrorKind::Busy)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -1691,7 +1695,7 @@ impl<'a> SimNet<'a> {
                     shard_id,
                     op_key,
                     delay_ns: 1,
-                    result: Err(Errno::EADDRNOTAVAIL),
+                    result: Err(OsError::from_sim(ErrorKind::AddrNotAvailable)),
                     flags: CompletionFlags::NONE,
                 });
 
@@ -1711,7 +1715,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::ECONNREFUSED),
+                result: Err(OsError::from_sim(ErrorKind::ConnectionRefused)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -1794,7 +1798,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::EBADF),
+                result: Err(OsError::from_sim(ErrorKind::BadHandle)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -1835,7 +1839,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::ENOTCONN),
+                result: Err(OsError::from_sim(ErrorKind::NotConnected)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -1848,7 +1852,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::EPIPE),
+                result: Err(OsError::from_sim(ErrorKind::BrokenPipe)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -1859,7 +1863,7 @@ impl<'a> SimNet<'a> {
         let rst_ppm = faults.profile().net_rst_ppm;
         if faults.decide_ppm(FaultKind::NetReset, rst_ppm, at_ns, node_id, s_idx as u64) {
             if let Some(s) = self.sockets.get_mut(s_idx) {
-                s.rst_err = Some(Errno::ECONNRESET);
+                s.rst_err = Some(OsError::from_sim(ErrorKind::ConnectionReset));
             }
 
             if peer_sock != NONE_SOCK {
@@ -1877,7 +1881,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::ECONNRESET),
+                result: Err(OsError::from_sim(ErrorKind::ConnectionReset)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -1891,7 +1895,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::ECONNRESET),
+                result: Err(OsError::from_sim(ErrorKind::ConnectionReset)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -1963,7 +1967,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::ENOBUFS),
+                result: Err(OsError::from_sim(ErrorKind::OutOfMemory)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -2095,7 +2099,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::EOPNOTSUPP),
+                result: Err(OsError::from_sim(ErrorKind::Unsupported)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -2108,7 +2112,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::EBADF),
+                result: Err(OsError::from_sim(ErrorKind::BadHandle)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -2129,7 +2133,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::ENOTCONN),
+                result: Err(OsError::from_sim(ErrorKind::NotConnected)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -2213,7 +2217,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::EBADF),
+                result: Err(OsError::from_sim(ErrorKind::BadHandle)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -2230,7 +2234,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::EINVAL),
+                result: Err(OsError::from_sim(ErrorKind::InvalidInput)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -2248,7 +2252,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::EAFNOSUPPORT),
+                result: Err(OsError::from_sim(ErrorKind::Unsupported)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -2261,7 +2265,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::ENETUNREACH),
+                result: Err(OsError::from_sim(ErrorKind::NetworkUnreachable)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -2275,7 +2279,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::EMSGSIZE),
+                result: Err(OsError::from_sim(ErrorKind::MessageTooLarge)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -2290,7 +2294,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::ENETUNREACH),
+                result: Err(OsError::from_sim(ErrorKind::NetworkUnreachable)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -2444,7 +2448,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::EBADF),
+                result: Err(OsError::from_sim(ErrorKind::BadHandle)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -2462,7 +2466,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::EINVAL),
+                result: Err(OsError::from_sim(ErrorKind::InvalidInput)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -2525,7 +2529,7 @@ impl<'a> SimNet<'a> {
                 shard_id,
                 op_key,
                 delay_ns: 1,
-                result: Err(Errno::EBADF),
+                result: Err(OsError::from_sim(ErrorKind::BadHandle)),
                 flags: CompletionFlags::NONE,
             });
 
@@ -2539,7 +2543,7 @@ impl<'a> SimNet<'a> {
                     shard_id,
                     op_key,
                     delay_ns: 1,
-                    result: Err(Errno::ENOTCONN),
+                    result: Err(OsError::from_sim(ErrorKind::NotConnected)),
                     flags: CompletionFlags::NONE,
                 });
 
@@ -2684,7 +2688,7 @@ impl<'a> SimNet<'a> {
         handle: RawIoHandle,
         faults: &mut FaultController<'_>,
         out: &mut NetStepOutput,
-    ) -> Result<u32, Errno> {
+    ) -> Result<u32, OsError> {
         let s_idx = self.lookup_sock_index(node_id, handle)?;
         let Some((
             kind,
@@ -2714,11 +2718,11 @@ impl<'a> SimNet<'a> {
             )
         })
         else {
-            return Err(Errno::EBADF);
+            return Err(OsError::from_sim(ErrorKind::BadHandle));
         };
 
         if kind == SockKind::TcpClosing {
-            return Err(Errno::EBADF);
+            return Err(OsError::from_sim(ErrorKind::BadHandle));
         }
 
         if was_eph && let Some(used) = self.ephemeral_in_use.get_mut(node_id as usize) {
@@ -2817,7 +2821,7 @@ impl<'a> SimNet<'a> {
                 s.generation = gen_keep;
                 (bh, prx, uq, uh, ul)
             } else {
-                return Err(Errno::EBADF);
+                return Err(OsError::from_sim(ErrorKind::BadHandle));
             };
 
         while blk_cur != NONE_PKT {
@@ -3187,14 +3191,14 @@ impl<'a> SimNet<'a> {
         })
     }
 
-    fn alloc_ephemeral_port(&mut self, node_id: u16, is_tcp: bool) -> Result<u16, Errno> {
+    fn alloc_ephemeral_port(&mut self, node_id: u16, is_tcp: bool) -> Result<u16, OsError> {
         let used = self
             .ephemeral_in_use
             .get(node_id as usize)
             .copied()
             .unwrap_or(0);
         if used >= self.cfg.ephemeral_port_limit {
-            return Err(Errno::EADDRNOTAVAIL);
+            return Err(OsError::from_sim(ErrorKind::AddrNotAvailable));
         }
 
         let start = self
@@ -3219,7 +3223,7 @@ impl<'a> SimNet<'a> {
             }
         }
 
-        Err(Errno::EADDRNOTAVAIL)
+        Err(OsError::from_sim(ErrorKind::AddrNotAvailable))
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -3228,7 +3232,7 @@ impl<'a> SimNet<'a> {
         node_id: u16,
         kind: SockKind,
         local_port: u16,
-    ) -> Result<(u16, u16), Errno> {
+    ) -> Result<(u16, u16), OsError> {
         for (idx, s) in self.sockets.iter_mut().enumerate() {
             if s.kind == SockKind::Free {
                 let next_gen = if s.generation >= RawIoHandle::MAX_VIRTUAL_GENERATION {
@@ -3246,23 +3250,26 @@ impl<'a> SimNet<'a> {
             }
         }
 
-        Err(Errno::EMFILE)
+        Err(OsError::from_sim(ErrorKind::TooManyOpenFiles))
     }
 
-    fn lookup_sock_index(&self, node_id: u16, raw: RawIoHandle) -> Result<usize, Errno> {
+    fn lookup_sock_index(&self, node_id: u16, raw: RawIoHandle) -> Result<usize, OsError> {
         let RawIoHandle::Virtual { id, generation } = raw else {
-            return Err(Errno::ENOTSOCK);
+            return Err(OsError::from_sim(ErrorKind::BadHandle));
         };
 
         if (id & u32::from(NET_HANDLE_TAG)) == 0 {
-            return Err(Errno::ENOTSOCK);
+            return Err(OsError::from_sim(ErrorKind::BadHandle));
         }
 
         let idx = (id & !u32::from(NET_HANDLE_TAG)) as usize;
-        let s = self.sockets.get(idx).ok_or(Errno::EBADF)?;
+        let s = self
+            .sockets
+            .get(idx)
+            .ok_or(OsError::from_sim(ErrorKind::BadHandle))?;
         if s.kind == SockKind::Free || s.node_id != node_id || u32::from(s.generation) != generation
         {
-            return Err(Errno::EBADF);
+            return Err(OsError::from_sim(ErrorKind::BadHandle));
         }
 
         Ok(idx)
@@ -3313,7 +3320,7 @@ impl<'a> SimNet<'a> {
         max_len: u32,
         with_peer: bool,
         dma_out: &mut [u8],
-    ) -> Result<u32, Errno> {
+    ) -> Result<u32, OsError> {
         let Some(pkt) = self.packets.get(p_idx as usize) else {
             return Ok(0);
         };
@@ -3326,7 +3333,7 @@ impl<'a> SimNet<'a> {
 
         if with_peer {
             if dma_out.len() < prefix {
-                return Err(Errno::EINVAL);
+                return Err(OsError::from_sim(ErrorKind::InvalidInput));
             }
 
             let (storage, _) = pkt.src_addr.to_storage();

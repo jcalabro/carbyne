@@ -78,6 +78,12 @@ impl SigSet {
         Self { bits: 0 }
     }
 
+    #[must_use]
+    #[inline]
+    pub const fn from_raw_bits(bits: u64) -> Self {
+        Self { bits }
+    }
+
     /// Signal mask blocking every asynchronous POSIX & real-time signal while keeping synchronous
     /// hardware fault and debugger signals unblocked.
     #[must_use]

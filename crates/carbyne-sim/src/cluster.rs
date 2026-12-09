@@ -8,15 +8,16 @@ use carbyne_bytes::ByteBuf;
 use carbyne_collections::{FullError, SlotKey};
 use carbyne_io::{
     Completion, CompletionFlags, DirCap, IoPool, IoPoolConfig, OpDescriptor, OrphanedOpen,
-    RawIoHandle, STATX_PATH_OFFSET, ShardId, TcpConn, TcpListenerCap, UdpSock,
+    RawIoHandle, STAT_PATH_OFFSET, ShardId, TcpConn, TcpListenerCap, UdpSock,
 };
 use carbyne_net::SocketAddr;
 use carbyne_rand::{Rng, Seed};
 use carbyne_runtime::trace::{Field, Level, OverflowPolicy, SpanId, Tracer};
 use carbyne_runtime::{
-    BuggifyHook, InlineSlabConfig, ShardConfig, ShardCtx, ShardExecutor, TaskExecState, WaitKind,
+    BuggifyHook, InlineSlabConfig, ShardConfig, ShardCtx, ShardExecutor, TaskExecState,
+    TimerPrecision, WaitKind,
 };
-use carbyne_sys::Errno;
+use carbyne_sys::{ErrorKind, OsError};
 use carbyne_time::{Duration, Instant};
 
 use super::clock::{SimClockConfig, SimNodeClock};
@@ -48,6 +49,7 @@ pub struct SimConfig {
     pub max_buggify_sites: usize,
     pub poll_budget_per_tick: usize,
     pub profile: SwarmProfile,
+    pub timer_precision: TimerPrecision,
     pub storage: SimStorageConfig,
     pub net: SimNetConfig,
 }
@@ -79,6 +81,7 @@ impl SimConfig {
             max_buggify_sites: 64,
             poll_budget_per_tick: 64,
             profile: SwarmProfile::healthy(),
+            timer_precision: TimerPrecision::Precise,
             storage: SimStorageConfig {
                 num_nodes: nodes,
                 max_inodes_per_node: 24,
@@ -93,6 +96,15 @@ impl SimConfig {
                 ephemeral_port_limit: 4_096,
             },
         }
+    }
+
+    /// Configures deterministic timer wakeup precision (e.g., [`TimerPrecision::Coalesced`]
+    /// to simulate OS timer coalescing leeway).
+    #[must_use]
+    #[inline]
+    pub const fn with_timer_precision(mut self, precision: TimerPrecision) -> Self {
+        self.timer_precision = precision;
+        self
     }
 }
 
@@ -113,7 +125,7 @@ pub enum SimEvent {
         node_id: u16,
         shard_id: u16,
         op_key_raw: u64,
-        raw_res: i32,
+        result: Result<u32, OsError>,
         raw_flags: u32,
     },
 
@@ -278,6 +290,7 @@ struct ShardSimSlot<'a> {
     io_pool: Option<&'a IoPool<'a>>,
     poll_scheduled: bool,
     timer_token: Option<EventToken>,
+    timer_local_ns: u64,
     timer_global_ns: u64,
 }
 
@@ -313,6 +326,7 @@ pub struct SimEngine<'a> {
     net: SimNet<'a>,
     ipc: SimIpc<'a>,
     fault_bridge: &'a FaultBridge<'a>,
+    timer_rng: Rng,
     tracer: Tracer<'a, SimNodeClock>,
 }
 
@@ -414,11 +428,13 @@ impl<'a> SimEngine<'a> {
             io_pool: None,
             poll_scheduled: false,
             timer_token: None,
+            timer_local_ns: u64::MAX,
             timer_global_ns: u64::MAX,
         })?;
 
         let node_topology =
             arena.alloc_val(carbyne_runtime::TopologyMap::uniform(cfg.shards_per_node))?;
+        let timer_rng = Rng::from_seed(cfg.seed.derive(b"sim.timer_coalesce", 0));
 
         let mut engine = Self {
             cfg,
@@ -432,6 +448,7 @@ impl<'a> SimEngine<'a> {
             net,
             ipc,
             fault_bridge,
+            timer_rng,
             tracer,
         };
 
@@ -581,9 +598,9 @@ impl<'a> SimEngine<'a> {
     }
 
     /// Opens `node_id`'s confined virtual root directory [`DirCap`].
-    pub fn open_node_root_dir(&mut self, node_id: u16) -> Result<DirCap, Errno> {
+    pub fn open_node_root_dir(&mut self, node_id: u16) -> Result<DirCap, OsError> {
         if !self.is_node_online(node_id) {
-            return Err(Errno::ENODEV);
+            return Err(OsError::from_sim(ErrorKind::NotFound));
         }
 
         self.storage.open_root_dir(node_id)
@@ -593,9 +610,9 @@ impl<'a> SimEngine<'a> {
         &mut self,
         node_id: u16,
         port: u16,
-    ) -> Result<(TcpListenerCap, SocketAddr), Errno> {
+    ) -> Result<(TcpListenerCap, SocketAddr), OsError> {
         if !self.is_node_online(node_id) {
-            return Err(Errno::ENODEV);
+            return Err(OsError::from_sim(ErrorKind::NotFound));
         }
 
         self.net.bind_tcp_listener(node_id, port)
@@ -605,9 +622,9 @@ impl<'a> SimEngine<'a> {
         &mut self,
         node_id: u16,
         port: u16,
-    ) -> Result<(TcpListenerCap, SocketAddr), Errno> {
+    ) -> Result<(TcpListenerCap, SocketAddr), OsError> {
         if !self.is_node_online(node_id) {
-            return Err(Errno::ENODEV);
+            return Err(OsError::from_sim(ErrorKind::NotFound));
         }
 
         self.net.bind_tcp_listener_v6(node_id, port)
@@ -618,17 +635,17 @@ impl<'a> SimEngine<'a> {
         node_id: u16,
         port: u16,
         version: carbyne_net::IpVersion,
-    ) -> Result<(TcpListenerCap, SocketAddr), Errno> {
+    ) -> Result<(TcpListenerCap, SocketAddr), OsError> {
         if !self.is_node_online(node_id) {
-            return Err(Errno::ENODEV);
+            return Err(OsError::from_sim(ErrorKind::NotFound));
         }
 
         self.net.bind_tcp_listener_typed(node_id, port, version)
     }
 
-    pub fn open_tcp_socket(&mut self, node_id: u16) -> Result<TcpConn, Errno> {
+    pub fn open_tcp_socket(&mut self, node_id: u16) -> Result<TcpConn, OsError> {
         if !self.is_node_online(node_id) {
-            return Err(Errno::ENODEV);
+            return Err(OsError::from_sim(ErrorKind::NotFound));
         }
 
         self.net.open_tcp_socket(node_id)
@@ -638,9 +655,9 @@ impl<'a> SimEngine<'a> {
         &mut self,
         node_id: u16,
         version: carbyne_net::IpVersion,
-    ) -> Result<TcpConn, Errno> {
+    ) -> Result<TcpConn, OsError> {
         if !self.is_node_online(node_id) {
-            return Err(Errno::ENODEV);
+            return Err(OsError::from_sim(ErrorKind::NotFound));
         }
 
         self.net.open_tcp_socket_typed(node_id, version)
@@ -650,9 +667,9 @@ impl<'a> SimEngine<'a> {
         &mut self,
         node_id: u16,
         port: u16,
-    ) -> Result<(UdpSock, SocketAddr), Errno> {
+    ) -> Result<(UdpSock, SocketAddr), OsError> {
         if !self.is_node_online(node_id) {
-            return Err(Errno::ENODEV);
+            return Err(OsError::from_sim(ErrorKind::NotFound));
         }
 
         self.net.bind_udp_socket(node_id, port)
@@ -662,9 +679,9 @@ impl<'a> SimEngine<'a> {
         &mut self,
         node_id: u16,
         port: u16,
-    ) -> Result<(UdpSock, SocketAddr), Errno> {
+    ) -> Result<(UdpSock, SocketAddr), OsError> {
         if !self.is_node_online(node_id) {
-            return Err(Errno::ENODEV);
+            return Err(OsError::from_sim(ErrorKind::NotFound));
         }
 
         self.net.bind_udp_socket_v6(node_id, port)
@@ -675,9 +692,9 @@ impl<'a> SimEngine<'a> {
         node_id: u16,
         port: u16,
         version: carbyne_net::IpVersion,
-    ) -> Result<(UdpSock, SocketAddr), Errno> {
+    ) -> Result<(UdpSock, SocketAddr), OsError> {
         if !self.is_node_online(node_id) {
-            return Err(Errno::ENODEV);
+            return Err(OsError::from_sim(ErrorKind::NotFound));
         }
 
         self.net.bind_udp_socket_typed(node_id, port, version)
@@ -801,6 +818,7 @@ impl<'a> SimEngine<'a> {
             {
                 slot.poll_scheduled = false;
                 slot.timer_token = None;
+                slot.timer_local_ns = u64::MAX;
                 slot.timer_global_ns = u64::MAX;
                 let io_opt = slot.io_pool.take();
 
@@ -1105,6 +1123,7 @@ impl<'a> SimEngine<'a> {
                     io_pool: Some(pool_ref),
                     poll_scheduled: false,
                     timer_token: None,
+                    timer_local_ns: u64::MAX,
                     timer_global_ns: u64::MAX,
                 };
             }
@@ -1134,6 +1153,7 @@ impl<'a> SimEngine<'a> {
                     && let Some(slot) = self.shards.get_mut(s_idx)
                 {
                     slot.timer_token = None;
+                    slot.timer_local_ns = u64::MAX;
                     slot.timer_global_ns = u64::MAX;
                 }
 
@@ -1143,7 +1163,7 @@ impl<'a> SimEngine<'a> {
                 node_id,
                 shard_id,
                 op_key_raw,
-                raw_res,
+                result,
                 raw_flags,
             } => {
                 let mut cqes = [Completion {
@@ -1153,7 +1173,7 @@ impl<'a> SimEngine<'a> {
                 }; 16];
 
                 let mut cqe_len =
-                    decode_sim_cqe(op_key_raw, raw_res, raw_flags).map_or(0usize, |c| {
+                    decode_sim_cqe(op_key_raw, result, raw_flags).map_or(0usize, |c| {
                         cqes[0] = c;
                         1usize
                     });
@@ -1178,7 +1198,7 @@ impl<'a> SimEngine<'a> {
                         _,
                         SimEvent::CqeDeliver {
                             op_key_raw: k2,
-                            raw_res: r2,
+                            result: r2,
                             raw_flags: f2,
                             ..
                         },
@@ -1416,9 +1436,9 @@ impl<'a> SimEngine<'a> {
         node_id: u16,
         shard_id: ShardId,
         mask: carbyne_runtime::signal::SignalSet,
-    ) -> Result<carbyne_runtime::signal::SignalCap, Errno> {
+    ) -> Result<carbyne_runtime::signal::SignalCap, OsError> {
         if !self.is_node_online(node_id) {
-            return Err(Errno::ENODEV);
+            return Err(OsError::from_sim(ErrorKind::NotFound));
         }
 
         self.ipc.open_signal_cap(node_id, shard_id.as_u16(), mask)
@@ -1482,9 +1502,9 @@ impl<'a> SimEngine<'a> {
     pub fn spawn_virtual_process(
         &mut self,
         node_id: u16,
-    ) -> Result<carbyne_runtime::process::ChildProcess, Errno> {
+    ) -> Result<carbyne_runtime::process::ChildProcess, OsError> {
         if !self.is_node_online(node_id) {
-            return Err(Errno::ENODEV);
+            return Err(OsError::from_sim(ErrorKind::NotFound));
         }
 
         self.ipc.spawn_virtual_process(node_id)
@@ -1519,10 +1539,10 @@ impl<'a> SimEngine<'a> {
             carbyne_runtime::process::PipeReadCap,
             carbyne_runtime::process::PipeWriteCap,
         ),
-        Errno,
+        OsError,
     > {
         if !self.is_node_online(node_id) {
-            return Err(Errno::ENODEV);
+            return Err(OsError::from_sim(ErrorKind::NotFound));
         }
 
         self.ipc.open_pipe_pair(node_id)
@@ -1535,7 +1555,7 @@ impl<'a> SimEngine<'a> {
         shard_id: u16,
         s_idx: usize,
         target_key: SlotKey,
-    ) -> Result<u32, Errno> {
+    ) -> Result<u32, OsError> {
         if self.net.cancel_waiter(node_id, shard_id, target_key)
             || self.ipc.cancel_waiter(node_id, shard_id, target_key)
         {
@@ -1544,7 +1564,7 @@ impl<'a> SimEngine<'a> {
                 node_id,
                 shard_id,
                 target_key,
-                Err(Errno::ECANCELED),
+                Err(OsError::from_sim(ErrorKind::Canceled)),
                 CompletionFlags::NONE,
             );
 
@@ -1559,9 +1579,9 @@ impl<'a> SimEngine<'a> {
             .and_then(|sl| sl.exec.as_ref())
             .is_some_and(|ex| ex.with_inflight_table(|t| t.is_submitted_or_zombie(target_key)));
         if still_inflight {
-            Err(Errno::EALREADY)
+            Err(OsError::from_sim(ErrorKind::Busy))
         } else {
-            Err(Errno::ENOENT)
+            Err(OsError::from_sim(ErrorKind::NotFound))
         }
     }
 
@@ -1809,8 +1829,8 @@ impl<'a> SimEngine<'a> {
                                 (written, plan)
                             })
                         }
-                        OpDescriptor::Statx { .. } => {
-                            let mut stat_out = [0u8; STATX_PATH_OFFSET];
+                        OpDescriptor::StatAt { .. } | OpDescriptor::Fstat { .. } => {
+                            let mut stat_out = [0u8; STAT_PATH_OFFSET];
                             let plan = {
                                 let dma_in = dma_view.initialized_bytes();
                                 bridge.with(|fc| {
@@ -1991,31 +2011,60 @@ impl<'a> SimEngine<'a> {
             }
 
             if let Some(sl) = self.shards.get_mut(s_idx) {
+                sl.timer_local_ns = u64::MAX;
                 sl.timer_global_ns = u64::MAX;
             }
 
             return;
         };
 
-        let global_target = self
+        let local_ns = local_target.as_nanos();
+        let base_global_target = self
             .nodes
             .get(node_id as usize)
             .map_or(cur_global_ns, |np| {
                 np.clock.local_to_global_ceil(cur_global_ns, local_target)
             });
 
-        let cur_armed_ns = self
+        let already_armed = self
             .shards
             .get(s_idx)
-            .map_or(u64::MAX, |sl| sl.timer_global_ns);
-        if cur_armed_ns == global_target
-            && self
-                .shards
-                .get(s_idx)
-                .is_some_and(|sl| sl.timer_token.is_some())
-        {
-            return;
+            .is_some_and(|sl| sl.timer_token.is_some());
+        match self.cfg.timer_precision {
+            TimerPrecision::Precise => {
+                let cur_armed_ns = self
+                    .shards
+                    .get(s_idx)
+                    .map_or(u64::MAX, |sl| sl.timer_global_ns);
+                if already_armed && cur_armed_ns == base_global_target {
+                    return;
+                }
+            }
+            TimerPrecision::Coalesced { .. } => {
+                let cur_local_ns = self
+                    .shards
+                    .get(s_idx)
+                    .map_or(u64::MAX, |sl| sl.timer_local_ns);
+                if already_armed && cur_local_ns == local_ns {
+                    return;
+                }
+            }
         }
+
+        let global_target = match self.cfg.timer_precision {
+            TimerPrecision::Precise => base_global_target,
+            TimerPrecision::Coalesced { leeway } => {
+                let leeway_ns = leeway.as_nanos();
+                let slack = if leeway_ns == 0 {
+                    0
+                } else {
+                    self.timer_rng
+                        .range_u64(leeway_ns.saturating_add(1))
+                        .unwrap_or(0)
+                };
+                base_global_target.saturating_add(slack)
+            }
+        };
 
         if let Some(old_tok) = self
             .shards
@@ -2038,32 +2087,27 @@ impl<'a> SimEngine<'a> {
 
         if let Some(sl) = self.shards.get_mut(s_idx) {
             sl.timer_token = Some(tok);
+            sl.timer_local_ns = local_ns;
             sl.timer_global_ns = global_target;
         }
     }
 
-    #[allow(clippy::cast_possible_wrap)]
     fn schedule_cqe(
         &mut self,
         deliver_ns: u64,
         node_id: u16,
         shard_id: u16,
         op_key: SlotKey,
-        result: Result<u32, Errno>,
+        result: Result<u32, OsError>,
         flags: CompletionFlags,
     ) {
-        let raw_res = match result {
-            Ok(n) => (n.min(i32::MAX as u32)) as i32,
-            Err(e) => -i32::from(e.as_raw()),
-        };
-
         self.push_wheel_checked(
             deliver_ns,
             SimEvent::CqeDeliver {
                 node_id,
                 shard_id,
                 op_key_raw: op_key.to_u64(),
-                raw_res,
+                result,
                 raw_flags: flags.bits(),
             },
         );
@@ -2226,15 +2270,12 @@ impl Drop for SimEngine<'_> {
     }
 }
 
-#[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-fn decode_sim_cqe(op_key_raw: u64, raw_res: i32, raw_flags: u32) -> Option<Completion> {
+fn decode_sim_cqe(
+    op_key_raw: u64,
+    result: Result<u32, OsError>,
+    raw_flags: u32,
+) -> Option<Completion> {
     let key = SlotKey::from_u64(op_key_raw)?;
-    let result = if raw_res >= 0 {
-        Ok(raw_res as u32)
-    } else {
-        Err(Errno::from_raw((-raw_res) as u16))
-    };
-
     Some(Completion::for_key(
         key,
         result,

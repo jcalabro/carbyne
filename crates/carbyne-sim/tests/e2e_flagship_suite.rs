@@ -23,7 +23,7 @@ use carbyne_sim::flagship::{
 };
 #[cfg(not(miri))]
 use carbyne_sim::{SwarmCampaignConfig, SwarmProfile, SwarmRunner};
-use carbyne_sys::{Errno, ProcessArgs};
+use carbyne_sys::{ErrorKind, ProcessArgs};
 
 fn fail(code: i32, msg: &[u8]) -> ! {
     let _ = carbyne_sys::write_stderr_all(b"e2e_flagship_suite FAIL: ");
@@ -174,7 +174,7 @@ fn verify_wal_state_and_codecs(arena: &mut Arena<'_>) {
         fail(25, b"dedup failed to preserve original value");
     }
 
-    // Non-consecutive LSN gap (`lsn = 5` when `applied_lsn = 3`) must return `Err(Errno::EINVAL)`.
+    // Non-consecutive LSN gap (`lsn = 5` when `applied_lsn = 3`) must return `ErrorKind::InvalidInput`.
     let Some(r_gap) = WalRecord::new(
         cluster_id,
         0,
@@ -192,7 +192,10 @@ fn verify_wal_state_and_codecs(arena: &mut Arena<'_>) {
         fail(25, b"WalRecord r_gap failed");
     };
 
-    if sm_a.apply(&r_gap) != Err(Errno::EINVAL) {
+    if !sm_a
+        .apply(&r_gap)
+        .is_err_and(|e| e.kind() == ErrorKind::InvalidInput)
+    {
         fail(25, b"expected EINVAL on non-consecutive LSN gap");
     }
 
@@ -585,7 +588,7 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
         }
 
         // 3. Inject mid-log corruption at sector 0 (`LSN 9`) while sector 1 (`LSN 10`) remains valid ->
-        // `open_or_recover_in` must return `Err(Errno::EIO)` instead of silently truncating `LSN 10`:
+        // `open_or_recover_in` must return `ErrorKind::Io` instead of silently truncating `LSN 10`:
         {
             let Some(mut buf) = pool.acquire_one() else {
                 fail(46, b"acquire buf for mid-log corruption failed");
@@ -619,13 +622,12 @@ fn verify_recovery_and_conflict_edge_cases(arena: &mut Arena<'_>) {
                     .unwrap_or_else(|_| fail(46, b"split c"))
             };
 
-            if !matches!(
-                ShardWalEngine::open_or_recover_in(
-                    &mut sub, ctx, pool, d4, cluster_id, 0, 0, 32, None,
-                )
-                .await,
-                Err(Errno::EIO)
-            ) {
+            if !ShardWalEngine::open_or_recover_in(
+                &mut sub, ctx, pool, d4, cluster_id, 0, 0, 32, None,
+            )
+            .await
+            .is_err_and(|e| e.kind() == ErrorKind::Io)
+            {
                 fail(
                     46,
                     b"expected Err(EIO) on mid-log corruption before valid higher-LSN sector",

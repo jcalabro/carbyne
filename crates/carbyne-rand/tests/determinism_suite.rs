@@ -9,8 +9,8 @@ use carbyne_collections::CapError;
 use carbyne_rand::{
     ChaCha8Rng, Rng, RngCore, Seed, Zipf, ZipfError, swarm_weights, weighted_index,
 };
-use carbyne_sys::sys;
-use carbyne_sys::{Fd, PageFaults, ProcessArgs};
+use carbyne_sys::os;
+use carbyne_sys::{PageFaults, ProcessArgs};
 use carbyne_time::{
     ArenaTimeExt, Clock, Deadline, Duration, Instant, ManualClock, OsClock, TimerToken, TimerWheel,
     TimerWheelError, UnixTimestamp,
@@ -701,14 +701,14 @@ fn test_timer_wheel_differential_swarm(args: ProcessArgs) -> Result<(), i32> {
 fn test_rand_determinism_and_os_entropy(args: ProcessArgs) -> Result<(), i32> {
     // 1. Raw getrandom + Seed::from_os + Seed::from_aux_random.
     let mut empty = [];
-    check(sys::getrandom(&mut empty) == Ok(0), 300)?;
+    check(os::entropy::read(&mut empty) == Ok(0), 300)?;
 
     let s1 = Seed::from_os().map_err(|_| 301)?;
     let s2 = Seed::from_os().map_err(|_| 302)?;
     check(s1 != s2, 303)?;
     check(s1.as_bytes() != &[0u8; 32], 304)?;
 
-    if args.random_bytes().is_some() {
+    if args.startup_random().is_some() {
         let aux1 = Seed::from_aux_random(args).ok_or(305)?;
         let aux2 = Seed::from_aux_random(args).ok_or(306)?;
         check(aux1 == aux2, 307)?;
@@ -1062,9 +1062,6 @@ fn test_zeroable_time_rand_sys(args: ProcessArgs) -> Result<(), i32> {
 
     let seeds = arena.alloc_zeroed::<Seed>(4).map_err(|_| 413)?;
     check(seeds.iter().all(|&s| s == Seed::from_bytes([0u8; 32])), 414)?;
-
-    let fds = arena.alloc_zeroed::<Fd>(4).map_err(|_| 415)?;
-    check(fds.iter().all(|&fd| fd == Fd::STDIN), 416)?;
 
     let faults = arena.alloc_zeroed::<PageFaults>(4).map_err(|_| 417)?;
     check(
@@ -1535,38 +1532,38 @@ fn test_vdso_elf_parser_and_fuzz() -> Result<(), i32> {
     let (sysv_words, want_off) = build_synthetic_vdso_elf(false);
     let mut sysv = AlignedElfBuf([0u8; 1024]);
     words_as_bytes(&sysv_words, &mut sysv.0);
-    check(sys::__probe_vdso_elf(&sysv.0) == Some(want_off), 550)?;
+    check(os::linux::__probe_vdso_elf(&sysv.0) == Some(want_off), 550)?;
 
     // 2. Valid `DT_GNU_HASH`-only ELF64 vDSO resolves to exact `FN_OFF`.
     let (gnu_words, _) = build_synthetic_vdso_elf(true);
     let mut gnu = AlignedElfBuf([0u8; 1024]);
     words_as_bytes(&gnu_words, &mut gnu.0);
-    check(sys::__probe_vdso_elf(&gnu.0) == Some(want_off), 551)?;
+    check(os::linux::__probe_vdso_elf(&gnu.0) == Some(want_off), 551)?;
 
     // 3. Unaligned base pointer (`&sysv.0[1..]`) must be rejected without UB.
-    check(sys::__probe_vdso_elf(&sysv.0[1..]).is_none(), 552)?;
+    check(os::linux::__probe_vdso_elf(&sysv.0[1..]).is_none(), 552)?;
 
     // 4. Non-executable `PT_LOAD` (`PF_X` cleared) must be rejected.
     let mut no_exec = AlignedElfBuf(sysv.0);
     no_exec.0[0x44] = 4; // PF_R only
-    check(sys::__probe_vdso_elf(&no_exec.0).is_none(), 553)?;
+    check(os::linux::__probe_vdso_elf(&no_exec.0).is_none(), 553)?;
 
     // 5. Function offset pointing into an unmapped gap beyond `PT_LOAD` `p_filesz` must be rejected.
     let mut gap_fn = AlignedElfBuf(sysv.0);
     gap_fn.0[0x1a0..0x1a8].copy_from_slice(&0x390u64.to_le_bytes());
-    check(sys::__probe_vdso_elf(&gap_fn.0).is_none(), 554)?;
+    check(os::linux::__probe_vdso_elf(&gap_fn.0).is_none(), 554)?;
 
     // 6. Cyclic `DT_HASH` chain (`chains[1] = 1` self-loop, wrong symbol name) must terminate cleanly.
     let mut cyclic = AlignedElfBuf(sysv.0);
     cyclic.0[0x1c2] ^= 0xff; // corrupt symbol name
     cyclic.0[0x210..0x214].copy_from_slice(&1u32.to_le_bytes()); // self-loop on sym 1
-    check(sys::__probe_vdso_elf(&cyclic.0).is_none(), 555)?;
+    check(os::linux::__probe_vdso_elf(&cyclic.0).is_none(), 555)?;
 
     // 7. Truncated slices `0..0x300` must never read out of bounds (verified under Miri!).
     let step = if cfg!(miri) { 29usize } else { 3usize };
     let mut len = 0usize;
     while len <= 0x300 {
-        check(sys::__probe_vdso_elf(&sysv.0[..len]).is_none(), 556)?;
+        check(os::linux::__probe_vdso_elf(&sysv.0[..len]).is_none(), 556)?;
         len += step;
     }
 
@@ -1592,7 +1589,7 @@ fn test_vdso_elf_parser_and_fuzz() -> Result<(), i32> {
         }
 
         let slice_len = rng.range_usize(work.len()).unwrap_or(0) + 1;
-        let res = sys::__probe_vdso_elf(&work[..slice_len]);
+        let res = os::linux::__probe_vdso_elf(&work[..slice_len]);
         if let Some(off) = res {
             check(off < slice_len, 557)?;
         }

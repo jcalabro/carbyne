@@ -21,9 +21,10 @@ mod linux_only {
         IoUringCqe, IoUringSqe, KernelCapMask, MockSharedRing, ProvidedBufGroup,
     };
     use carbyne_runtime::{
-        DiskIoScheduler, DiskSchedConfig, RuntimeError, SchedGroupId, ShardConfig, UringReactor,
-        UringReactorConfig, shares,
+        DiskIoScheduler, DiskSchedConfig, RuntimeError, SchedGroupId, ShardConfig, TimerPrecision,
+        UringReactor, UringReactorConfig, shares,
     };
+    use carbyne_sys::os::linux::FromRawFd;
     use carbyne_sys::{ProcessArgs, write_stderr_all, write_stdout_all};
     use carbyne_time::{Clock, OsClock};
 
@@ -32,11 +33,13 @@ mod linux_only {
     #[cfg(not(miri))]
     use carbyne_net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     #[cfg(not(miri))]
-    use carbyne_path::{DirFd, FileMode, OpenHow, ResolveFlags};
+    use carbyne_path::{DirFd, FileMode, LeafName, OpenHow, ResolveFlags};
     #[cfg(not(miri))]
     use carbyne_runtime::uring::{BufRegMode, IORING_OP_NOP, LinuxUring, UringConfig, UringTier};
     #[cfg(not(miri))]
     use carbyne_runtime::{InlineSlabConfig, SchedGroupConfig};
+    #[cfg(not(miri))]
+    use carbyne_sys::ErrorKind;
     #[cfg(not(miri))]
     use carbyne_time::Duration;
     #[cfg(not(miri))]
@@ -98,8 +101,8 @@ mod linux_only {
         // 1A. Simulated `ENOSYS` cleanly returns `RuntimeError::UnsupportedKernel`.
         let clock = OsClock::from_args(args);
         let shard_cfg = ShardConfig::new(ShardId::ZERO, Seed::from_u64(0x5400_0001));
-        let r_cfg =
-            UringReactorConfig::new(shard_cfg).with_cap_mask(KernelCapMask::SIMULATE_ENOSYS);
+        let r_cfg = UringReactorConfig::new(shard_cfg, TimerPrecision::Precise)
+            .with_cap_mask(KernelCapMask::SIMULATE_ENOSYS);
 
         match UringReactor::new_in(&mut arena, clock, r_cfg) {
             Err(RuntimeError::UnsupportedKernel) => {}
@@ -108,7 +111,7 @@ mod linux_only {
 
         #[cfg(miri)]
         {
-            let all_cfg = UringReactorConfig::new(shard_cfg);
+            let all_cfg = UringReactorConfig::new(shard_cfg, TimerPrecision::Precise);
             match UringReactor::new_in(&mut arena, clock, all_cfg) {
                 Err(RuntimeError::UnsupportedKernel) => {}
                 _ => fail(12, b"expected UnsupportedKernel under Miri"),
@@ -256,7 +259,7 @@ mod linux_only {
 
             *slot = Some(k);
             let sub = Submission::new(OpDescriptor::WriteAt {
-                handle: RawIoHandle::OsFd(carbyne_sys::Fd::from_raw(3)),
+                handle: RawIoHandle::OsFd(carbyne_sys::Fd::from_raw_fd(3)),
                 offset: 0,
                 len: 128 * 1024,
                 direct: false,
@@ -289,7 +292,7 @@ mod linux_only {
 
             *slot = Some(k);
             let sub = Submission::new(OpDescriptor::ReadAt {
-                handle: RawIoHandle::OsFd(carbyne_sys::Fd::from_raw(3)),
+                handle: RawIoHandle::OsFd(carbyne_sys::Fd::from_raw_fd(3)),
                 offset: 0,
                 len: 4096,
                 direct: false,
@@ -440,7 +443,8 @@ mod linux_only {
         shard_cfg.max_inflight_io = 128;
         shard_cfg.inline_slabs = InlineSlabConfig::new(96, 32, 16);
 
-        let mut r_cfg = UringReactorConfig::new(shard_cfg).with_cap_mask(mask);
+        let mut r_cfg =
+            UringReactorConfig::new(shard_cfg, TimerPrecision::Precise).with_cap_mask(mask);
         r_cfg.uring.direct_file_capacity = 8;
         r_cfg.uring.pbuf_entries = 16;
 
@@ -517,13 +521,32 @@ mod linux_only {
 
         // Create isolated scratch directory in `/tmp`.
         let mut entropy = [0u8; 8];
-        let _ = carbyne_sys::sys::getrandom_fill(&mut entropy);
+        let _ = carbyne_sys::os::entropy::fill(&mut entropy);
         let salt = u64::from_le_bytes(entropy) ^ (tier_idx.wrapping_mul(0x9E37_79B9));
         let mut dir_path_buf = [0u8; 64];
         let dir_path = format_scratch_dir(&mut dir_path_buf, salt);
-        let _ = carbyne_io::mkdir_at_sync(DirFd::AT_FDCWD, dir_path, FileMode::PRIVATE_DIR);
+        let dir_leaf_bytes = dir_path.strip_prefix(b"/tmp/").unwrap_or(dir_path);
+        let mut dir_leaf_c = [0u8; 64];
+        dir_leaf_c[..dir_leaf_bytes.len()].copy_from_slice(dir_leaf_bytes);
+        let Ok(dir_leaf_cstr) =
+            core::ffi::CStr::from_bytes_with_nul(&dir_leaf_c[..=dir_leaf_bytes.len()])
+        else {
+            fail(48, b"dir_leaf_cstr failed");
+        };
+        let Some(dir_leaf) = LeafName::from_cstr(dir_leaf_cstr) else {
+            fail(48, b"dir_leaf failed");
+        };
+        let Ok(tmp_dir) = carbyne_io::open_dir_sync(DirFd::CWD, b"/tmp", ResolveFlags::NONE) else {
+            fail(48, b"open_dir_sync(/tmp) failed");
+        };
+        let tmp_dir_fd = match tmp_dir.raw_handle() {
+            RawIoHandle::OsFd(fd) => DirFd::from_fd(fd),
+            _ => fail(48, b"tmp_dir not OsFd"),
+        };
+        let _ = carbyne_io::mkdir_at_sync(tmp_dir_fd, dir_leaf, FileMode::PRIVATE_DIR);
 
-        let Ok(root_dir) = carbyne_io::open_dir_sync(DirFd::AT_FDCWD, dir_path, ResolveFlags::NONE)
+        let Ok(root_dir) =
+            carbyne_io::open_dir_sync(tmp_dir_fd, dir_leaf_bytes, ResolveFlags::BENEATH)
         else {
             fail(49, b"open_dir_sync(/tmp/carbyne_uring_*) failed");
         };
@@ -546,8 +569,6 @@ mod linux_only {
         let net_done: &LocalVal<bool> = net_done;
 
         let ctx = reactor.ctx();
-        let ring_fd = reactor.raw_ring_fd();
-        let has_msg_ring = reactor.ring().caps().op_msg_ring;
 
         // Task 1: Complete Capability Filesystem + Direct Descriptor + Confinement + ENFILE/ENOSPC Suite.
         if reactor
@@ -568,26 +589,37 @@ mod linux_only {
                     )
                     .await;
                 buf = b1;
-                if esc_res != Err(carbyne_sys::Errno::EXDEV) {
+                if !matches!(esc_res, Err(e) if e.kind() == ErrorKind::NotCapable) {
                     fail(
                         54,
-                        b"RESOLVE_BENEATH failed to reject ../ escape with EXDEV",
+                        b"RESOLVE_BENEATH failed to reject ../ escape with NotCapable",
                     );
                 }
 
-                // `mkdir_at` + `open_file_at` + `write_all_at` + `fsync` + `statx` + `ftruncate` + `fallocate` + `rename_at2`.
+                // `mkdir_at` + `open_dir_at` + `open_file_at` + `write_all_at` + `fsync` + `stat_at` + `ftruncate` + `fallocate` + `rename_at`.
+                let Some(wal_leaf) = LeafName::from_cstr(c"wal") else {
+                    fail(55, b"wal_leaf failed");
+                };
                 let (mk_res, b2) = ctx
-                    .mkdir_at(root_dir_ref, b"wal", FileMode::PRIVATE_DIR, buf, None)
+                    .mkdir_at(root_dir_ref, wal_leaf, FileMode::PRIVATE_DIR, buf, None)
                     .await;
                 buf = b2;
                 if mk_res.is_err() {
                     fail(55, b"mkdir_at failed");
                 }
 
+                let (wd_res, b2b) = ctx
+                    .open_dir_at(root_dir_ref, b"wal", OpenHow::open_dir(), buf, None)
+                    .await;
+                buf = b2b;
+                let Ok(wal_dir) = wd_res else {
+                    fail(55, b"open_dir_at(wal) failed");
+                };
+
                 let (f_res, b3) = ctx
                     .open_file_at(
-                        root_dir_ref,
-                        b"wal/seg0.log",
+                        &wal_dir,
+                        b"seg0.log",
                         OpenHow::create_read_write(FileMode::PRIVATE_FILE),
                         None,
                         buf,
@@ -620,14 +652,17 @@ mod linux_only {
                     fail(59, b"fsync failed");
                 }
 
-                let (st_res, b5) = ctx.statx(root_dir_ref, b"wal/seg0.log", buf, None).await;
+                let Some(seg0_leaf) = LeafName::from_cstr(c"seg0.log") else {
+                    fail(60, b"seg0_leaf failed");
+                };
+                let (st_res, b5) = ctx.stat_at(&wal_dir, seg0_leaf, buf, None).await;
                 buf = b5;
                 let Ok(st) = st_res else {
-                    fail(60, b"statx failed");
+                    fail(60, b"stat_at failed");
                 };
 
-                if st.size != 3000 || !st.is_regular || st.is_dir {
-                    fail(61, b"statx metadata mismatch");
+                if st.size != 3000 || !st.is_file() || st.is_dir() {
+                    fail(61, b"stat_at metadata mismatch");
                 }
 
                 // `ftruncate` extend to 4096 (exercises both `IORING_OP_FTRUNCATE` on 6.9+ & syscall fallback on 6.1/6.6/Tier 3!).
@@ -665,13 +700,16 @@ mod linux_only {
                     fail(67, b"close_raw(file) failed");
                 }
 
-                // Atomic `rename_at2` + `fsync_dir` + `unlink_at`.
+                // Atomic `rename_at` + `fsync_dir` + `unlink_at`.
+                let Some(seg1_leaf) = LeafName::from_cstr(c"seg1.log") else {
+                    fail(68, b"seg1_leaf failed");
+                };
                 let (rn_res, b7) = ctx
-                    .rename_at2(
-                        root_dir_ref,
-                        b"wal/seg0.log",
-                        root_dir_ref,
-                        b"wal/seg1.log",
+                    .rename_at(
+                        &wal_dir,
+                        seg0_leaf,
+                        &wal_dir,
+                        seg1_leaf,
                         carbyne_path::RenameFlags::NONE,
                         buf,
                         None,
@@ -679,18 +717,18 @@ mod linux_only {
                     .await;
                 buf = b7;
                 if rn_res.is_err() {
-                    fail(68, b"rename_at2 failed");
+                    fail(68, b"rename_at failed");
                 }
 
-                if ctx.fsync_dir(root_dir_ref, None).await.is_err() {
+                if ctx.fsync_dir(&wal_dir, None).await.is_err() {
                     fail(69, b"fsync_dir failed");
                 }
 
                 // Direct descriptor (`IORING_FILE_INDEX_ALLOC`) lifecycle + `-ENFILE` table exhaustion!
                 let (df_res, b8) = ctx
                     .open_file_direct_at(
-                        root_dir_ref,
-                        b"wal/seg1.log",
+                        &wal_dir,
+                        b"seg1.log",
                         OpenHow::create_read_write(FileMode::PRIVATE_FILE),
                         None,
                         buf,
@@ -716,14 +754,13 @@ mod linux_only {
                     fail(73, b"IORING_OP_CLOSE on DirectSlot failed");
                 }
 
+                let _ = ctx.close_raw(wal_dir.into_raw(), None).await;
                 drop(buf);
 
                 // Optional deterministic `-ENOSPC` verification when `/tmp/carbyne_full` (64K tmpfs) is mounted!
-                if let Ok(full_dir) = carbyne_io::open_dir_sync(
-                    DirFd::AT_FDCWD,
-                    b"/tmp/carbyne_full",
-                    ResolveFlags::NONE,
-                ) {
+                if let Ok(full_dir) =
+                    carbyne_io::open_dir_sync(DirFd::CWD, b"/tmp/carbyne_full", ResolveFlags::NONE)
+                {
                     let Some(mut fbuf) = io_pool.acquire_one() else {
                         fail(78, b"acquire fbuf failed");
                     };
@@ -747,23 +784,27 @@ mod linux_only {
                         for blk in 0..64u64 {
                             let (wr, fbn) = ctx.write_at(&ffile, blk * 4096, fbuf, None).await;
                             fbuf = fbn;
-                            if wr == Err(carbyne_sys::Errno::ENOSPC) {
+                            if matches!(wr, Err(e) if e.kind() == ErrorKind::NoSpace) {
                                 saw_enospc = true;
                                 break;
                             }
                         }
 
                         let _ = ctx.close_raw(ffile.into_raw(), None).await;
-                        let (_, fbu) = ctx
-                            .unlink_at(
-                                &full_dir,
-                                b"fill.bin",
-                                carbyne_path::UnlinkFlags::NONE,
-                                fbuf,
-                                None,
-                            )
-                            .await;
-                        drop(fbu);
+                        if let Some(fill_leaf) = LeafName::from_cstr(c"fill.bin") {
+                            let (_, fbu) = ctx
+                                .unlink_at(
+                                    &full_dir,
+                                    fill_leaf,
+                                    carbyne_path::UnlinkFlags::NONE,
+                                    fbuf,
+                                    None,
+                                )
+                                .await;
+                            drop(fbu);
+                        } else {
+                            drop(fbuf);
+                        }
                         if !saw_enospc {
                             fail(79, b"expected ENOSPC on 64K /tmp/carbyne_full tmpfs");
                         }
@@ -772,26 +813,6 @@ mod linux_only {
                     }
 
                     let _ = ctx.close_raw(full_dir.into_raw(), None).await;
-                }
-
-                // Test `IORING_OP_MSG_RING` self-injection on Tier 1/2 (or `EOPNOTSUPP` on Tier 3).
-                let (mr_res, _) = ctx
-                    .submit_io(
-                        Submission::new(OpDescriptor::MsgRing {
-                            target_ring_fd: ring_fd,
-                            user_data: Completion::INTERNAL_WAKEUP_USER_DATA,
-                            val: 77,
-                        }),
-                        DmaResource::None,
-                        None,
-                    )
-                    .await;
-                if has_msg_ring {
-                    if mr_res.is_err() {
-                        fail(80, b"IORING_OP_MSG_RING failed on Tier 1/2");
-                    }
-                } else if mr_res != Err(carbyne_sys::Errno::EOPNOTSUPP) {
-                    fail(81, b"expected EOPNOTSUPP for MSG_RING on Tier 3");
                 }
 
                 fs_done.set(true);
@@ -934,7 +955,7 @@ mod linux_only {
 
                     #[allow(clippy::cast_possible_wrap)]
                     let conn = carbyne_io::TcpConn::from_raw(RawIoHandle::OsFd(
-                        carbyne_sys::Fd::from_raw(raw_fd as i32),
+                        carbyne_sys::Fd::from_raw_fd(raw_fd as i32),
                     ));
 
                     if idx == 0 {
@@ -1015,10 +1036,11 @@ mod linux_only {
                     }
                 }
 
-                // 2C. Deadline timeout on parked `accept` returns `Err(Errno::ETIMEDOUT)` cleanly!
+                // 2C. Deadline timeout on parked `accept` returns `Err(TimedOut)` cleanly!
                 let dl = ctx.deadline_in(Duration::from_millis_saturating(5));
-                if ctx.accept(&listener, Some(dl)).await != Err(carbyne_sys::Errno::ETIMEDOUT) {
-                    fail(107, b"expected ETIMEDOUT on idle accept with 5ms deadline");
+                if !matches!(ctx.accept(&listener, Some(dl)).await, Err(e) if e.kind() == ErrorKind::TimedOut)
+                {
+                    fail(107, b"expected TimedOut on idle accept with 5ms deadline");
                 }
 
                 let _ = ctx.close_raw(listener.into_raw(), None).await;
@@ -1139,7 +1161,7 @@ mod linux_only {
                     )
                     .await;
                 buf = b10;
-                if over_res != Err(carbyne_sys::Errno::ENFILE) {
+                if !matches!(over_res, Err(e) if e.kind() == ErrorKind::TooManyOpenFiles) {
                     fail(75, b"expected ENFILE when direct descriptor table is full");
                 }
 
@@ -1151,20 +1173,34 @@ mod linux_only {
                     }
                 }
 
+                let (wd_res, b10b) = ctx
+                    .open_dir_at(root_dir_ref, b"wal", OpenHow::open_dir(), buf, None)
+                    .await;
+                buf = b10b;
+                let Ok(wal_dir) = wd_res else {
+                    fail(77, b"open_dir_at(wal) cleanup failed");
+                };
+                let Some(seg1_leaf) = LeafName::from_cstr(c"seg1.log") else {
+                    fail(77, b"seg1_leaf cleanup failed");
+                };
                 let (u1, b11) = ctx
                     .unlink_at(
-                        root_dir_ref,
-                        b"wal/seg1.log",
+                        &wal_dir,
+                        seg1_leaf,
                         carbyne_path::UnlinkFlags::NONE,
                         buf,
                         None,
                     )
                     .await;
                 buf = b11;
+                let _ = ctx.close_raw(wal_dir.into_raw(), None).await;
+                let Some(wal_leaf) = LeafName::from_cstr(c"wal") else {
+                    fail(77, b"wal_leaf cleanup failed");
+                };
                 let (u2, b12) = ctx
                     .unlink_at(
                         root_dir_ref,
-                        b"wal",
+                        wal_leaf,
                         carbyne_path::UnlinkFlags::REMOVEDIR,
                         buf,
                         None,
@@ -1190,16 +1226,15 @@ mod linux_only {
             fail(118, b"IoPool buffer leak after 3-tier functional pass");
         }
 
-        let _ = carbyne_sys::sys::close_fd(match root_dir_ref.raw_handle() {
-            RawIoHandle::OsFd(fd) => fd,
-            _ => carbyne_sys::Fd::from_raw(-1),
-        });
+        if let RawIoHandle::OsFd(fd) = root_dir_ref.raw_handle() {
+            let _ = carbyne_sys::os::fs::close(fd);
+        }
 
-        let _ = carbyne_io::unlink_at_sync(
-            DirFd::AT_FDCWD,
-            dir_path,
-            carbyne_path::UnlinkFlags::REMOVEDIR,
-        );
+        let _ =
+            carbyne_io::unlink_at_sync(tmp_dir_fd, dir_leaf, carbyne_path::UnlinkFlags::REMOVEDIR);
+        if let RawIoHandle::OsFd(fd) = tmp_dir.into_raw() {
+            let _ = carbyne_sys::os::fs::close(fd);
+        }
 
         Ok(())
     }
@@ -1217,8 +1252,8 @@ mod linux_only {
         let mut shard_cfg = ShardConfig::new(ShardId::ZERO, Seed::from_u64(0xCA4C_E100));
         shard_cfg.max_tasks = 32;
         shard_cfg.max_inflight_io = 256;
-        let mut r_cfg =
-            UringReactorConfig::new(shard_cfg).with_disk_sched(DiskSchedConfig::disabled());
+        let mut r_cfg = UringReactorConfig::new(shard_cfg, TimerPrecision::Precise)
+            .with_disk_sched(DiskSchedConfig::disabled());
         r_cfg.uring.sq_entries = 256;
         r_cfg.uring.cq_entries = 512;
 
@@ -1241,7 +1276,7 @@ mod linux_only {
 
         let _ = reactor.register_io_pool(io_pool);
 
-        let Ok((pipe_r, pipe_w)) = carbyne_sys::sys::pipe_nonblock() else {
+        let Ok((pipe_r, pipe_w)) = carbyne_sys::os::fs::pipe_nonblock() else {
             fail(122, b"pipe_nonblock failed");
         };
 
@@ -1280,7 +1315,7 @@ mod linux_only {
                 let mut fut = ctx.submit_io(sub, DmaResource::ReadBuf(buf), None);
                 let _ = core::pin::Pin::new(&mut fut).poll(&mut poll_cx);
                 if i.trailing_zeros() >= 2 {
-                    let _ = carbyne_sys::sys::write(pipe_w, &pattern);
+                    let _ = carbyne_sys::os::fs::write(pipe_w, &pattern);
                 }
 
                 *slot = Some(fut);
@@ -1290,7 +1325,7 @@ mod linux_only {
                 fail(126, b"reactor.tick(false) failed during submit");
             }
 
-            let _ = carbyne_sys::sys::write(pipe_w, &pattern);
+            let _ = carbyne_sys::os::fs::write(pipe_w, &pattern);
             for (i, slot) in futs.iter_mut().take(wave).enumerate() {
                 if (i & 1) == 0 {
                     let _ = slot.take();
@@ -1355,7 +1390,7 @@ mod linux_only {
             }
 
             let mut drain_tmp = [0u8; 512];
-            while let Ok(n) = carbyne_sys::sys::read_fd(pipe_r, &mut drain_tmp) {
+            while let Ok(n) = carbyne_sys::os::fs::read(pipe_r, &mut drain_tmp) {
                 if n == 0 {
                     break;
                 }
@@ -1414,8 +1449,8 @@ mod linux_only {
             }
         }
 
-        let _ = carbyne_sys::sys::close_fd(pipe_r);
-        let _ = carbyne_sys::sys::close_fd(pipe_w);
+        let _ = carbyne_sys::os::fs::close(pipe_r);
+        let _ = carbyne_sys::os::fs::close(pipe_w);
     }
 
     /// Torture Gate 2: Flood 16,384 completions into a 128-entry CQ ring (`IORING_SQ_CQ_OVERFLOW`)
@@ -1447,7 +1482,7 @@ mod linux_only {
         // After 128 CQEs fill the CQ ring, Batch 3 overflows into the kernel's `cq_overflow_list`
         // and raises `IORING_SQ_CQ_OVERFLOW`. On Linux 6.8+, all 16,256 excess CQEs accumulate in
         // `cq_overflow_list` before reaping; on pre-6.8 LTS kernels (`6.1`, `6.6`), Batch 4 returns
-        // `Err(Errno::EBUSY)` while `IORING_SQ_CQ_OVERFLOW` is set, exercising backpressure reaping!
+        // `ErrorKind::Busy` while `IORING_SQ_CQ_OVERFLOW` is set, exercising backpressure reaping!
         let mut batch = [Completion {
             user_data: 0,
             result: Ok(0),
@@ -1488,7 +1523,7 @@ mod linux_only {
 
                         break;
                     }
-                    Err(carbyne_sys::Errno::EBUSY) => {
+                    Err(e) if e.kind() == ErrorKind::Busy => {
                         if !ring.is_cq_overflowing() {
                             fail(134, b"unexpected EBUSY without IORING_SQ_CQ_OVERFLOW");
                         }
@@ -1593,7 +1628,8 @@ mod linux_only {
             fsync_virtual_bytes: 16_384,
         };
 
-        let r_cfg = UringReactorConfig::new(shard_cfg).with_disk_sched(ds_cfg);
+        let r_cfg =
+            UringReactorConfig::new(shard_cfg, TimerPrecision::Precise).with_disk_sched(ds_cfg);
         let Ok(mut reactor) = UringReactor::new_in(&mut arena, clock, r_cfg) else {
             fail(140, b"UringReactor::new_in DiskFQ failed");
         };
@@ -1610,12 +1646,31 @@ mod linux_only {
         let _ = reactor.register_io_pool(io_pool);
 
         let mut entropy = [0u8; 8];
-        let _ = carbyne_sys::sys::getrandom_fill(&mut entropy);
+        let _ = carbyne_sys::os::entropy::fill(&mut entropy);
         let mut dir_buf = [0u8; 64];
         let dir_path = format_scratch_dir(&mut dir_buf, u64::from_le_bytes(entropy) ^ 0xFA12);
-        let _ = carbyne_io::mkdir_at_sync(DirFd::AT_FDCWD, dir_path, FileMode::PRIVATE_DIR);
+        let dir_leaf_bytes = dir_path.strip_prefix(b"/tmp/").unwrap_or(dir_path);
+        let mut dir_leaf_c = [0u8; 64];
+        dir_leaf_c[..dir_leaf_bytes.len()].copy_from_slice(dir_leaf_bytes);
+        let Ok(dir_leaf_cstr) =
+            core::ffi::CStr::from_bytes_with_nul(&dir_leaf_c[..=dir_leaf_bytes.len()])
+        else {
+            fail(143, b"dir_leaf_cstr DiskFQ failed");
+        };
+        let Some(dir_leaf) = LeafName::from_cstr(dir_leaf_cstr) else {
+            fail(143, b"dir_leaf DiskFQ failed");
+        };
+        let Ok(tmp_dir) = carbyne_io::open_dir_sync(DirFd::CWD, b"/tmp", ResolveFlags::NONE) else {
+            fail(143, b"open_dir_sync(/tmp) DiskFQ failed");
+        };
+        let tmp_dir_fd = match tmp_dir.raw_handle() {
+            RawIoHandle::OsFd(fd) => DirFd::from_fd(fd),
+            _ => fail(143, b"tmp_dir DiskFQ not OsFd"),
+        };
+        let _ = carbyne_io::mkdir_at_sync(tmp_dir_fd, dir_leaf, FileMode::PRIVATE_DIR);
 
-        let Ok(dir_cap) = carbyne_io::open_dir_sync(DirFd::AT_FDCWD, dir_path, ResolveFlags::NONE)
+        let Ok(dir_cap) =
+            carbyne_io::open_dir_sync(tmp_dir_fd, dir_leaf_bytes, ResolveFlags::BENEATH)
         else {
             fail(143, b"open_dir_sync DiskFQ failed");
         };
@@ -1701,16 +1756,16 @@ mod linux_only {
                     }
 
                     let _ = ctx.close_raw(f.into_raw(), None).await;
-                    let (_, bu) = ctx
-                        .unlink_at(
-                            dir_ref,
-                            &name[..4],
-                            carbyne_path::UnlinkFlags::NONE,
-                            buf,
-                            None,
-                        )
-                        .await;
-                    drop(bu);
+                    if let Ok(c_name) = core::ffi::CStr::from_bytes_with_nul(&name)
+                        && let Some(leaf) = LeafName::from_cstr(c_name)
+                    {
+                        let (_, bu) = ctx
+                            .unlink_at(dir_ref, leaf, carbyne_path::UnlinkFlags::NONE, buf, None)
+                            .await;
+                        drop(bu);
+                    } else {
+                        drop(buf);
+                    }
                 })
                 .is_err()
             {
@@ -1791,16 +1846,14 @@ mod linux_only {
                 }
 
                 let _ = ctx.close_raw(fg_file.into_raw(), None).await;
-                let (_, bu) = ctx
-                    .unlink_at(
-                        dir_ref,
-                        b"fg.dat",
-                        carbyne_path::UnlinkFlags::NONE,
-                        buf,
-                        None,
-                    )
-                    .await;
-                drop(bu);
+                if let Some(fg_leaf) = LeafName::from_cstr(c"fg.dat") {
+                    let (_, bu) = ctx
+                        .unlink_at(dir_ref, fg_leaf, carbyne_path::UnlinkFlags::NONE, buf, None)
+                        .await;
+                    drop(bu);
+                } else {
+                    drop(buf);
+                }
             })
             .is_err()
         {
@@ -1818,16 +1871,15 @@ mod linux_only {
             );
         }
 
-        let _ = carbyne_sys::sys::close_fd(match dir_ref.raw_handle() {
-            RawIoHandle::OsFd(fd) => fd,
-            _ => carbyne_sys::Fd::from_raw(-1),
-        });
+        if let RawIoHandle::OsFd(fd) = dir_ref.raw_handle() {
+            let _ = carbyne_sys::os::fs::close(fd);
+        }
 
-        let _ = carbyne_io::unlink_at_sync(
-            DirFd::AT_FDCWD,
-            dir_path,
-            carbyne_path::UnlinkFlags::REMOVEDIR,
-        );
+        let _ =
+            carbyne_io::unlink_at_sync(tmp_dir_fd, dir_leaf, carbyne_path::UnlinkFlags::REMOVEDIR);
+        if let RawIoHandle::OsFd(fd) = tmp_dir.into_raw() {
+            let _ = carbyne_sys::os::fs::close(fd);
+        }
     }
 
     /// Torture Gate 4: Zero minor/major page faults across 1,000,000 live `io_uring` operations!
@@ -1841,8 +1893,8 @@ mod linux_only {
         let mut shard_cfg = ShardConfig::new(ShardId::ZERO, Seed::from_u64(0x0FA0_1700));
         shard_cfg.max_tasks = 16;
         shard_cfg.max_inflight_io = 128;
-        let mut r_cfg =
-            UringReactorConfig::new(shard_cfg).with_disk_sched(DiskSchedConfig::disabled());
+        let mut r_cfg = UringReactorConfig::new(shard_cfg, TimerPrecision::Precise)
+            .with_disk_sched(DiskSchedConfig::disabled());
         r_cfg.uring.sq_entries = 128;
         r_cfg.uring.cq_entries = 256;
         r_cfg.uring.direct_file_capacity = 0;
@@ -1862,7 +1914,7 @@ mod linux_only {
         };
 
         let _ = reactor.register_io_pool(io_pool);
-        let Ok((pipe_r, pipe_w)) = carbyne_sys::sys::pipe_nonblock() else {
+        let Ok((pipe_r, pipe_w)) = carbyne_sys::os::fs::pipe_nonblock() else {
             fail(170, b"pipe_nonblock zero-fault failed");
         };
 
@@ -1894,8 +1946,8 @@ mod linux_only {
             fail(172, b"page_fault_counts after failed");
         };
 
-        let _ = carbyne_sys::sys::close_fd(pipe_r);
-        let _ = carbyne_sys::sys::close_fd(pipe_w);
+        let _ = carbyne_sys::os::fs::close(pipe_r);
+        let _ = carbyne_sys::os::fs::close(pipe_w);
 
         let minor_delta = after.minor.saturating_sub(before.minor);
         let major_delta = after.major.saturating_sub(before.major);
@@ -1981,7 +2033,7 @@ mod linux_only {
         let mut shard_cfg = ShardConfig::new(ShardId::ZERO, Seed::from_u64(0x9BC7_1101));
         shard_cfg.max_tasks = 16;
         shard_cfg.max_inflight_io = 64;
-        let mut r_cfg = UringReactorConfig::new(shard_cfg);
+        let mut r_cfg = UringReactorConfig::new(shard_cfg, TimerPrecision::Precise);
         r_cfg.uring.pbuf_entries = 8;
         r_cfg.uring.pbuf_incremental = true;
 

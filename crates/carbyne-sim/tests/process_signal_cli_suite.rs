@@ -21,7 +21,7 @@ use carbyne_sim::{
     SimCliMode, SimCliOptions, SimConfig, SimEngine, SwarmCampaignConfig, SwarmProgress,
     SwarmProgressReporter, SwarmRunner, format_progress_line, map_sim_memory, parse_stats_interval,
 };
-use carbyne_sys::{Errno, ProcessArgs};
+use carbyne_sys::{ErrorKind, ProcessArgs};
 use carbyne_time::{Deadline, Duration, ManualClock};
 
 fn fail(code: i32, msg: &[u8]) -> ! {
@@ -488,19 +488,12 @@ fn verify_simulated_signals_processes_and_pipes() {
 
             let mut decoded = [SignalInfo {
                 signal: Signal::SIGINT,
-                errno: 0,
-                code: 0,
-                sender_pid: 0,
-                sender_uid: 0,
-                status: 0,
-                value_u64: 0,
             }; 4];
 
             if carbyne_runtime::signal::SignalCap::decode_batch(buf.as_slice(), &mut decoded) != 3
                 || decoded[0].signal != Signal::SIGINT
                 || decoded[1].signal != Signal::SIGUSR1
                 || decoded[2].signal != Signal::SIGTERM
-                || decoded[1].sender_pid != 4242
             {
                 fail(47, b"decoded virtual SignalInfo batch mismatch");
             }
@@ -512,11 +505,11 @@ fn verify_simulated_signals_processes_and_pipes() {
                 fail(48, b"expected SIGHUP wakeup on parked virtual SignalCap");
             };
 
-            if hup_info.signal != Signal::SIGHUP || hup_info.sender_pid != 7777 {
+            if hup_info.signal != Signal::SIGHUP {
                 fail(48, b"parked SIGHUP info mismatch");
             }
 
-            // 3. `recv_one` with short `Deadline` must cancel cleanly with `ETIMEDOUT`:
+            // 3. `recv_one` with short `Deadline` must cancel cleanly with `TimedOut`:
             let dl = Deadline::at(
                 ctx.now()
                     .saturating_add(Duration::from_millis_saturating(5)),
@@ -524,8 +517,8 @@ fn verify_simulated_signals_processes_and_pipes() {
 
             let (to_res, b2) = sig_cap.recv_one(ctx, buf, Some(dl)).await;
             buf = b2;
-            if to_res != Err(Errno::ETIMEDOUT) {
-                fail(48, b"expected ETIMEDOUT on virtual SignalCap::recv_one");
+            if !to_res.is_err_and(|e| e.kind() == ErrorKind::TimedOut) {
+                fail(48, b"expected TimedOut on virtual SignalCap::recv_one");
             }
 
             // 3. Read virtual pipe until `EOF`:
@@ -539,14 +532,18 @@ fn verify_simulated_signals_processes_and_pipes() {
 
             let _ = pipe_rx.close(ctx).await;
 
-            // 4. `vchild_ok.wait` with short deadline must return `Err(Errno::ETIMEDOUT)`:
+            // 4. `vchild_ok.wait` with short deadline must return `TimedOut`:
             let c_dl = Deadline::at(
                 ctx.now()
                     .saturating_add(Duration::from_millis_saturating(5)),
             );
 
-            if vchild_ok.wait(ctx, Some(c_dl)).await != Err(Errno::ETIMEDOUT) {
-                fail(50, b"expected ETIMEDOUT on virtual ChildProcess::wait");
+            if !vchild_ok
+                .wait(ctx, Some(c_dl))
+                .await
+                .is_err_and(|e| e.kind() == ErrorKind::TimedOut)
+            {
+                fail(50, b"expected TimedOut on virtual ChildProcess::wait");
             }
 
             // 5. Await actual exits triggered by simulation driver:
@@ -570,26 +567,14 @@ fn verify_simulated_signals_processes_and_pipes() {
 
     // Queue signals in reverse signo order + duplicate standard `SIGUSR1` + unmasked `SIGUSR2` ->
     // `SimIpc` coalesces the duplicate `SIGUSR1` and dequeues lowest `signo` first (`SIGINT`, `SIGUSR1`, `SIGTERM`):
-    for (sig, pid) in [
-        (Signal::SIGTERM, 1003),
-        (Signal::SIGUSR2, 9999),
-        (Signal::SIGUSR1, 4242),
-        (Signal::SIGUSR1, 8888),
-        (Signal::SIGINT, 1001),
+    for sig in [
+        Signal::SIGTERM,
+        Signal::SIGUSR2,
+        Signal::SIGUSR1,
+        Signal::SIGUSR1,
+        Signal::SIGINT,
     ] {
-        sim.inject_signal(
-            0,
-            ShardId::ZERO,
-            SignalInfo {
-                signal: sig,
-                errno: 0,
-                code: 0,
-                sender_pid: pid,
-                sender_uid: 1000,
-                status: 0,
-                value_u64: 77,
-            },
-        );
+        sim.inject_signal(0, ShardId::ZERO, SignalInfo { signal: sig });
     }
 
     // Step simulation so `recv_batch` drains the 3 queued signals and parks on `recv_one`:
@@ -601,12 +586,6 @@ fn verify_simulated_signals_processes_and_pipes() {
         ShardId::ZERO,
         SignalInfo {
             signal: Signal::SIGHUP,
-            errno: 0,
-            code: 0,
-            sender_pid: 7777,
-            sender_uid: 1000,
-            status: 0,
-            value_u64: 88,
         },
     );
 

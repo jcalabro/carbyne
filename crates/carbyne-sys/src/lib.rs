@@ -14,21 +14,26 @@
 
 mod args;
 pub mod cpu;
+pub mod error;
 mod imp;
 pub mod invariant;
 #[doc(hidden)]
 pub mod mem;
+pub mod os;
 pub mod process;
-pub mod sys;
+pub mod signal;
+pub(crate) mod sys;
 pub mod topology;
 
 use core::fmt;
 
-pub use args::{Args, AuxEntries, AuxEntry, AuxKey, EnvEntry, Envs, ProcessArgs};
-#[doc(hidden)]
-pub use args::{StackArgs, SyntheticAux, SyntheticStackFrame};
+pub use args::{Args, EnvEntry, Envs, ProcessArgs, StartInfo};
 pub use cpu::CpuFeatures;
-pub use sys::{Errno, Fd, PageFaults, monotonic_nanos, page_fault_counts};
+pub use error::{CodeSpace, ErrorKind, OsError};
+pub use sys::{Fd, PageFaults};
+
+#[cfg(target_os = "linux")]
+pub(crate) use sys::Errno;
 
 /// Zero-indexed logical shard identifier within a node (`0..max_shards`).
 #[repr(transparent)]
@@ -70,24 +75,32 @@ impl fmt::Display for ShardId {
     }
 }
 
-pub fn write_stdout(bytes: &[u8]) -> Result<usize, Errno> {
-    sys::write(Fd::STDOUT, bytes)
+pub fn monotonic_nanos() -> Result<u64, OsError> {
+    os::time::now_nanos(os::time::ClockId::Monotonic)
 }
 
-pub fn write_stderr(bytes: &[u8]) -> Result<usize, Errno> {
-    sys::write(Fd::STDERR, bytes)
+pub fn page_fault_counts() -> Result<PageFaults, OsError> {
+    os::mem::page_fault_counts()
 }
 
-pub fn write_stdout_all(bytes: &[u8]) -> Result<(), Errno> {
-    sys::write_all(Fd::STDOUT, bytes)
+pub fn write_stdout(bytes: &[u8]) -> Result<usize, OsError> {
+    os::fs::write(Fd::STDOUT, bytes)
 }
 
-pub fn write_stderr_all(bytes: &[u8]) -> Result<(), Errno> {
-    sys::write_all(Fd::STDERR, bytes)
+pub fn write_stderr(bytes: &[u8]) -> Result<usize, OsError> {
+    os::fs::write(Fd::STDERR, bytes)
+}
+
+pub fn write_stdout_all(bytes: &[u8]) -> Result<(), OsError> {
+    os::start::write_stdout_all(bytes)
+}
+
+pub fn write_stderr_all(bytes: &[u8]) -> Result<(), OsError> {
+    os::start::write_stderr_all(bytes)
 }
 
 pub fn exit(code: i32) -> ! {
-    sys::exit_group(code)
+    os::start::exit(code)
 }
 
 /// Internal symbol anchors referenced by `entry!` so single-pass and multi-pass linkers
@@ -108,13 +121,13 @@ pub use sys::__carbyne_miri_start;
 
 /// Expands to the object-format link section name for runtime-dispatched ISA kernels.
 ///
-/// - Apple Mach-O targets (`macos`, `ios`): `"__TEXT,__carbyne_isa"`
+/// - Apple Mach-O targets (`macos`, `ios`): `"__TEXT,__carbyne_isa,regular,pure_instructions"`
 /// - ELF / COFF / other targets: `".carbyne_isa"`
 #[cfg(target_vendor = "apple")]
 #[macro_export]
 macro_rules! isa_section {
     () => {
-        "__TEXT,__carbyne_isa"
+        "__TEXT,__carbyne_isa,regular,pure_instructions"
     };
 }
 
@@ -131,6 +144,7 @@ macro_rules! isa_section {
 }
 
 /// Registers `$main: fn(carbyne_sys::ProcessArgs) -> i32` as the program entry point.
+#[cfg(not(feature = "hosted"))]
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {
@@ -165,7 +179,7 @@ macro_rules! entry {
 #[cfg(all(not(test), not(feature = "hosted")))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
-    let _ = write_stderr_all(b"panic\n");
+    let _ = os::start::write_stderr_all(b"panic\n");
     #[cfg(target_vendor = "apple")]
     {
         imp::darwin::abort()

@@ -13,7 +13,8 @@ fn main(_args: carbyne_sys::ProcessArgs) -> i32 {
 
 #[cfg(target_os = "linux")]
 mod linux_only {
-    use carbyne_sys::{AuxKey, ProcessArgs};
+    use carbyne_sys::ProcessArgs;
+    use carbyne_sys::os::linux::{AuxKey, aux_value};
     use core::hint::black_box;
 
     carbyne_sys::entry!(main);
@@ -141,18 +142,19 @@ mod linux_only {
         }
 
         // Kernel ELF auxiliary vector invariants across Linux 2.6..7.x+:
-        let page_sz = args.page_size();
+        let start = args.start_info();
+        let page_sz = start.page_size();
         check(page_sz >= 4096 && page_sz.is_power_of_two(), 22)?;
-        check(args.aux_value(AuxKey::PAGESZ) == Some(page_sz), 23)?;
-        check(args.aux_value(AuxKey::PHDR).unwrap_or(0) != 0, 24)?;
-        check(args.aux_value(AuxKey::PHENT).unwrap_or(0) >= 32, 25)?;
-        check(args.aux_value(AuxKey::PHNUM).unwrap_or(0) >= 2, 26)?;
+        check(aux_value(&start, AuxKey::PAGESZ) == Some(page_sz), 23)?;
+        check(aux_value(&start, AuxKey::PHDR).unwrap_or(0) != 0, 24)?;
+        check(aux_value(&start, AuxKey::PHENT).unwrap_or(0) >= 32, 25)?;
+        check(aux_value(&start, AuxKey::PHNUM).unwrap_or(0) >= 2, 26)?;
 
         // `AT_ENTRY` placed by `fs/binfmt_elf.c` must match our `_start` symbol address!
         let expected_entry = (carbyne_sys::__carbyne_start as *const ()).addr();
-        check(args.aux_value(AuxKey::ENTRY) == Some(expected_entry), 27)?;
+        check(aux_value(&start, AuxKey::ENTRY) == Some(expected_entry), 27)?;
 
-        let rnd = args.random_bytes().ok_or(28)?;
+        let rnd = start.startup_random().ok_or(28)?;
         check(black_box(rnd).len() == 16, 29)?;
 
         if let Some(expected_env) = args.env(b"CARBYNE_EXPECT_ENV") {

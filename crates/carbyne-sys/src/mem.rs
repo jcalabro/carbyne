@@ -944,54 +944,455 @@ unsafe fn copy_small_up_to_32_aarch64(dst: *mut u8, src: *const u8, n: usize) {
     }
 }
 
+/// Disjoint copy (`n > 0`) on `AArch64` (`memcpy` fast path).
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[inline]
+#[allow(
+    unsafe_code,
+    clippy::too_many_lines,
+    clippy::multiple_unsafe_ops_per_block
+)]
+unsafe fn copy_disjoint_aarch64(dst: *mut u8, src: *const u8, n: usize) {
+    #[cfg(target_feature = "neon")]
+    // SAFETY: `n > 0` and `[dst..dst+n]` does not overlap `[src..src+n]`.
+    // Explicit caller-saved SIMD registers (`v0..v7`) guarantee zero `d8..d15` spills.
+    unsafe {
+        if n < 64 {
+            if n >= 32 {
+                core::arch::asm!(
+                    "add {se}, {src}, {n}",
+                    "add {de}, {dst}, {n}",
+                    "ldp q0, q1, [{src}]",
+                    "ldp q2, q3, [{se}, #-32]",
+                    "stp q0, q1, [{dst}]",
+                    "stp q2, q3, [{de}, #-32]",
+                    src = in(reg) src,
+                    dst = in(reg) dst,
+                    n = in(reg) n,
+                    se = out(reg) _,
+                    de = out(reg) _,
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    out("v3") _,
+                    options(nostack, preserves_flags),
+                );
+            } else if n >= 16 {
+                core::arch::asm!(
+                    "add {se}, {src}, {n}",
+                    "add {de}, {dst}, {n}",
+                    "ldr q0, [{src}]",
+                    "ldur q1, [{se}, #-16]",
+                    "str q0, [{dst}]",
+                    "stur q1, [{de}, #-16]",
+                    src = in(reg) src,
+                    dst = in(reg) dst,
+                    n = in(reg) n,
+                    se = out(reg) _,
+                    de = out(reg) _,
+                    out("v0") _,
+                    out("v1") _,
+                    options(nostack, preserves_flags),
+                );
+            } else {
+                copy_small_lt16_aarch64(dst, src, n);
+            }
+            return;
+        }
+
+        if n <= 128 {
+            if n == 64 {
+                core::arch::asm!(
+                    "ldp q0, q1, [{src}]",
+                    "ldp q2, q3, [{src}, #32]",
+                    "stp q0, q1, [{dst}]",
+                    "stp q2, q3, [{dst}, #32]",
+                    src = in(reg) src,
+                    dst = in(reg) dst,
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    out("v3") _,
+                    options(nostack, preserves_flags),
+                );
+            } else if n <= 96 {
+                core::arch::asm!(
+                    "add {se}, {src}, {n}",
+                    "add {de}, {dst}, {n}",
+                    "ldp q0, q1, [{src}]",
+                    "ldp q2, q3, [{src}, #32]",
+                    "ldp q4, q5, [{se}, #-32]",
+                    "stp q0, q1, [{dst}]",
+                    "stp q2, q3, [{dst}, #32]",
+                    "stp q4, q5, [{de}, #-32]",
+                    src = in(reg) src,
+                    dst = in(reg) dst,
+                    n = in(reg) n,
+                    se = out(reg) _,
+                    de = out(reg) _,
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    out("v3") _,
+                    out("v4") _,
+                    out("v5") _,
+                    options(nostack, preserves_flags),
+                );
+            } else {
+                core::arch::asm!(
+                    "add {se}, {src}, {n}",
+                    "add {de}, {dst}, {n}",
+                    "ldp q0, q1, [{src}]",
+                    "ldp q2, q3, [{src}, #32]",
+                    "ldp q4, q5, [{se}, #-64]",
+                    "ldp q6, q7, [{se}, #-32]",
+                    "stp q0, q1, [{dst}]",
+                    "stp q2, q3, [{dst}, #32]",
+                    "stp q4, q5, [{de}, #-64]",
+                    "stp q6, q7, [{de}, #-32]",
+                    src = in(reg) src,
+                    dst = in(reg) dst,
+                    n = in(reg) n,
+                    se = out(reg) _,
+                    de = out(reg) _,
+                    out("v0") _,
+                    out("v1") _,
+                    out("v2") _,
+                    out("v3") _,
+                    out("v4") _,
+                    out("v5") _,
+                    out("v6") _,
+                    out("v7") _,
+                    options(nostack, preserves_flags),
+                );
+            }
+            return;
+        }
+
+        // `n >= 128 KiB`: align `d` to 128 B (full cache line) and stream 128 B/iter with
+        // `ldnp`/`stnp` so each iteration emits a full 128 B non-temporal cache-line write.
+        if n >= 131_072 {
+            core::arch::asm!(
+                "add {se}, {s}, {n}",
+                "add {de}, {d}, {n}",
+                "and {tmp}, {d}, #127",
+                "cbz {tmp}, 0f",
+                "ldp q0, q1, [{s}]",
+                "ldp q2, q3, [{s}, #32]",
+                "ldp q4, q5, [{s}, #64]",
+                "ldp q6, q7, [{s}, #96]",
+                "stp q0, q1, [{d}]",
+                "stp q2, q3, [{d}, #32]",
+                "stp q4, q5, [{d}, #64]",
+                "stp q6, q7, [{d}, #96]",
+                "mov {limit}, #128",
+                "sub {tmp}, {limit}, {tmp}",
+                "add {d}, {d}, {tmp}",
+                "add {s}, {s}, {tmp}",
+                "0:",
+                "sub {limit}, {de}, #128",
+                ".p2align 4",
+                "2:",
+                "ldnp q0, q1, [{s}]",
+                "ldnp q2, q3, [{s}, #32]",
+                "ldnp q4, q5, [{s}, #64]",
+                "ldnp q6, q7, [{s}, #96]",
+                "stnp q0, q1, [{d}]",
+                "stnp q2, q3, [{d}, #32]",
+                "stnp q4, q5, [{d}, #64]",
+                "stnp q6, q7, [{d}, #96]",
+                "add {s}, {s}, #128",
+                "add {d}, {d}, #128",
+                "cmp {d}, {limit}",
+                "b.ls 2b",
+                "cmp {d}, {de}",
+                "b.eq 3f",
+                "ldp q0, q1, [{se}, #-128]",
+                "ldp q2, q3, [{se}, #-96]",
+                "ldp q4, q5, [{se}, #-64]",
+                "ldp q6, q7, [{se}, #-32]",
+                "stp q0, q1, [{de}, #-128]",
+                "stp q2, q3, [{de}, #-96]",
+                "stp q4, q5, [{de}, #-64]",
+                "stp q6, q7, [{de}, #-32]",
+                "3:",
+                s = inout(reg) src => _,
+                d = inout(reg) dst => _,
+                n = in(reg) n,
+                se = out(reg) _,
+                de = out(reg) _,
+                limit = out(reg) _,
+                tmp = out(reg) _,
+                out("v0") _,
+                out("v1") _,
+                out("v2") _,
+                out("v3") _,
+                out("v4") _,
+                out("v5") _,
+                out("v6") _,
+                out("v7") _,
+                options(nostack),
+            );
+            return;
+        }
+
+        // `64 KiB <= n < 128 KiB`: align `d` to 64 B only when unaligned, then stream 64 B/iter
+        // with non-temporal `stnp` (keeping `src` hot in L1D).
+        if n >= 65_536 {
+            core::arch::asm!(
+                "add {se}, {s}, {n}",
+                "add {de}, {d}, {n}",
+                "and {tmp}, {d}, #63",
+                "cbz {tmp}, 0f",
+                "ldp q0, q1, [{s}]",
+                "ldp q2, q3, [{s}, #32]",
+                "stp q0, q1, [{d}]",
+                "stp q2, q3, [{d}, #32]",
+                "mov {limit}, #64",
+                "sub {tmp}, {limit}, {tmp}",
+                "add {d}, {d}, {tmp}",
+                "add {s}, {s}, {tmp}",
+                "0:",
+                "sub {limit}, {de}, #64",
+                ".p2align 4",
+                "2:",
+                "ldp q0, q1, [{s}]",
+                "ldp q2, q3, [{s}, #32]",
+                "stnp q0, q1, [{d}]",
+                "stnp q2, q3, [{d}, #32]",
+                "add {s}, {s}, #64",
+                "add {d}, {d}, #64",
+                "cmp {d}, {limit}",
+                "b.ls 2b",
+                "cmp {d}, {de}",
+                "b.eq 3f",
+                "ldp q0, q1, [{se}, #-64]",
+                "ldp q2, q3, [{se}, #-32]",
+                "stp q0, q1, [{de}, #-64]",
+                "stp q2, q3, [{de}, #-32]",
+                "3:",
+                s = inout(reg) src => _,
+                d = inout(reg) dst => _,
+                n = in(reg) n,
+                se = out(reg) _,
+                de = out(reg) _,
+                limit = out(reg) _,
+                tmp = out(reg) _,
+                out("v0") _,
+                out("v1") _,
+                out("v2") _,
+                out("v3") _,
+                options(nostack),
+            );
+            return;
+        }
+
+        // `129 <= n < 65_536`: software-pipelined 64 B interleaved post-index `stp`/`ldp`,
+        // loading the final 64 B tail at the end (`dst` and `src` are disjoint).
+        core::arch::asm!(
+            "add {se}, {s}, {n}",
+            "add {de}, {d}, {n}",
+            "ldp q0, q1, [{s}], #32",
+            "ldp q2, q3, [{s}], #32",
+            "sub {limit}, {de}, #128",
+            ".p2align 4",
+            "2:",
+            "stp q0, q1, [{d}], #32",
+            "ldp q0, q1, [{s}], #32",
+            "stp q2, q3, [{d}], #32",
+            "ldp q2, q3, [{s}], #32",
+            "cmp {d}, {limit}",
+            "b.lo 2b",
+            "stp q0, q1, [{d}], #32",
+            "stp q2, q3, [{d}], #32",
+            "ldp q0, q1, [{se}, #-64]",
+            "ldp q2, q3, [{se}, #-32]",
+            "stp q0, q1, [{de}, #-64]",
+            "stp q2, q3, [{de}, #-32]",
+            s = inout(reg) src => _,
+            d = inout(reg) dst => _,
+            n = in(reg) n,
+            se = out(reg) _,
+            de = out(reg) _,
+            limit = out(reg) _,
+            out("v0") _,
+            out("v1") _,
+            out("v2") _,
+            out("v3") _,
+            options(nostack),
+        );
+    }
+
+    #[cfg(not(target_feature = "neon"))]
+    // SAFETY: GPR fallback.
+    unsafe {
+        if n <= 32 {
+            copy_small_up_to_32_aarch64(dst, src, n);
+        } else {
+            copy_large_forward_aarch64(dst, src, n);
+        }
+    }
+}
+
 /// Forward large copy (`n > 32`) on `AArch64`; valid for both `memcpy` and forward `memmove` (`dst < src`).
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 #[inline]
-#[allow(unsafe_code)]
+#[allow(
+    unsafe_code,
+    clippy::too_many_lines,
+    clippy::multiple_unsafe_ops_per_block
+)]
 unsafe fn copy_large_forward_aarch64(dst: *mut u8, src: *const u8, n: usize) {
     #[cfg(target_feature = "neon")]
-    // SAFETY: `n > 32`, and `dst` does not lie in `(src..src + n)`. Saving the final 16 bytes
-    // in `tail` before writing allows clean 64-byte + 16-byte forward steps with zero byte loop.
+    // SAFETY: `n > 32`, and `dst` does not lie in `(src..src + n)`.
+    // Explicit caller-saved SIMD registers (`v0..v7`, `v16..v19`) guarantee zero `d8..d15` spills.
     unsafe {
+        if n <= 64 {
+            core::arch::asm!(
+                "add {se}, {src}, {n}",
+                "add {de}, {dst}, {n}",
+                "ldp q0, q1, [{src}]",
+                "ldp q2, q3, [{se}, #-32]",
+                "stp q0, q1, [{dst}]",
+                "stp q2, q3, [{de}, #-32]",
+                src = in(reg) src,
+                dst = in(reg) dst,
+                n = in(reg) n,
+                se = out(reg) _,
+                de = out(reg) _,
+                out("v0") _,
+                out("v1") _,
+                out("v2") _,
+                out("v3") _,
+                options(nostack, preserves_flags),
+            );
+            return;
+        }
+
+        if n <= 128 {
+            core::arch::asm!(
+                "add {se}, {src}, {n}",
+                "add {de}, {dst}, {n}",
+                "ldp q0, q1, [{src}]",
+                "ldp q2, q3, [{src}, #32]",
+                "ldp q4, q5, [{se}, #-64]",
+                "ldp q6, q7, [{se}, #-32]",
+                "stp q0, q1, [{dst}]",
+                "stp q2, q3, [{dst}, #32]",
+                "stp q4, q5, [{de}, #-64]",
+                "stp q6, q7, [{de}, #-32]",
+                src = in(reg) src,
+                dst = in(reg) dst,
+                n = in(reg) n,
+                se = out(reg) _,
+                de = out(reg) _,
+                out("v0") _,
+                out("v1") _,
+                out("v2") _,
+                out("v3") _,
+                out("v4") _,
+                out("v5") _,
+                out("v6") _,
+                out("v7") _,
+                options(nostack, preserves_flags),
+            );
+            return;
+        }
+
+        // `n > 128`: pre-load final 64 bytes (`q16..q19`) before any stores so overlap-safe
+        // forward `memmove` (`dst < src`) and `memcpy` both finish cleanly with zero byte/16B loop.
+        // For `n >= 64 KiB`, align `d` to 64 B and use software-pipelined non-temporal `stnp` to
+        // eliminate Read-For-Ownership cache-line traffic when `src + dst` exceeds L1D.
+        if n >= 65_536 {
+            core::arch::asm!(
+                "add {se}, {src}, {n}",
+                "add {de}, {dst}, {n}",
+                "ldp q16, q17, [{se}, #-64]",
+                "ldp q18, q19, [{se}, #-32]",
+                "ldp q0, q1, [{src}]",
+                "ldp q2, q3, [{src}, #32]",
+                "stp q0, q1, [{dst}]",
+                "stp q2, q3, [{dst}, #32]",
+                "and {tmp}, {dst}, #63",
+                "mov {s}, #64",
+                "sub {tmp}, {s}, {tmp}",
+                "add {d}, {dst}, {tmp}",
+                "add {s}, {src}, {tmp}",
+                "ldp q0, q1, [{s}]",
+                "ldp q2, q3, [{s}, #32]",
+                "add {s}, {s}, #64",
+                "sub {limit}, {de}, #128",
+                ".p2align 4",
+                "2:",
+                "stnp q0, q1, [{d}]",
+                "ldp q0, q1, [{s}]",
+                "stnp q2, q3, [{d}, #32]",
+                "ldp q2, q3, [{s}, #32]",
+                "add {d}, {d}, #64",
+                "add {s}, {s}, #64",
+                "cmp {d}, {limit}",
+                "b.lo 2b",
+                "stnp q0, q1, [{d}]",
+                "stnp q2, q3, [{d}, #32]",
+                "stp q16, q17, [{de}, #-64]",
+                "stp q18, q19, [{de}, #-32]",
+                src = in(reg) src,
+                dst = in(reg) dst,
+                n = in(reg) n,
+                s = out(reg) _,
+                d = out(reg) _,
+                se = out(reg) _,
+                de = out(reg) _,
+                limit = out(reg) _,
+                tmp = out(reg) _,
+                out("v0") _,
+                out("v1") _,
+                out("v2") _,
+                out("v3") _,
+                out("v16") _,
+                out("v17") _,
+                out("v18") _,
+                out("v19") _,
+                options(nostack),
+            );
+            return;
+        }
+
+        // `129 <= n < 65_536`: software-pipelined 64 B interleaved post-index `stp`/`ldp`.
         core::arch::asm!(
-            "add {se}, {src}, {rem}",
-            "add {de}, {dst}, {rem}",
-            "ldur {tail:q}, [{se}, #-16]",
-            "cmp {rem}, #64",
-            "b.ls 3f",
+            "add {se}, {s}, {n}",
+            "add {de}, {d}, {n}",
+            "ldp q16, q17, [{se}, #-64]",
+            "ldp q18, q19, [{se}, #-32]",
+            "ldp q0, q1, [{s}], #32",
+            "ldp q2, q3, [{s}], #32",
+            "sub {limit}, {de}, #128",
+            ".p2align 4",
             "2:",
-            "ldp {v0:q}, {v1:q}, [{s}]",
-            "ldp {v2:q}, {v3:q}, [{s}, #32]",
-            "stp {v0:q}, {v1:q}, [{d}]",
-            "stp {v2:q}, {v3:q}, [{d}, #32]",
-            "add {s}, {s}, #64",
-            "add {d}, {d}, #64",
-            "sub {rem}, {rem}, #64",
-            "cmp {rem}, #64",
-            "b.hi 2b",
-            "3:",
-            "cmp {rem}, #16",
-            "b.ls 5f",
-            "4:",
-            "ldr {v0:q}, [{s}], #16",
-            "str {v0:q}, [{d}], #16",
-            "sub {rem}, {rem}, #16",
-            "cmp {rem}, #16",
-            "b.hi 4b",
-            "5:",
-            "stur {tail:q}, [{de}, #-16]",
-            src = in(reg) src,
-            dst = in(reg) dst,
+            "stp q0, q1, [{d}], #32",
+            "ldp q0, q1, [{s}], #32",
+            "stp q2, q3, [{d}], #32",
+            "ldp q2, q3, [{s}], #32",
+            "cmp {d}, {limit}",
+            "b.lo 2b",
+            "stp q0, q1, [{d}], #32",
+            "stp q2, q3, [{d}], #32",
+            "stp q16, q17, [{de}, #-64]",
+            "stp q18, q19, [{de}, #-32]",
             s = inout(reg) src => _,
             d = inout(reg) dst => _,
-            rem = inout(reg) n => _,
+            n = in(reg) n,
             se = out(reg) _,
             de = out(reg) _,
-            tail = out(vreg) _,
-            v0 = out(vreg) _,
-            v1 = out(vreg) _,
-            v2 = out(vreg) _,
-            v3 = out(vreg) _,
+            limit = out(reg) _,
+            out("v0") _,
+            out("v1") _,
+            out("v2") _,
+            out("v3") _,
+            out("v16") _,
+            out("v17") _,
+            out("v18") _,
+            out("v19") _,
             options(nostack),
         );
     }
@@ -1122,11 +1523,6 @@ unsafe fn copy_nonoverlapping_x86(dst: *mut u8, src: *const u8, n: usize) {
 /// If `n > 0`, `src` must be valid for reads of `n` bytes, `dst` must be valid for
 /// writes of `n` bytes, and the two regions must not overlap.
 #[inline]
-/// Copies `n` non-overlapping bytes from `src` to `dst` using SIMD-accelerated routines.
-///
-/// # Safety
-///
-/// `src` and `dst` must be valid for reads/writes of `n` bytes respectively and must not overlap.
 #[doc(hidden)]
 #[allow(unsafe_code, clippy::missing_const_for_fn)]
 pub unsafe fn copy_nonoverlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
@@ -1146,16 +1542,9 @@ pub unsafe fn copy_nonoverlapping_bytes(dst: *mut u8, src: *const u8, n: usize) 
 
     #[cfg(all(target_arch = "aarch64", not(miri)))]
     {
-        if n <= 32 {
-            // SAFETY: Valid `n`-byte ranges.
-            unsafe {
-                copy_small_up_to_32_aarch64(dst, src, n);
-            }
-        } else {
-            // SAFETY: Valid non-overlapping `n > 32` ranges.
-            unsafe {
-                copy_large_forward_aarch64(dst, src, n);
-            }
+        // SAFETY: Valid non-overlapping `n`-byte ranges.
+        unsafe {
+            copy_disjoint_aarch64(dst, src, n);
         }
 
         dst
@@ -1606,13 +1995,227 @@ unsafe fn fill_bytes_x86(dst: *mut u8, byte: u8, n: usize) {
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 #[inline]
-#[allow(unsafe_code)]
+#[allow(
+    unsafe_code,
+    clippy::too_many_lines,
+    clippy::multiple_unsafe_ops_per_block
+)]
 unsafe fn fill_bytes_aarch64(dst: *mut u8, byte: u8, n: usize) {
-    let w8 = u64::from(byte).wrapping_mul(0x0101_0101_0101_0101);
-    if n < 16 {
-        if n >= 8 {
-            // SAFETY: `8 <= n < 16` writable at `dst`.
-            unsafe {
+    #[cfg(target_feature = "neon")]
+    // SAFETY: `n > 0` writable at `dst`; binary split at 64 B minimizes taken branches.
+    unsafe {
+        if n < 64 {
+            if n >= 32 {
+                core::arch::asm!(
+                    "dup v0.16b, {b:w}",
+                    "add {de}, {dst}, {n}",
+                    "stp q0, q0, [{dst}]",
+                    "stp q0, q0, [{de}, #-32]",
+                    dst = in(reg) dst,
+                    n = in(reg) n,
+                    b = in(reg) u32::from(byte),
+                    de = out(reg) _,
+                    out("v0") _,
+                    options(nostack, preserves_flags),
+                );
+            } else if n >= 16 {
+                core::arch::asm!(
+                    "dup v0.16b, {b:w}",
+                    "add {de}, {dst}, {n}",
+                    "str q0, [{dst}]",
+                    "stur q0, [{de}, #-16]",
+                    dst = in(reg) dst,
+                    n = in(reg) n,
+                    b = in(reg) u32::from(byte),
+                    de = out(reg) _,
+                    out("v0") _,
+                    options(nostack, preserves_flags),
+                );
+            } else {
+                let w8 = u64::from(byte).wrapping_mul(0x0101_0101_0101_0101);
+                if n >= 8 {
+                    core::arch::asm!(
+                        "add {de}, {dst}, {n}",
+                        "str {w}, [{dst}]",
+                        "stur {w}, [{de}, #-8]",
+                        dst = in(reg) dst,
+                        n = in(reg) n,
+                        de = out(reg) _,
+                        w = in(reg) w8,
+                        options(nostack, preserves_flags),
+                    );
+                } else if n >= 4 {
+                    core::arch::asm!(
+                        "add {de}, {dst}, {n}",
+                        "str {w:w}, [{dst}]",
+                        "stur {w:w}, [{de}, #-4]",
+                        dst = in(reg) dst,
+                        n = in(reg) n,
+                        de = out(reg) _,
+                        w = in(reg) w8,
+                        options(nostack, preserves_flags),
+                    );
+                } else {
+                    let mid = n >> 1;
+                    core::arch::asm!(
+                        "add {de}, {dst}, {n}",
+                        "strb {w:w}, [{dst}]",
+                        "strb {w:w}, [{dst}, {mid}]",
+                        "sturb {w:w}, [{de}, #-1]",
+                        dst = in(reg) dst,
+                        mid = in(reg) mid,
+                        n = in(reg) n,
+                        de = out(reg) _,
+                        w = in(reg) w8,
+                        options(nostack, preserves_flags),
+                    );
+                }
+            }
+            return;
+        }
+
+        if n <= 128 {
+            if n == 64 {
+                core::arch::asm!(
+                    "dup v0.16b, {b:w}",
+                    "stp q0, q0, [{dst}]",
+                    "stp q0, q0, [{dst}, #32]",
+                    dst = in(reg) dst,
+                    b = in(reg) u32::from(byte),
+                    out("v0") _,
+                    options(nostack, preserves_flags),
+                );
+            } else {
+                core::arch::asm!(
+                    "dup v0.16b, {b:w}",
+                    "add {de}, {dst}, {n}",
+                    "stp q0, q0, [{dst}]",
+                    "stp q0, q0, [{dst}, #32]",
+                    "stp q0, q0, [{de}, #-64]",
+                    "stp q0, q0, [{de}, #-32]",
+                    dst = in(reg) dst,
+                    n = in(reg) n,
+                    b = in(reg) u32::from(byte),
+                    de = out(reg) _,
+                    out("v0") _,
+                    options(nostack, preserves_flags),
+                );
+            }
+            return;
+        }
+
+        if n <= 256 {
+            core::arch::asm!(
+                "dup v0.16b, {b:w}",
+                "add {de}, {dst}, {n}",
+                "stp q0, q0, [{dst}]",
+                "stp q0, q0, [{dst}, #32]",
+                "stp q0, q0, [{dst}, #64]",
+                "stp q0, q0, [{dst}, #96]",
+                "stp q0, q0, [{de}, #-128]",
+                "stp q0, q0, [{de}, #-96]",
+                "stp q0, q0, [{de}, #-64]",
+                "stp q0, q0, [{de}, #-32]",
+                dst = in(reg) dst,
+                n = in(reg) n,
+                b = in(reg) u32::from(byte),
+                de = out(reg) _,
+                out("v0") _,
+                options(nostack, preserves_flags),
+            );
+            return;
+        }
+
+        if n >= 131_072 {
+            // `>= 128 KiB`: align to 128 B and stream with `stnp` to skip RFO reads.
+            core::arch::asm!(
+                "dup v0.16b, {b:w}",
+                "add {de}, {d}, {n}",
+                "and {tmp}, {d}, #127",
+                "cbz {tmp}, 0f",
+                "stp q0, q0, [{d}]",
+                "stp q0, q0, [{d}, #32]",
+                "stp q0, q0, [{d}, #64]",
+                "stp q0, q0, [{d}, #96]",
+                "mov {limit}, #128",
+                "sub {tmp}, {limit}, {tmp}",
+                "add {d}, {d}, {tmp}",
+                "0:",
+                "sub {limit}, {de}, #128",
+                ".p2align 4",
+                "2:",
+                "stnp q0, q0, [{d}]",
+                "stnp q0, q0, [{d}, #32]",
+                "stnp q0, q0, [{d}, #64]",
+                "stnp q0, q0, [{d}, #96]",
+                "add {d}, {d}, #128",
+                "cmp {d}, {limit}",
+                "b.ls 2b",
+                "cmp {d}, {de}",
+                "b.eq 4f",
+                "stp q0, q0, [{de}, #-128]",
+                "stp q0, q0, [{de}, #-96]",
+                "stp q0, q0, [{de}, #-64]",
+                "stp q0, q0, [{de}, #-32]",
+                "4:",
+                d = inout(reg) dst => _,
+                n = in(reg) n,
+                b = in(reg) u32::from(byte),
+                de = out(reg) _,
+                limit = out(reg) _,
+                tmp = out(reg) _,
+                out("v0") _,
+                options(nostack),
+            );
+            return;
+        }
+
+        // `257 <= n < 128 KiB`: align to 64 B only when unaligned and store 128 B/iter.
+        core::arch::asm!(
+            "dup v0.16b, {b:w}",
+            "add {de}, {d}, {n}",
+            "and {tmp}, {d}, #63",
+            "cbz {tmp}, 0f",
+            "stp q0, q0, [{d}]",
+            "stp q0, q0, [{d}, #32]",
+            "mov {limit}, #64",
+            "sub {tmp}, {limit}, {tmp}",
+            "add {d}, {d}, {tmp}",
+            "0:",
+            "sub {limit}, {de}, #128",
+            ".p2align 4",
+            "2:",
+            "stp q0, q0, [{d}]",
+            "stp q0, q0, [{d}, #32]",
+            "stp q0, q0, [{d}, #64]",
+            "stp q0, q0, [{d}, #96]",
+            "add {d}, {d}, #128",
+            "cmp {d}, {limit}",
+            "b.ls 2b",
+            "cmp {d}, {de}",
+            "b.eq 4f",
+            "stp q0, q0, [{de}, #-128]",
+            "stp q0, q0, [{de}, #-96]",
+            "stp q0, q0, [{de}, #-64]",
+            "stp q0, q0, [{de}, #-32]",
+            "4:",
+            d = inout(reg) dst => _,
+            n = in(reg) n,
+            b = in(reg) u32::from(byte),
+            de = out(reg) _,
+            limit = out(reg) _,
+            tmp = out(reg) _,
+            out("v0") _,
+            options(nostack),
+        );
+    }
+
+    #[cfg(not(target_feature = "neon"))]
+    // SAFETY: GPR fallback for `-neon` targets.
+    unsafe {
+        let w8 = u64::from(byte).wrapping_mul(0x0101_0101_0101_0101);
+        if n < 16 {
+            if n >= 8 {
                 core::arch::asm!(
                     "add {de}, {dst}, {n}",
                     "str {w}, [{dst}]",
@@ -1623,10 +2226,7 @@ unsafe fn fill_bytes_aarch64(dst: *mut u8, byte: u8, n: usize) {
                     w = in(reg) w8,
                     options(nostack, preserves_flags),
                 );
-            }
-        } else if n >= 4 {
-            // SAFETY: `4 <= n < 8` writable at `dst`.
-            unsafe {
+            } else if n >= 4 {
                 core::arch::asm!(
                     "add {de}, {dst}, {n}",
                     "str {w:w}, [{dst}]",
@@ -1637,11 +2237,8 @@ unsafe fn fill_bytes_aarch64(dst: *mut u8, byte: u8, n: usize) {
                     w = in(reg) w8,
                     options(nostack, preserves_flags),
                 );
-            }
-        } else {
-            let mid = n >> 1;
-            // SAFETY: `1 <= n <= 3` writable at `dst`.
-            unsafe {
+            } else {
+                let mid = n >> 1;
                 core::arch::asm!(
                     "add {de}, {dst}, {n}",
                     "strb {w:w}, [{dst}]",
@@ -1655,10 +2252,7 @@ unsafe fn fill_bytes_aarch64(dst: *mut u8, byte: u8, n: usize) {
                     options(nostack, preserves_flags),
                 );
             }
-        }
-    } else {
-        // SAFETY: `n >= 16` writable at `dst`; 64-byte unrolled `stp` + overlapping end store.
-        unsafe {
+        } else {
             core::arch::asm!(
                 "add {de}, {dst}, {rem}",
                 "cmp {rem}, #64",
@@ -1699,11 +2293,6 @@ unsafe fn fill_bytes_aarch64(dst: *mut u8, byte: u8, n: usize) {
 ///
 /// If `n > 0`, `dst` must be valid for writes of `n` bytes.
 #[inline]
-/// Fills `n` bytes starting at `dst` with `c as u8` using SIMD-accelerated routines.
-///
-/// # Safety
-///
-/// `dst` must be valid for writes of `n` bytes.
 #[doc(hidden)]
 #[allow(unsafe_code)]
 pub unsafe fn fill_bytes(dst: *mut u8, c: i32, n: usize) -> *mut u8 {

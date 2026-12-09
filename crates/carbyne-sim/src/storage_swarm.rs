@@ -16,7 +16,7 @@ use carbyne_storage::{
     AppendEntry, CheckpointHeader, CheckpointStore, LogIdentity, RecordLog, StorageError, SyncMode,
     WalRecoveryAnchor, compact_wal_with_checkpoint,
 };
-use carbyne_sys::Errno;
+use carbyne_sys::OsError;
 
 use crate::cluster::{SimConfig, SimEngine};
 use crate::fault::{FaultFilter, FaultKind, SwarmProfile};
@@ -341,7 +341,7 @@ pub fn run_m7_storage_seed(
                                     fill_ckpt_payload(seed_u64, hdr.lsn, off + (pos as u64), dst);
                                     if actual != dst {
                                         payload_ok = false;
-                                        return Err(Errno::EIO);
+                                        return Err(OsError::io());
                                     }
                                 }
 
@@ -419,7 +419,7 @@ pub fn run_m7_storage_seed(
                 |rec| {
                     if rec.header.lsn != last_replayed_lsn + 1 {
                         replay_ok = false;
-                        return Err(Errno::EINVAL);
+                        return Err(OsError::invalid_input());
                     }
 
                     if !oracle_ref.borrow().verify_record(
@@ -429,7 +429,7 @@ pub fn run_m7_storage_seed(
                         rec.payload,
                     ) {
                         replay_ok = false;
-                        return Err(Errno::EINVAL);
+                        return Err(OsError::invalid_input());
                     }
 
                     last_replayed_lsn = rec.header.lsn;

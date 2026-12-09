@@ -25,6 +25,7 @@ pub use cap::{
     DirFd, FallocateMode, FileMode, OpenFlags, OpenHow, OpenHowError, RenameFlags, ResolveFlags,
     UnlinkFlags,
 };
+pub use carbyne_sys::os::fs::LeafName;
 pub use slice::{Component, Components, FilePath, IntoPathSlice, PathError, PathSlice};
 
 /// Extension methods on [`carbyne_alloc::Arena`] for carving NUL-terminated path builders.

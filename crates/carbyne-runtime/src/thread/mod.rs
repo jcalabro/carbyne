@@ -1,35 +1,34 @@
-//! Zero-`pthread`, zero-heap freestanding OS threads (`clone3` + `MemoryMap` guard-paged stacks +
-//! `CLONE_CHILD_CLEARTID` race-free join), with transparent Miri thread support under `#[cfg(miri)]`.
+//! Zero-heap OS threads over explicit guard-paged [`ThreadStack`]s (`clone3` on Linux,
+//! `pthread_create` + `pthread_attr_setstack` at `QOS_CLASS_USER_INITIATED` on Darwin, and
+//! transparent Miri thread support).
 //!
 //! Invariants:
 //! 1. **Explicit Stack Ownership:** Every thread executes on an explicitly provided [`ThreadStack`]
 //!    surrounded by `PROT_NONE` hardware guard pages (`0` implicit allocations, deterministic
-//!    `SIGSEGV` trap on stack overflow).
+//!    `SIGSEGV` trap on stack overflow). Both `stack_base` and `stack_size` are multiples of the
+//!    OS page size (`4 KiB` on Linux, `16 KiB` on Darwin arm64).
 //! 2. **Zero UAF / Zero Detached Leaks:** Dropping a [`JoinHandle`] or [`ScopeJoinHandle`]
-//!    synchronously joins the underlying kernel thread before unmapping or releasing its
+//!    synchronously joins the underlying OS thread before unmapping or releasing its
 //!    [`ThreadStack`], and [`scope`] tracks an intrusive stack list so even `core::mem::forget`
 //!    on a [`ScopeJoinHandle`] joins every child thread before `'scope` borrows end.
-//! 3. **Pin-First NUMA Locality:** When [`ThreadConfig::affinity`] is specified, the child thread
-//!    applies `sched_setaffinity` *before* running the caller's closure, guaranteeing first-touch
-//!    NUMA locality for any shard [`MemoryMap`] mapped inside the thread.
 
 use core::cell::UnsafeCell;
 use core::fmt;
 use core::marker::PhantomData;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr::{self, NonNull};
-#[cfg(miri)]
-use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use carbyne_alloc::{
     Align, GuardPolicy, HugePagePolicy, MapConfig, MapError, MemoryMap, PrefaultPolicy,
 };
-use carbyne_sys::Errno;
-use carbyne_sys::sys::futex::FutexWord;
-use carbyne_sys::sys::topology::{CpuSet, set_thread_affinity};
+use carbyne_sys::OsError;
+use carbyne_sys::os::thread::{OsThreadHandle, ThreadStart};
 
-/// Minimum usable downward-growing stack capacity (`16 KiB`) after carving the top control header.
+use crate::platform::{PlatformThreadAffinity, apply_thread_affinity};
+
+/// Minimum usable downward-growing stack capacity (`16 KiB`, matching Darwin `PTHREAD_STACK_MIN`)
+/// after carving the top page-aligned control region.
 pub const MIN_THREAD_STACK_BYTES: usize = 16 * 1024;
 
 /// Default worker thread stack size (`256 KiB` usable + leading/trailing `PROT_NONE` guard pages).
@@ -42,17 +41,17 @@ const STATE_AFFINITY_ERR: u32 = 2;
 /// Errors returned when spawning or joining an OS thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadError {
-    /// Stack reservation was smaller than [`MIN_THREAD_STACK_BYTES`] plus closure/return frame.
+    /// Stack reservation was smaller than [`MIN_THREAD_STACK_BYTES`] plus a page-aligned control frame.
     StackTooSmall,
 
     /// Provided [`MemoryMap`] lacked leading/trailing `PROT_NONE` guard pages.
     MissingGuardPages,
 
-    /// Underlying `clone3` or thread syscall failed.
-    Spawn(Errno),
+    /// Underlying OS thread spawn call failed.
+    Spawn(OsError),
 
-    /// Strict CPU affinity pinning failed on child startup.
-    Affinity(Errno),
+    /// Strict CPU affinity pinning failed on child startup (Linux).
+    Affinity(OsError),
 }
 
 impl fmt::Display for ThreadError {
@@ -60,7 +59,7 @@ impl fmt::Display for ThreadError {
         match self {
             Self::StackTooSmall => f.write_str("thread stack smaller than minimum size"),
             Self::MissingGuardPages => f.write_str("thread stack MemoryMap lacks guard pages"),
-            Self::Spawn(e) => write!(f, "thread spawn syscall failed: {e}"),
+            Self::Spawn(e) => write!(f, "thread spawn failed: {e}"),
             Self::Affinity(e) => write!(f, "thread CPU affinity pinning failed: {e}"),
         }
     }
@@ -76,14 +75,11 @@ impl core::error::Error for ThreadError {
 }
 
 /// Explicit configuration for spawning a thread onto a [`ThreadStack`].
+///
+/// Linux-only CPU affinity methods (`pinned`, `with_affinity`) are exposed via `crate::platform`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThreadConfig {
-    /// Optional CPU mask applied via `sched_setaffinity` on the child thread *before* running `f()`.
-    pub affinity: Option<CpuSet>,
-
-    /// If `true` (default), abort running `f()` and return `Err(ThreadError::Affinity(err))` on
-    /// join when `set_thread_affinity` fails; if `false`, treat pinning as best-effort.
-    pub strict_affinity: bool,
+    pub(crate) affinity: PlatformThreadAffinity,
 }
 
 impl Default for ThreadConfig {
@@ -98,27 +94,8 @@ impl ThreadConfig {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            affinity: None,
-            strict_affinity: true,
+            affinity: PlatformThreadAffinity::none(),
         }
-    }
-
-    #[must_use]
-    #[inline]
-    pub fn pinned(cpu_id: u16) -> Option<Self> {
-        let mask = CpuSet::single(cpu_id)?;
-        Some(Self {
-            affinity: Some(mask),
-            strict_affinity: true,
-        })
-    }
-
-    #[must_use]
-    #[inline]
-    pub const fn with_affinity(mut self, mask: CpuSet, strict: bool) -> Self {
-        self.affinity = Some(mask);
-        self.strict_affinity = strict;
-        self
     }
 }
 
@@ -140,11 +117,14 @@ impl fmt::Debug for ThreadStack {
 }
 
 impl ThreadStack {
-    /// Maps a pre-faulted stack of at least `usable_bytes` (`>= 16 KiB`) surrounded by `1` base
-    /// page of `PROT_NONE` hardware guard space at both ends (`0` RAM cost, instant `SIGSEGV` on
-    /// downward stack overflow).
+    /// Maps a pre-faulted stack of at least `usable_bytes` (`>= 16 KiB`) plus one full OS page
+    /// for the page-aligned control block, surrounded by `1` base page of `PROT_NONE` guard space
+    /// at both ends.
     pub fn new(usable_bytes: usize, page_size: usize) -> Result<Self, MapError> {
-        let requested = usable_bytes.max(MIN_THREAD_STACK_BYTES + 4096);
+        let ctrl_reserve = page_size.max(4096);
+        let requested = usable_bytes
+            .max(MIN_THREAD_STACK_BYTES)
+            .saturating_add(ctrl_reserve);
         let cfg = MapConfig {
             page_size,
             min_align: Align::PAGE_4K,
@@ -159,14 +139,14 @@ impl ThreadStack {
         Ok(Self { map })
     }
 
-    /// Wraps a caller-configured [`MemoryMap`] (`capacity >= 20 KiB` with `GuardPolicy::Pages(>= 1)`)
-    /// as a `ThreadStack`.
+    /// Wraps a caller-configured [`MemoryMap`] (`capacity >= 16 KiB + page_size` with
+    /// `GuardPolicy::Pages(>= 1)`) as a `ThreadStack`.
     pub const fn from_memory_map(map: MemoryMap) -> Result<Self, (ThreadError, MemoryMap)> {
         if !map.has_guard_pages() {
             return Err((ThreadError::MissingGuardPages, map));
         }
 
-        if map.capacity() < MIN_THREAD_STACK_BYTES + 4096 {
+        if map.capacity() < MIN_THREAD_STACK_BYTES.saturating_add(map.page_size()) {
             return Err((ThreadError::StackTooSmall, map));
         }
 
@@ -188,27 +168,21 @@ impl ThreadStack {
 
 #[repr(C, align(64))]
 struct StackCommon {
-    tid_futex: FutexWord,
+    tid_slot: AtomicU32,
     state: AtomicU32,
-    affinity_errno: AtomicU32,
-    joined: AtomicBool,
+    join_done: AtomicU32,
+    join_started: AtomicBool,
     harvested: AtomicBool,
-    has_affinity: bool,
-    strict_affinity: bool,
-    affinity: CpuSet,
-
-    #[cfg(miri)]
-    miri_thread_id: AtomicUsize,
-
-    #[cfg(miri)]
-    miri_join_done: AtomicBool,
-
+    affinity: PlatformThreadAffinity,
+    affinity_err: UnsafeCell<Option<OsError>>,
+    os_handle: UnsafeCell<Option<OsThreadHandle>>,
+    start: ThreadStart,
     next_scoped: AtomicPtr<Self>,
     next_drained: AtomicPtr<Self>,
     drop_unharvested_fn: unsafe fn(*mut Self),
 }
 
-/// Single-slot cross-thread transfer cell synchronized externally by `clone3` / `futex` atomics.
+/// Single-slot cross-thread transfer cell synchronized externally by OS thread spawn/join.
 #[repr(transparent)]
 struct TransferCell<T>(UnsafeCell<MaybeUninit<T>>);
 
@@ -277,28 +251,26 @@ unsafe fn drop_unharvested_impl<T>(common_ptr: *mut StackCommon) {
 }
 
 #[allow(unsafe_code)]
-fn run_thread_body<T, F>(ctrl_raw: *mut u8) -> i32
+extern "C" fn raw_thread_entry<T, F>(ctrl_raw: *mut u8) -> i32
 where
     F: FnOnce() -> T,
 {
     let ctrl_ptr = ctrl_raw.cast::<ThreadControl<T, F>>();
-    // SAFETY: `ctrl_ptr` lives in the dedicated top region of `ThreadStack` above initial `sp`
-    // and remains valid until kernel `CLONE_CHILD_CLEARTID`.
+    // SAFETY: `ctrl_ptr` lives in the dedicated top page-aligned region of `ThreadStack` above
+    // initial `sp` and remains valid until `OsThreadHandle::join` completes.
     let ctrl = unsafe { &*ctrl_ptr };
 
     // Take `func` onto this thread's own stack immediately so `f` drops even if affinity fails.
-    // SAFETY: Parent initialized `func` prior to `clone3` / Miri thread spawn.
+    // SAFETY: Parent initialized `func` prior to `spawn_on_stack`.
     let func = unsafe { ctrl.func.take() };
 
-    if ctrl.frame.common.has_affinity
-        && let Err(err) = set_thread_affinity(&ctrl.frame.common.affinity)
-        && ctrl.frame.common.strict_affinity
-    {
+    if let Err(err) = apply_thread_affinity(&ctrl.frame.common.affinity) {
         drop(func);
-        ctrl.frame
-            .common
-            .affinity_errno
-            .store(u32::from(err.as_raw()), Ordering::Relaxed);
+        // SAFETY: Exclusive write to `affinity_err` before `Release` store to `common.state`.
+        unsafe {
+            *ctrl.frame.common.affinity_err.get() = Some(err);
+        }
+
         ctrl.frame
             .common
             .state
@@ -321,64 +293,31 @@ where
     0
 }
 
-#[cfg(not(miri))]
-extern "C" fn raw_clone3_entry<T, F>(arg: *mut u8) -> i32
-where
-    F: FnOnce() -> T,
-{
-    run_thread_body::<T, F>(arg)
-}
-
-#[cfg(miri)]
-extern "Rust" fn raw_miri_entry<T, F>(arg: *mut u8)
-where
-    F: FnOnce() -> T,
-{
-    let _ = run_thread_body::<T, F>(arg);
-}
-
 #[allow(unsafe_code)]
 unsafe fn join_os_thread(common_ptr: *mut StackCommon) {
     // SAFETY: `common_ptr` points to a live `StackCommon` inside a joined/joining `ThreadStack`.
     let common = unsafe { &*common_ptr };
 
-    #[cfg(not(miri))]
-    {
-        common.joined.store(true, Ordering::Release);
-        loop {
-            let tid = common.tid_futex.load(Ordering::Acquire);
-            if tid == 0 {
-                break;
-            }
-
-            let _ = common.tid_futex.wait_kernel_cleartid_nanos(tid, None);
+    if common.join_started.swap(true, Ordering::AcqRel) {
+        while common.join_done.load(Ordering::Acquire) == 0 {
+            let _ = carbyne_sys::os::wait::wait_on_u32(&common.join_done, 0, None);
         }
-    }
-
-    #[cfg(miri)]
-    {
-        if !common.joined.swap(true, Ordering::AcqRel) {
-            let encoded = common.miri_thread_id.load(Ordering::Acquire);
-            if encoded != 0 {
-                let native = encoded - 1;
-                // SAFETY: Single winner joins the live Miri thread created by `miri_spawn_thread`.
-                let _ = unsafe { carbyne_sys::sys::clone::miri_join_thread(native) };
-            }
-
-            common.miri_join_done.store(true, Ordering::Release);
-        } else {
-            while !common.miri_join_done.load(Ordering::Acquire) {
-                carbyne_sys::sys::clone::miri_yield_thread();
-            }
+    } else {
+        // SAFETY: Single winner takes `os_handle` written before `spawn_into_stack_raw` returned.
+        let handle_opt = unsafe { (*common.os_handle.get()).take() };
+        if let Some(handle) = handle_opt {
+            let _ = handle.join();
         }
+
+        common.join_done.store(1, Ordering::Release);
+        let _ = carbyne_sys::os::wait::wake_all(&common.join_done);
     }
 
     core::sync::atomic::fence(Ordering::SeqCst);
-    // Synchronize with `ctrl.common.state.store(..., Ordering::Release)` in `run_thread_body`.
     let _ = common.state.load(Ordering::Acquire);
 }
 
-#[allow(unsafe_code, clippy::cast_possible_truncation)]
+#[allow(unsafe_code)]
 unsafe fn harvest_result<T>(common_ptr: *mut StackCommon) -> Result<T, ThreadError> {
     // SAFETY: Caller keeps `ThreadStack` alive through harvest.
     unsafe {
@@ -391,12 +330,14 @@ unsafe fn harvest_result<T>(common_ptr: *mut StackCommon) -> Result<T, ThreadErr
     let st = frame.common.state.load(Ordering::Acquire);
 
     if st == STATE_AFFINITY_ERR {
-        let code = frame.common.affinity_errno.load(Ordering::Relaxed) as u16;
-        return Err(ThreadError::Affinity(Errno::from_raw(code)));
+        // SAFETY: Child wrote `affinity_err` before storing `STATE_AFFINITY_ERR` with `Release`.
+        let err =
+            unsafe { (*frame.common.affinity_err.get()).unwrap_or_else(OsError::invalid_input) };
+        return Err(ThreadError::Affinity(err));
     }
 
     if already_harvested || st != STATE_FINISHED_OK {
-        return Err(ThreadError::Spawn(Errno::EINVAL));
+        return Err(ThreadError::Spawn(OsError::invalid_input()));
     }
 
     // SAFETY: Single winner of `harvested.swap(true)` when `st == STATE_FINISHED_OK`.
@@ -419,7 +360,7 @@ unsafe fn join_and_drop_common(ptr: *mut StackCommon) {
     }
 }
 
-#[allow(unsafe_code, clippy::too_many_lines)]
+#[allow(unsafe_code)]
 fn spawn_into_stack_raw<F, T>(
     stack: &mut ThreadStack,
     config: ThreadConfig,
@@ -428,9 +369,13 @@ fn spawn_into_stack_raw<F, T>(
 where
     F: FnOnce() -> T,
 {
+    let page_size = stack.map.page_size();
     let (usable_base, usable_len) = stack.map.raw_usable_region();
     let ctrl_size = size_of::<ThreadControl<T, F>>();
-    let ctrl_align = align_of::<ThreadControl<T, F>>().max(64);
+    // Align `ThreadControl` down to a full OS page boundary so both `stack_base` and
+    // `stack_len = ctrl_addr - base_addr` are exact multiples of `page_size` (required by
+    // Darwin `pthread_attr_setstack` on 16 KiB pages).
+    let ctrl_align = align_of::<ThreadControl<T, F>>().max(page_size).max(64);
 
     let base_addr = usable_base.as_ptr().addr();
     let Some(end_addr) = base_addr.checked_add(usable_len) else {
@@ -446,8 +391,8 @@ where
         return Err((ThreadError::StackTooSmall, f));
     }
 
-    let stack_len = (ctrl_addr - base_addr) & !15;
-    if stack_len < MIN_THREAD_STACK_BYTES {
+    let stack_len = ctrl_addr - base_addr;
+    if stack_len < MIN_THREAD_STACK_BYTES || !stack_len.is_multiple_of(page_size) {
         return Err((ThreadError::StackTooSmall, f));
     }
 
@@ -456,10 +401,6 @@ where
     let ctrl_nn = unsafe { usable_base.add(ctrl_offset) }.cast::<ThreadControl<T, F>>();
     let ctrl_ptr = ctrl_nn.as_ptr();
 
-    let (has_aff, aff_mask) = config
-        .affinity
-        .map_or_else(|| (false, CpuSet::empty()), |m| (true, m));
-
     // SAFETY: Exclusive write to `ctrl_ptr` before spawning child thread.
     unsafe {
         ptr::write(
@@ -467,18 +408,18 @@ where
             ThreadControl {
                 frame: ThreadOutputFrame {
                     common: StackCommon {
-                        tid_futex: FutexWord::new(0),
+                        tid_slot: AtomicU32::new(0),
                         state: AtomicU32::new(STATE_RUNNING),
-                        affinity_errno: AtomicU32::new(0),
-                        joined: AtomicBool::new(false),
+                        join_done: AtomicU32::new(0),
+                        join_started: AtomicBool::new(false),
                         harvested: AtomicBool::new(false),
-                        has_affinity: has_aff,
-                        strict_affinity: config.strict_affinity,
-                        affinity: aff_mask,
-                        #[cfg(miri)]
-                        miri_thread_id: AtomicUsize::new(0),
-                        #[cfg(miri)]
-                        miri_join_done: AtomicBool::new(false),
+                        affinity: config.affinity,
+                        affinity_err: UnsafeCell::new(None),
+                        os_handle: UnsafeCell::new(None),
+                        start: ThreadStart {
+                            entry: raw_thread_entry::<T, F>,
+                            arg: ctrl_ptr.cast::<u8>(),
+                        },
                         next_scoped: AtomicPtr::new(ptr::null_mut()),
                         next_drained: AtomicPtr::new(ptr::null_mut()),
                         drop_unharvested_fn: drop_unharvested_impl::<T>,
@@ -494,45 +435,33 @@ where
     let ctrl = unsafe { &*ctrl_ptr };
     let common_nn = ctrl_nn.cast::<StackCommon>();
 
-    #[cfg(not(miri))]
-    {
-        // SAFETY: `tid_futex` is initialized and `[usable_base..+stack_len]` is disjoint from `ctrl_ptr`.
-        let spawn_res = unsafe {
-            carbyne_sys::sys::clone::spawn_clone3_thread(
-                usable_base,
-                stack_len,
-                &ctrl.frame.common.tid_futex,
-                raw_clone3_entry::<T, F>,
-                ctrl_ptr.cast::<u8>(),
-            )
-        };
+    // SAFETY: `[usable_base..usable_base + stack_len)` is page-aligned and disjoint from `ctrl_ptr`,
+    // and both `tid_slot` and `start` live in `ctrl_ptr` until `OsThreadHandle::join` returns.
+    let spawn_res = unsafe {
+        carbyne_sys::os::thread::spawn_on_stack(
+            usable_base.as_ptr(),
+            stack_len,
+            &ctrl.frame.common.tid_slot,
+            &raw const ctrl.frame.common.start,
+        )
+    };
 
-        if let Err(err) = spawn_res {
-            // Recover `f` intact so the caller never loses resources on `EAGAIN` / `ENOMEM`.
+    match spawn_res {
+        Ok(handle) => {
+            // SAFETY: Parent still holds exclusive access to `os_handle` before publishing `common_nn`.
+            unsafe {
+                *ctrl.frame.common.os_handle.get() = Some(handle);
+            }
+
+            Ok(common_nn)
+        }
+        Err(err) => {
+            // Recover `f` intact so the caller never loses resources on spawn failure.
             // SAFETY: No child thread started, so `ctrl.func` holds initialized `f`.
             let recovered_f = unsafe { ctrl.func.take() };
-            return Err((ThreadError::Spawn(err), recovered_f));
+            Err((ThreadError::Spawn(err), recovered_f))
         }
     }
-
-    #[cfg(miri)]
-    {
-        let _ = stack_len;
-        // SAFETY: Spawns a concurrent Miri thread executing `raw_miri_entry::<T, F>`.
-        let native_id = unsafe {
-            carbyne_sys::sys::clone::miri_spawn_thread(
-                raw_miri_entry::<T, F>,
-                ctrl_ptr.cast::<u8>(),
-            )
-        };
-
-        ctrl.frame
-            .common
-            .miri_thread_id
-            .store(native_id.wrapping_add(1), Ordering::Release);
-    }
-
-    Ok(common_nn)
 }
 
 /// Owned handle to a running `'static` thread and its [`ThreadStack`].
@@ -559,12 +488,12 @@ impl<T> fmt::Debug for JoinHandle<T> {
 }
 
 impl<T> JoinHandle<T> {
-    /// Kernel `TID` of the running thread (`0` if already exited, `1` under Miri).
+    /// Linux kernel `TID` of the running thread (`0` if already exited or on Darwin).
     #[must_use]
     #[allow(unsafe_code)]
     pub fn tid(&self) -> u32 {
         // SAFETY: `self.common` lives inside `self.stack`.
-        unsafe { self.common.as_ref().tid_futex.load(Ordering::Acquire) }
+        unsafe { self.common.as_ref().tid_slot.load(Ordering::Acquire) }
     }
 
     /// Waits for the thread to exit, returning `(Result<T, ThreadError>, ThreadStack)` so the
@@ -574,7 +503,7 @@ impl<T> JoinHandle<T> {
         let mut this = ManuallyDrop::new(self);
         // SAFETY: `this.common` is valid inside `this.stack` and harvested at most once.
         let res = unsafe { harvest_result::<T>(this.common.as_ptr()) };
-        // SAFETY: `this` is `ManuallyDrop`, moving `stack` out once after kernel thread exit.
+        // SAFETY: `this` is `ManuallyDrop`, moving `stack` out once after OS thread exit.
         let stack = unsafe { ManuallyDrop::take(&mut this.stack) };
         (res, stack)
     }
@@ -590,13 +519,13 @@ impl<T> Drop for JoinHandle<T> {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
         let ptr = self.common.as_ptr();
-        // SAFETY: Synchronously waits for kernel `CLONE_CHILD_CLEARTID` (`tid_futex == 0`) and
-        // drops any unharvested `T` BEFORE dropping `self.stack` (`MemoryMap::unmap`).
+        // SAFETY: Synchronously joins the OS thread and drops any unharvested `T` BEFORE
+        // unmapping `self.stack`.
         unsafe {
             join_and_drop_common(ptr);
         }
 
-        // SAFETY: Kernel thread has completely exited userspace; safe to unmap `self.stack`.
+        // SAFETY: OS thread has completely exited userspace; safe to unmap `self.stack`.
         unsafe {
             ManuallyDrop::drop(&mut self.stack);
         }
@@ -640,8 +569,6 @@ impl Drop for ScopeDropGuard<'_> {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
         // Pass 1: Repeatedly drain `head` and wait for every thread to exit until quiescent.
-        // Looping handles nested `s.spawn(...)` + `mem::forget(handle)` calls made by scoped
-        // child threads while `ScopeDropGuard::drop` is already in progress.
         let mut all_joined: *mut StackCommon = ptr::null_mut();
         loop {
             let mut cur = self.data.head.swap(ptr::null_mut(), Ordering::AcqRel);
@@ -653,8 +580,8 @@ impl Drop for ScopeDropGuard<'_> {
                 // SAFETY: `cur` lives inside a `&'scope mut ThreadStack` that outlives `ScopeDropGuard`.
                 let cur_ref = unsafe { &*cur };
                 let next = cur_ref.next_scoped.load(Ordering::Relaxed);
-                // SAFETY: Waits until kernel `CLONE_CHILD_CLEARTID` (`0`) without touching `output`
-                // yet (a sibling scoped thread might still be harvesting `cur` via `ScopeJoinHandle`).
+                // SAFETY: Joins OS thread without touching `output` yet (a sibling scoped thread
+                // might still be harvesting `cur` via `ScopeJoinHandle`).
                 unsafe {
                     join_os_thread(cur);
                 }
@@ -741,7 +668,7 @@ impl<T> Drop for ScopeJoinHandle<'_, T> {
 
 impl<'scope> ThreadScope<'scope, '_> {
     /// Spawns a scoped thread onto `stack` (borrowed exclusively for `'scope`), allowing `f` to
-    /// borrow any `Sync` data of lifetime `'env` (such as `&SmpMesh<'a, M>` or `&TopologyMap`).
+    /// borrow any `Sync` data of lifetime `'env`.
     #[allow(unsafe_code)]
     pub fn spawn<F, T>(
         &'scope self,
@@ -784,7 +711,7 @@ impl<'scope> ThreadScope<'scope, '_> {
 }
 
 /// Runs `body` with a [`ThreadScope`], guaranteeing that every thread spawned inside `body` has
-/// completely exited userspace (`CLONE_CHILD_CLEARTID` == `0`) before `scope` returns.
+/// completely exited userspace before `scope` returns.
 pub fn scope<'env, F, R>(body: F) -> R
 where
     F: for<'scope> FnOnce(&'scope ThreadScope<'scope, 'env>) -> R,
@@ -800,7 +727,7 @@ where
         _env: PhantomData,
     };
 
-    let out = body(&scope_token);
+    let res = body(&scope_token);
     drop(guard);
-    out
+    res
 }

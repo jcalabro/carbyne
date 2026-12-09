@@ -22,9 +22,9 @@ impl RawIoHandle {
     #[must_use]
     #[inline]
     #[allow(clippy::cast_possible_wrap)]
-    pub const fn debug_id(self) -> i32 {
+    pub fn debug_id(self) -> i32 {
         match self {
-            Self::OsFd(fd) => fd.as_raw(),
+            Self::OsFd(fd) => crate::platform::fd_debug_id(fd),
             Self::DirectSlot { slot, .. } | Self::Virtual { id: slot, .. } => slot as i32,
         }
     }
@@ -100,12 +100,15 @@ impl DirCap {
         Self { handle }
     }
 
-    /// Wraps a typed [`DirFd`] OS descriptor.
+    /// Wraps an opened [`DirFd`] OS descriptor (`None` if `dir_fd` is [`DirFd::CWD`]).
     #[must_use]
     #[inline]
-    pub const fn from_dir_fd(dir_fd: DirFd) -> Self {
-        Self {
-            handle: RawIoHandle::OsFd(dir_fd.as_fd()),
+    pub const fn from_dir_fd(dir_fd: DirFd) -> Option<Self> {
+        match dir_fd.as_fd() {
+            Some(fd) => Some(Self {
+                handle: RawIoHandle::OsFd(fd),
+            }),
+            None => None,
         }
     }
 

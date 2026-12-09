@@ -10,10 +10,29 @@
 
 use carbyne_hash::{Crc32c, Xxh3Hasher64, crc32c, xxh3_64};
 use carbyne_io::{DirCap, IoBuf};
-use carbyne_path::{FileMode, OpenFlags, OpenHow, RenameFlags, ResolveFlags, UnlinkFlags};
+use carbyne_path::{
+    FileMode, LeafName, OpenFlags, OpenHow, RenameFlags, ResolveFlags, UnlinkFlags,
+};
 use carbyne_runtime::ShardCtx;
-use carbyne_sys::Errno;
+use carbyne_sys::{ErrorKind, OsError};
 use carbyne_time::Deadline;
+
+fn leaf_from_bytes<'a>(name: &[u8], buf: &'a mut [u8; 256]) -> Result<LeafName<'a>, StorageError> {
+    if name.is_empty() || name.len() >= buf.len() || name.contains(&0) {
+        return Err(StorageError::InvalidArgument);
+    }
+
+    if let Some(dst) = buf.get_mut(..name.len()) {
+        dst.copy_from_slice(name);
+    }
+    if let Some(nul) = buf.get_mut(name.len()) {
+        *nul = 0;
+    }
+
+    let cstr = core::ffi::CStr::from_bytes_with_nul(buf.get(..=name.len()).unwrap_or(&[]))
+        .map_err(|_| StorageError::InvalidArgument)?;
+    LeafName::from_cstr(cstr).ok_or(StorageError::InvalidArgument)
+}
 
 use crate::error::{CheckpointVerifyError, StorageError};
 use crate::sector::{
@@ -150,7 +169,7 @@ pub fn encode_checkpoint_with<F>(
     fill_payload: F,
 ) -> Result<usize, StorageError>
 where
-    F: FnOnce(&mut [u8]) -> Result<(), Errno>,
+    F: FnOnce(&mut [u8]) -> Result<(), OsError>,
 {
     let Some(total_u64) = checkpoint_total_bytes(header.payload_len) else {
         return Err(StorageError::PayloadTooLarge);
@@ -279,7 +298,7 @@ impl CheckpointStore {
                 let start = off as usize;
                 let end = start + dst.len();
                 let Some(src) = payload.get(start..end) else {
-                    return Err(Errno::EINVAL);
+                    return Err(OsError::invalid_input());
                 };
 
                 dst.copy_from_slice(src);
@@ -308,7 +327,7 @@ impl CheckpointStore {
         mut fill_payload: F,
     ) -> (Result<usize, StorageError>, IoBuf<'b>)
     where
-        F: FnMut(u64, &mut [u8]) -> Result<(), Errno>,
+        F: FnMut(u64, &mut [u8]) -> Result<(), OsError>,
     {
         if buf.capacity() < SECTOR_BYTES {
             return (Err(StorageError::BufferTooSmall), buf);
@@ -407,7 +426,7 @@ impl CheckpointStore {
 
             if let Err(e) = w_res {
                 let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
-                return (Err(StorageError::Io(e.errno)), buf);
+                return (Err(StorageError::Io(e.err)), buf);
             }
 
             chunk_start = chunk_end;
@@ -420,12 +439,23 @@ impl CheckpointStore {
 
         let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
 
+        let mut tmp_leaf_buf = [0u8; 256];
+        let mut dst_leaf_buf = [0u8; 256];
+        let tmp_leaf = match leaf_from_bytes(tmp_name, &mut tmp_leaf_buf) {
+            Ok(l) => l,
+            Err(e) => return (Err(e), buf),
+        };
+        let dst_leaf = match leaf_from_bytes(dst_name, &mut dst_leaf_buf) {
+            Ok(l) => l,
+            Err(e) => return (Err(e), buf),
+        };
+
         let (ren_res, b2) = ctx
-            .rename_at2(
+            .rename_at(
                 dir,
-                tmp_name,
+                tmp_leaf,
                 dir,
-                dst_name,
+                dst_leaf,
                 RenameFlags::NONE,
                 buf,
                 deadline,
@@ -473,7 +503,7 @@ impl CheckpointStore {
         buf = b2;
         if let Err(e) = w_res {
             let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
-            return (Err(StorageError::Io(e.errno)), buf);
+            return (Err(StorageError::Io(e.err)), buf);
         }
 
         if let Err(e) = ctx.fsync(&tmp_file, false, deadline).await {
@@ -483,12 +513,23 @@ impl CheckpointStore {
 
         let _ = ctx.close_raw(tmp_file.into_raw(), None).await;
 
+        let mut tmp_leaf_buf = [0u8; 256];
+        let mut dst_leaf_buf = [0u8; 256];
+        let tmp_leaf = match leaf_from_bytes(tmp_name, &mut tmp_leaf_buf) {
+            Ok(l) => l,
+            Err(e) => return (Err(e), buf),
+        };
+        let dst_leaf = match leaf_from_bytes(dst_name, &mut dst_leaf_buf) {
+            Ok(l) => l,
+            Err(e) => return (Err(e), buf),
+        };
+
         let (ren_res, b3) = ctx
-            .rename_at2(
+            .rename_at(
                 dir,
-                tmp_name,
+                tmp_leaf,
                 dir,
-                dst_name,
+                dst_leaf,
                 RenameFlags::NONE,
                 buf,
                 deadline,
@@ -528,7 +569,7 @@ impl CheckpointStore {
         mut on_payload_chunk: F,
     ) -> (Result<Option<CheckpointHeader>, StorageError>, IoBuf<'b>)
     where
-        F: FnMut(u64, &[u8]) -> Result<(), Errno>,
+        F: FnMut(u64, &[u8]) -> Result<(), OsError>,
     {
         if buf.capacity() < SECTOR_BYTES {
             return (Err(StorageError::BufferTooSmall), buf);
@@ -542,7 +583,7 @@ impl CheckpointStore {
 
         let ck_file = match open_res {
             Ok(f) => f,
-            Err(Errno::ENOENT) => return (Ok(None), buf),
+            Err(e) if e.kind() == ErrorKind::NotFound => return (Ok(None), buf),
             Err(e) => return (Err(StorageError::Io(e)), buf),
         };
 
@@ -738,7 +779,7 @@ impl CheckpointStore {
         (Ok(Some(hdr)), buf)
     }
 
-    /// Durably removes `dst_name` (`unlink_at` + `fsync_dir`), ignoring `ENOENT`.
+    /// Durably removes `dst_name` (`unlink_at` + `fsync_dir`), ignoring `NotFound`.
     pub async fn remove_durable<'b>(
         ctx: ShardCtx<'b>,
         dir: &DirCap,
@@ -746,12 +787,19 @@ impl CheckpointStore {
         mut buf: IoBuf<'b>,
         deadline: Option<Deadline>,
     ) -> (Result<(), StorageError>, IoBuf<'b>) {
+        let mut dst_leaf_buf = [0u8; 256];
+        let dst_leaf = match leaf_from_bytes(dst_name, &mut dst_leaf_buf) {
+            Ok(l) => l,
+            Err(e) => return (Err(e), buf),
+        };
+
         let (u_res, b1) = ctx
-            .unlink_at(dir, dst_name, UnlinkFlags::NONE, buf, deadline)
+            .unlink_at(dir, dst_leaf, UnlinkFlags::NONE, buf, deadline)
             .await;
         buf = b1;
         match u_res {
-            Ok(()) | Err(Errno::ENOENT) => {}
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return (Err(StorageError::Io(e)), buf),
         }
 
@@ -763,7 +811,7 @@ impl CheckpointStore {
     }
 }
 
-/// Crash-safe log compaction: atomically persists a checkpoint (`tmp` -> `fsync` -> `rename_at2`
+/// Crash-safe log compaction: atomically persists a checkpoint (`tmp` -> `fsync` -> `rename_at`
 /// -> `fsync_dir`) and **only then** resets `wal` to byte offset `0` anchored at
 /// `(header.lsn, header.wal_chain_hash)`.
 #[allow(clippy::too_many_arguments)]
@@ -779,7 +827,7 @@ pub async fn compact_wal_with_checkpoint<'b, F>(
     fill_payload: F,
 ) -> (Result<usize, StorageError>, IoBuf<'b>)
 where
-    F: FnMut(u64, &mut [u8]) -> Result<(), Errno>,
+    F: FnMut(u64, &mut [u8]) -> Result<(), OsError>,
 {
     let (ck_res, b1) = CheckpointStore::write_atomic_stream(
         ctx,

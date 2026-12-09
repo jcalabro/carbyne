@@ -973,6 +973,7 @@ impl Ghash {
 
     /// Feeds full 16-byte blocks into the GHASH state.
     pub fn update_blocks(&mut self, blocks: &[[u8; 16]]) {
+        let _dit = crate::dit::DitGuard::enter();
         let mut acc = self.acc;
         self.table
             .absorb_blocks_into(self.features, &mut acc, blocks);
@@ -981,6 +982,7 @@ impl Ghash {
 
     /// Feeds `data` zero-padded to a 16-byte boundary per NIST SP 800-38D.
     pub fn update_padded(&mut self, data: &[u8]) {
+        let _dit = crate::dit::DitGuard::enter();
         let mut acc = self.acc;
         self.table.absorb_padded_into(self.features, &mut acc, data);
         self.acc = acc;

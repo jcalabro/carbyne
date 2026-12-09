@@ -208,7 +208,7 @@ impl<'a> Arena<'a> {
         if !virgin && !self.rest.is_empty() {
             // SAFETY: `&mut self` holds unique mutable ownership over `self.rest`.
             unsafe {
-                carbyne_sys::sys::miri_mark_uninit(
+                carbyne_sys::os::mem::miri_mark_uninit(
                     self.rest.as_mut_ptr().cast::<u8>(),
                     self.rest.len(),
                 );
@@ -514,7 +514,7 @@ impl<'a> Scratch<'a> {
         if !virgin && !self.backing.is_empty() {
             // SAFETY: `&mut self` guarantees exclusive access with zero live borrows from prior scopes.
             unsafe {
-                carbyne_sys::sys::miri_mark_uninit(
+                carbyne_sys::os::mem::miri_mark_uninit(
                     self.backing.as_mut_ptr().cast::<u8>(),
                     self.backing.len(),
                 );

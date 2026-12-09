@@ -24,7 +24,7 @@ use carbyne_runtime::trace::{
     DecodeError, EmitOutcome, Field, Level, OverflowPolicy, PopRecordError, RECORD_HEADER_LEN,
     RECORD_VERSION, SpanId, Tracer, decode_record, format_record_str, format_record_text,
 };
-use carbyne_sys::{Errno, Fd, ProcessArgs};
+use carbyne_sys::{OsError, ProcessArgs};
 use carbyne_time::{Duration, Instant, ManualClock};
 
 carbyne_sys::entry!(main);
@@ -564,13 +564,7 @@ fn test_path_and_capabilities() -> Result<(), i32> {
     )?;
 
     // Capability FS types.
-    check(
-        DirFd::AT_FDCWD.as_raw() == -100 && DirFd::AT_FDCWD.is_at_fdcwd(),
-        183,
-    )?;
-
-    let dir = DirFd::from_fd(Fd::from_raw(7));
-    check(dir.as_raw() == 7 && !dir.is_at_fdcwd(), 184)?;
+    check(DirFd::CWD.is_cwd() && DirFd::CWD.as_fd().is_none(), 183)?;
 
     check(
         FileMode::from_bits(0o644) == Some(FileMode::STANDARD_FILE),
@@ -587,23 +581,18 @@ fn test_path_and_capabilities() -> Result<(), i32> {
         190,
     )?;
 
-    check(
-        !(ResolveFlags::BENEATH | ResolveFlags::IN_ROOT).is_valid(),
-        191,
-    )?;
-
     check(ResolveFlags::from_bits(0x40).is_none(), 192)?;
 
     let ro = OpenHow::read_only();
-    check((ro.flags() & OpenFlags::CLOEXEC.bits()) != 0, 193)?;
-    check(ro.resolve() == ResolveFlags::BENEATH.bits(), 194)?;
-    check(ro.mode() == 0, 195)?;
+    check(ro.open_flags().contains(OpenFlags::CLOEXEC), 193)?;
+    check(ro.resolve_flags() == ResolveFlags::BENEATH, 194)?;
+    check(ro.file_mode() == FileMode::ZERO, 195)?;
 
     let cw = OpenHow::create_read_write(FileMode::PRIVATE_FILE)
         .with_direct()
         .map_err(|_| 196)?;
-    check((cw.flags() & OpenFlags::DIRECT.bits()) != 0, 196)?;
-    check(cw.mode() == 0o600, 197)?;
+    check(cw.open_flags().contains(OpenFlags::DIRECT), 196)?;
+    check(cw.file_mode() == FileMode::PRIVATE_FILE, 197)?;
 
     check(
         OpenHow::new(OpenFlags::ACCMODE, FileMode::ZERO, ResolveFlags::BENEATH)
@@ -614,9 +603,9 @@ fn test_path_and_capabilities() -> Result<(), i32> {
     check(
         OpenHow::new(
             OpenFlags::RDONLY,
-            FileMode::ZERO,
-            ResolveFlags::BENEATH | ResolveFlags::IN_ROOT,
-        ) == Err(OpenHowError::ConflictingResolveFlags),
+            FileMode::STANDARD_FILE,
+            ResolveFlags::BENEATH,
+        ) == Err(OpenHowError::UnexpectedMode),
         199,
     )?;
 
@@ -680,7 +669,7 @@ fn test_trace_sink() -> Result<(), i32> {
         Field::addr("sa4", sa4),
         Field::addr("sa6", sa6),
         Field::duration("lat", Duration::from_micros(250).ok_or(215)?),
-        Field::errno("err", Errno::EAGAIN),
+        Field::os_error("err", OsError::would_block()),
     ];
 
     let out = tracer.info(span, "sim.net", "packet recv", &fields);
@@ -1267,52 +1256,7 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
 
     check(
         OpenHow::new(
-            OpenFlags::TMPFILE | OpenFlags::RDONLY,
-            FileMode::PRIVATE_FILE,
-            ResolveFlags::BENEATH,
-        ) == Err(OpenHowError::InvalidAccessMode),
-        344,
-    )?;
-
-    check(
-        OpenHow::new(
-            OpenFlags::TMPFILE | OpenFlags::WRONLY | OpenFlags::CREAT,
-            FileMode::PRIVATE_FILE,
-            ResolveFlags::BENEATH,
-        ) == Err(OpenHowError::InvalidFlags),
-        345,
-    )?;
-
-    check(
-        OpenHow::new(
-            OpenFlags::from_bits(0o2000_0000) | OpenFlags::WRONLY,
-            FileMode::PRIVATE_FILE,
-            ResolveFlags::BENEATH,
-        ) == Err(OpenHowError::InvalidFlags),
-        346,
-    )?;
-
-    check(
-        OpenHow::new(
-            OpenFlags::PATH | OpenFlags::CREAT,
-            FileMode::PRIVATE_FILE,
-            ResolveFlags::BENEATH,
-        ) == Err(OpenHowError::InvalidFlags),
-        347,
-    )?;
-
-    check(
-        OpenHow::new(
-            OpenFlags::PATH | OpenFlags::WRONLY,
-            FileMode::ZERO,
-            ResolveFlags::BENEATH,
-        ) == Err(OpenHowError::InvalidFlags),
-        348,
-    )?;
-
-    check(
-        OpenHow::new(
-            OpenFlags::from_bits(1u64 << 60),
+            OpenFlags::from_bits(1u32 << 20),
             FileMode::ZERO,
             ResolveFlags::BENEATH,
         ) == Err(OpenHowError::InvalidFlags),

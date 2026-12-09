@@ -14,13 +14,13 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use carbyne_alloc::{Align, AllocError, Arena, Lease, Pool};
 use carbyne_bytes::{ByteBuf, InlineStr};
 use carbyne_collections::{CapError, InlineVec};
-#[cfg(all(target_os = "linux", not(miri)))]
-use carbyne_io::socket_peer_addr;
-use carbyne_io::{IoBuf, IoPool, RawIoHandle, ShutdownHow, StreamBuf, TcpConn, TcpListenerCap};
+use carbyne_io::{
+    IoBuf, IoPool, RawIoHandle, ShutdownHow, StreamBuf, TcpConn, TcpListenerCap, socket_peer_addr,
+};
 use carbyne_net::{Authority, SocketAddr, Uri, normalize_path};
 use carbyne_rand::{Rng, Seed};
 use carbyne_runtime::ShardCtx;
-use carbyne_sys::Errno;
+use carbyne_sys::ErrorKind;
 use carbyne_time::{Clock, Deadline, Duration, Instant, UnixTimestamp, format_http_date};
 use carbyne_tls::{
     ArenaTlsExt, ServerConfig as TlsServerConfig, ServerName as TlsServerName, TlsConn, TlsPools,
@@ -585,16 +585,21 @@ impl<'a> HttpServer<'a> {
                         let _ = ctx.close_raw(raw_handle, None).await;
                     }
                 }
-                Err(
-                    Errno::EAGAIN
-                    | Errno::EINTR
-                    | Errno::ECONNABORTED
-                    | Errno::ETIMEDOUT
-                    | Errno::ECANCELED,
-                ) => {}
-                Err(
-                    Errno::EMFILE | Errno::ENFILE | Errno::ENOBUFS | Errno::ENOMEM | Errno::EPROTO,
-                ) => {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock
+                            | ErrorKind::Interrupted
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::TimedOut
+                            | ErrorKind::Canceled
+                    ) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::TooManyOpenFiles | ErrorKind::OutOfMemory | ErrorKind::Protocol
+                    ) =>
+                {
                     let _ = ctx.sleep(Duration::from_nanos(10_000_000)).await;
                 }
                 Err(_) => break,
@@ -690,8 +695,10 @@ impl<'a> HttpServer<'a> {
                                 Deadline::after(ctx.now(), self.cfg.header_read_timeout);
                         }
                     }
-                    Err(Errno::ENOBUFS) => break H1HeadAction::Error(H1Error::HeadersTooLarge),
-                    Err(Errno::ETIMEDOUT | Errno::ECANCELED) => {
+                    Err(e) if e.kind() == ErrorKind::OutOfMemory => {
+                        break H1HeadAction::Error(H1Error::HeadersTooLarge);
+                    }
+                    Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Canceled) => {
                         if !is_first_bytes {
                             self.send_simple_error(
                                 ctx,
@@ -990,16 +997,21 @@ impl<'a> HttpServer<'a> {
                         let _ = ctx.close_raw(raw_handle, None).await;
                     }
                 }
-                Err(
-                    Errno::EAGAIN
-                    | Errno::EINTR
-                    | Errno::ECONNABORTED
-                    | Errno::ETIMEDOUT
-                    | Errno::ECANCELED,
-                ) => {}
-                Err(
-                    Errno::EMFILE | Errno::ENFILE | Errno::ENOBUFS | Errno::ENOMEM | Errno::EPROTO,
-                ) => {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock
+                            | ErrorKind::Interrupted
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::TimedOut
+                            | ErrorKind::Canceled
+                    ) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::TooManyOpenFiles | ErrorKind::OutOfMemory | ErrorKind::Protocol
+                    ) =>
+                {
                     let _ = ctx.sleep(Duration::from_nanos(10_000_000)).await;
                 }
                 Err(_) => break,
@@ -1194,7 +1206,9 @@ impl<'a> HttpServer<'a> {
                     Err(carbyne_tls::TlsStreamError::BufferFull) => {
                         break H1HeadAction::Error(H1Error::HeadersTooLarge);
                     }
-                    Err(carbyne_tls::TlsStreamError::Io(Errno::ETIMEDOUT | Errno::ECANCELED)) => {
+                    Err(carbyne_tls::TlsStreamError::Io(e))
+                        if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Canceled) =>
+                    {
                         if !is_first_bytes {
                             self.send_tls_simple_error(
                                 ctx,
@@ -2710,20 +2724,10 @@ where
 }
 
 #[inline]
-#[allow(clippy::missing_const_for_fn)]
 fn handle_peer_addr(handle: RawIoHandle) -> Option<SocketAddr> {
-    #[cfg(all(target_os = "linux", not(miri)))]
-    {
-        match handle {
-            RawIoHandle::OsFd(fd) => socket_peer_addr(fd).ok(),
-            _ => None,
-        }
-    }
-
-    #[cfg(not(all(target_os = "linux", not(miri))))]
-    {
-        let _ = handle;
-        None
+    match handle {
+        RawIoHandle::OsFd(fd) => socket_peer_addr(fd).ok(),
+        _ => None,
     }
 }
 
@@ -2950,7 +2954,7 @@ async fn read_h1_body<'a>(
                 match ctx.recv_into_stream(conn, stream, deadline).await {
                     Ok(0) => return Err(StatusCode::BAD_REQUEST),
                     Ok(_) => {}
-                    Err(Errno::ETIMEDOUT | Errno::ECANCELED) => {
+                    Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Canceled) => {
                         return Err(StatusCode::REQUEST_TIMEOUT);
                     }
                     Err(_) => return Err(StatusCode::BAD_REQUEST),
@@ -2975,7 +2979,12 @@ async fn read_h1_body<'a>(
                         match ctx.recv_into_stream(conn, stream, deadline).await {
                             Ok(0) => return Err(StatusCode::BAD_REQUEST),
                             Ok(_) => {}
-                            Err(Errno::ETIMEDOUT | Errno::ECANCELED) => {
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    ErrorKind::TimedOut | ErrorKind::Canceled
+                                ) =>
+                            {
                                 return Err(StatusCode::REQUEST_TIMEOUT);
                             }
                             Err(_) => return Err(StatusCode::BAD_REQUEST),
@@ -3042,7 +3051,9 @@ async fn read_h1_body_tls<'a>(
                 match tls.read_into_stream(ctx, io_pool, stream, deadline).await {
                     Ok(0) => return Err(StatusCode::BAD_REQUEST),
                     Ok(_) => {}
-                    Err(carbyne_tls::TlsStreamError::Io(Errno::ETIMEDOUT | Errno::ECANCELED)) => {
+                    Err(carbyne_tls::TlsStreamError::Io(e))
+                        if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Canceled) =>
+                    {
                         return Err(StatusCode::REQUEST_TIMEOUT);
                     }
                     Err(_) => return Err(StatusCode::BAD_REQUEST),
@@ -3067,9 +3078,12 @@ async fn read_h1_body_tls<'a>(
                         match tls.read_into_stream(ctx, io_pool, stream, deadline).await {
                             Ok(0) => return Err(StatusCode::BAD_REQUEST),
                             Ok(_) => {}
-                            Err(carbyne_tls::TlsStreamError::Io(
-                                Errno::ETIMEDOUT | Errno::ECANCELED,
-                            )) => {
+                            Err(carbyne_tls::TlsStreamError::Io(e))
+                                if matches!(
+                                    e.kind(),
+                                    ErrorKind::TimedOut | ErrorKind::Canceled
+                                ) =>
+                            {
                                 return Err(StatusCode::REQUEST_TIMEOUT);
                             }
                             Err(_) => return Err(StatusCode::BAD_REQUEST),

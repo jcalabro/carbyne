@@ -1,8 +1,6 @@
 //! Strict RFC 5280 / 6125 / 9525 / 9881 X.509 v3 DER parser, chain verifier, PEM decoder,
 //! and deterministic DER certificate builder (Ed25519 + ML-DSA-44/65/87).
 
-#[cfg(all(target_os = "linux", not(miri)))]
-use core::ffi::CStr;
 use core::fmt;
 use core::hash::Hasher as _;
 use core::mem::MaybeUninit;
@@ -2567,85 +2565,6 @@ impl<'a> TrustStore<'a> {
 
         let frozen: &'a [&'a [u8]] = slots.get(..added).unwrap_or(&[]);
         Self::from_der_slice_in(arena, frozen)
-    }
-
-    /// Loads a PEM CA bundle file at `path` into an indexed [`TrustStore`] (up to `max_roots`).
-    ///
-    /// `file_scratch` is a caller-provided buffer (e.g. 512 KiB from an arena or `MemoryMap`) used
-    /// to read the raw PEM file with zero hidden heap allocation.
-    #[cfg(all(target_os = "linux", not(miri)))]
-    pub fn load_pem_file_in(
-        arena: &mut Arena<'a>,
-        path: &CStr,
-        max_roots: usize,
-        file_scratch: &mut [u8],
-    ) -> Result<Self, X509Error> {
-        const AT_FDCWD: i32 = -100;
-        const O_RDONLY: u64 = 0;
-        let fd = carbyne_sys::sys::openat2_raw(AT_FDCWD, path, O_RDONLY, 0, 0)
-            .map_err(|_| X509Error::PemFormat)?;
-        let mut total = 0usize;
-        let mut reached_eof = false;
-
-        while total < file_scratch.len() {
-            let Some(dst) = file_scratch.get_mut(total..) else {
-                break;
-            };
-
-            match carbyne_sys::sys::read_fd(fd, dst) {
-                Ok(0) => {
-                    reached_eof = true;
-                    break;
-                }
-                Ok(n) => total += n,
-                Err(_) => {
-                    let _ = carbyne_sys::sys::close_fd(fd);
-                    return Err(X509Error::PemFormat);
-                }
-            }
-        }
-
-        if reached_eof {
-            let _ = carbyne_sys::sys::close_fd(fd);
-        } else {
-            let mut probe = [0u8; 1];
-            let more = carbyne_sys::sys::read_fd(fd, &mut probe);
-            let _ = carbyne_sys::sys::close_fd(fd);
-
-            match more {
-                Ok(0) => {}
-                Ok(_) => return Err(X509Error::BufferTooSmall),
-                Err(_) => return Err(X509Error::PemFormat),
-            }
-        }
-
-        let pem = file_scratch.get(..total).unwrap_or(&[]);
-        Self::from_pem_bundle_in(arena, pem, max_roots)
-    }
-
-    /// Loads standard Linux system root CA certificates into an indexed [`TrustStore`].
-    ///
-    /// Probes `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,
-    /// `/etc/ssl/ca-bundle.pem`, and `/etc/ssl/cert.pem` using `file_scratch` (recommend >= 512 KiB).
-    #[cfg(all(target_os = "linux", not(miri)))]
-    pub fn load_system_roots_in(
-        arena: &mut Arena<'a>,
-        file_scratch: &mut [u8],
-    ) -> Result<Self, X509Error> {
-        const SYSTEM_CA_PATHS: &[&CStr] = &[
-            c"/etc/ssl/certs/ca-certificates.crt",
-            c"/etc/pki/tls/certs/ca-bundle.crt",
-            c"/etc/ssl/ca-bundle.pem",
-            c"/etc/ssl/cert.pem",
-        ];
-
-        for &path in SYSTEM_CA_PATHS {
-            if let Ok(store) = Self::load_pem_file_in(arena, path, 256, file_scratch) {
-                return Ok(store);
-            }
-        }
-
-        Err(X509Error::PemFormat)
     }
 
     #[must_use]

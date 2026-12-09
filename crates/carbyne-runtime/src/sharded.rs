@@ -23,17 +23,20 @@ use carbyne_alloc::{
 use carbyne_collections::{FixedVec, FullError};
 use carbyne_io::{IoPool, IoPoolConfig, IoPoolError, ShardId};
 use carbyne_rand::Seed;
-use carbyne_sys::sys::clone::{SigSet, mask_async_signals, restore_sigmask};
-use carbyne_sys::sys::futex::FutexBarrier;
-use carbyne_sys::sys::topology::{
-    CoreInfo, MAX_SHARDS, SINGLE_SHARD_TOPOLOGY, TopologyConfig, TopologyMap, get_thread_affinity,
-    set_thread_affinity,
+use carbyne_sys::os::linux::{
+    CpuSet, SigSet, get_thread_affinity, mask_async_signals, restore_sigmask, set_thread_affinity,
 };
-use carbyne_sys::{Errno, ProcessArgs};
+use carbyne_sys::os::wait::WaitBarrier;
+use carbyne_sys::topology::{
+    CoreInfo, MAX_SHARDS, SINGLE_SHARD_TOPOLOGY, TopologyConfig, TopologyMap,
+};
+use carbyne_sys::{OsError, ProcessArgs};
 use carbyne_time::OsClock;
 
-use super::scope::TaskHandle;
-use super::{RuntimeError, ShardConfig, ShardCtx, UringReactor, UringReactorConfig};
+use crate::scope::TaskHandle;
+use crate::{
+    RuntimeError, ShardConfig, ShardCtx, TimerPrecision, UringReactor, UringReactorConfig,
+};
 
 /// Errors returned when launching or running a multi-core [`ShardedRuntime`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,12 +45,12 @@ pub enum ShardedError {
     MeshAlloc(AllocError),
 
     /// Topology discovery or thread affinity syscall failed.
-    Topology(Errno),
+    Topology(OsError),
 
     /// Mapping a worker `ThreadStack` or NUMA-local shard `MemoryMap` failed.
     Map(MapError),
 
-    /// Spawning or joining a `clone3` worker thread failed.
+    /// Spawning or joining a worker thread failed.
     Thread(ThreadError),
 
     /// Per-shard `UringReactor` initialization failed (e.g. `RuntimeError::UnsupportedKernel`).
@@ -56,8 +59,8 @@ pub enum ShardedError {
     /// Per-shard `IoPool` allocation or registration failed.
     IoPool { shard: ShardId, err: IoPoolError },
 
-    /// User shard workload returned `Err((shard, errno))`.
-    Workload { shard: ShardId, err: Errno },
+    /// User shard workload returned `Err(err)`.
+    Workload { shard: ShardId, err: OsError },
 }
 
 impl fmt::Display for ShardedError {
@@ -118,19 +121,20 @@ impl From<ThreadError> for ShardedError {
 /// Explicit configuration for launching a multi-core [`ShardedRuntime`].
 #[derive(Debug, Clone, Copy)]
 pub struct ShardedConfig {
-    /// Explicit topology override (`None` probes `/sys/devices/system/{cpu,node}` + affinity).
+    /// Explicit topology override (`None` discovers hardware topology clamped to `num_shards`).
     pub topology: Option<TopologyMap>,
 
-    /// Optional shard cap applied when probing hardware topology (`None` uses all physical cores).
-    pub max_shards: Option<u16>,
+    /// Explicit requested shard count (`>= 1`, e.g. `topology.performance_cores()`). No hidden
+    /// default-to-all-cores policy exists.
+    pub num_shards: u16,
 
-    /// Base OS page size (`>= 4096`, e.g. `args.page_size()`).
+    /// Base OS page size (`>= 4096`, e.g. `carbyne_sys::os::mem::page_size()`).
     pub page_size: usize,
 
     /// Usable bytes mapped & pre-faulted per shard *after* pinning to that shard's CPU core.
     pub shard_arena_bytes: usize,
 
-    /// Usable downward stack bytes per `clone3` worker thread (`>= 20 KiB`, surrounded by `PROT_NONE` guards).
+    /// Usable downward stack bytes per worker thread (`>= 16 KiB`, surrounded by `PROT_NONE` guards).
     pub thread_stack_bytes: usize,
 
     /// Bounded SPSC ring capacity per `(src, dst)` shard pair in `SmpMesh` (power-of-two `>= 2`).
@@ -150,23 +154,39 @@ pub struct ShardedConfig {
 }
 
 impl ShardedConfig {
-    /// Production multi-core configuration derived from `ProcessArgs` (`16 MiB` NUMA-local arena per shard).
+    /// Production multi-core configuration with explicit `num_shards` and `timer_precision`
+    /// (`16 MiB` NUMA-local arena per shard).
     #[must_use]
-    pub fn for_args(args: &ProcessArgs, base_seed: Seed) -> Self {
-        Self::with_page_size(args.page_size(), base_seed)
+    pub fn for_args(
+        _args: &ProcessArgs,
+        num_shards: u16,
+        base_seed: Seed,
+        timer_precision: TimerPrecision,
+    ) -> Self {
+        Self::with_page_size(
+            carbyne_sys::os::mem::page_size(),
+            num_shards,
+            base_seed,
+            timer_precision,
+        )
     }
 
     #[must_use]
-    pub const fn with_page_size(page_size: usize, base_seed: Seed) -> Self {
+    pub const fn with_page_size(
+        page_size: usize,
+        num_shards: u16,
+        base_seed: Seed,
+        timer_precision: TimerPrecision,
+    ) -> Self {
         let shard_cfg = ShardConfig::new(ShardId::ZERO, base_seed);
         Self {
             topology: None,
-            max_shards: None,
+            num_shards: if num_shards == 0 { 1 } else { num_shards },
             page_size,
             shard_arena_bytes: 16 * 1024 * 1024,
             thread_stack_bytes: DEFAULT_THREAD_STACK_BYTES,
             smp_ring_capacity: 256,
-            reactor: UringReactorConfig::new(shard_cfg),
+            reactor: UringReactorConfig::new(shard_cfg, timer_precision),
             io_pool: Some(IoPoolConfig::page_4k(64, 4096)),
             pin_threads: true,
             mask_signals: true,
@@ -175,8 +195,8 @@ impl ShardedConfig {
 
     #[must_use]
     #[inline]
-    pub const fn with_max_shards(mut self, max_shards: u16) -> Self {
-        self.max_shards = Some(max_shards);
+    pub const fn with_num_shards(mut self, num_shards: u16) -> Self {
+        self.num_shards = if num_shards == 0 { 1 } else { num_shards };
         self
     }
 
@@ -217,19 +237,14 @@ impl ShardedConfig {
 }
 
 fn resolve_topology(config: &ShardedConfig) -> Result<TopologyMap, ShardedError> {
+    let cap = config.num_shards.max(1);
     config.topology.map_or_else(
         || {
-            let mut tcfg = TopologyConfig::physical_cores_only();
-            if let Some(cap) = config.max_shards {
-                tcfg = tcfg.with_max_shards(cap);
-            }
-
-            TopologyMap::probe_with_config(tcfg).map_err(ShardedError::Topology)
+            let tcfg = TopologyConfig::physical_cores_only().with_max_shards(cap);
+            Ok(carbyne_sys::os::topology::discover(tcfg))
         },
         |mut t| {
-            if let Some(cap) = config.max_shards
-                && cap < t.num_shards()
-            {
+            if cap < t.num_shards() {
                 t = TopologyMap::from_cores(
                     t.cores_slice(),
                     TopologyConfig::physical_cores_only()
@@ -413,7 +428,7 @@ fn map_one_shard_numa(
     let core = cfg
         .topology
         .core_for_shard(sid)
-        .ok_or(ShardedError::Topology(Errno::EINVAL))?;
+        .ok_or_else(|| ShardedError::Topology(OsError::invalid_input()))?;
     if cfg.pin_threads {
         set_thread_affinity(&core.cpuset()).map_err(ShardedError::Topology)?;
     }
@@ -540,13 +555,13 @@ impl<'s, M: Send + 's> ShardRuntime<'s, M> {
     }
 
     /// Drives this shard's 5-stage `UringReactor` + `SmpMesh` loop until all local tasks and I/O complete.
-    pub fn run_until_done(&mut self) -> Result<u64, Errno> {
+    pub fn run_until_done(&mut self) -> Result<u64, OsError> {
         self.reactor.run_until_done()
     }
 
     /// Drives this shard's reactor loop until [`SmpMesh::request_shutdown`] is signaled AND all
     /// local tasks, in-flight I/O, and outbound SPSC messages have drained.
-    pub fn run_until_mesh_shutdown(&mut self) -> Result<u64, Errno> {
+    pub fn run_until_mesh_shutdown(&mut self) -> Result<u64, OsError> {
         let mut ticks = 0u64;
         loop {
             if self.endpoint.mesh().is_shutdown_requested() && self.reactor.is_quiescent() {
@@ -571,15 +586,15 @@ struct SharedLaunchState<'s, M> {
     mesh: &'s SmpMesh<'s, M>,
     clock: OsClock,
     config: ShardedConfig,
-    ready_barrier: FutexBarrier,
-    done_barrier: FutexBarrier,
-    teardown_barrier: FutexBarrier,
+    ready_barrier: WaitBarrier,
+    done_barrier: WaitBarrier,
+    teardown_barrier: WaitBarrier,
     has_init_err: AtomicBool,
     finished_count: AtomicU32,
 }
 
 struct CallerAffinityRestore {
-    saved_affinity: Option<carbyne_sys::sys::topology::CpuSet>,
+    saved_affinity: Option<CpuSet>,
     saved_sigmask: Option<SigSet>,
 }
 
@@ -620,7 +635,7 @@ impl ShardedRuntime {
     where
         M: Send + 's,
         R: Send + 's,
-        F: Fn(&mut ShardRuntime<'s, M>) -> Result<R, Errno> + Sync,
+        F: Fn(&mut ShardRuntime<'s, M>) -> Result<R, OsError> + Sync,
     {
         let num_shards = maps.topology.num_shards().clamp(1, MAX_SHARDS as u16);
         let n = num_shards as usize;
@@ -653,13 +668,13 @@ impl ShardedRuntime {
     where
         M: Send + 'static,
         R: Send + 'static,
-        F: for<'s> Fn(&mut ShardRuntime<'s, M>) -> Result<R, Errno> + Sync,
+        F: for<'s> Fn(&mut ShardRuntime<'s, M>) -> Result<R, OsError> + Sync,
     {
         let base_est = config
             .topology
             .as_ref()
             .map_or(MAX_SHARDS as u16, TopologyMap::num_shards);
-        let n_est = config.max_shards.map_or(base_est, |m| base_est.min(m));
+        let n_est = base_est.min(config.num_shards.max(1));
         let coord_bytes = SmpMesh::<M>::estimate_arena_bytes(n_est, config.smp_ring_capacity)
             .saturating_add(512 * 1024)
             .max(2 * 1024 * 1024);
@@ -703,7 +718,7 @@ impl ShardedRuntime {
     where
         M: Send + 's,
         R: Send + 's,
-        F: Fn(&mut ShardRuntime<'s, M>) -> Result<R, Errno> + Sync,
+        F: Fn(&mut ShardRuntime<'s, M>) -> Result<R, OsError> + Sync,
     {
         let num_shards = topology.num_shards().clamp(1, MAX_SHARDS as u16);
         let n = num_shards as usize;
@@ -717,7 +732,7 @@ impl ShardedRuntime {
         for (idx, map_opt) in shard_maps.iter_mut().take(n).enumerate() {
             let m = map_opt
                 .as_mut()
-                .ok_or(ShardedError::Topology(Errno::EINVAL))?;
+                .ok_or_else(|| ShardedError::Topology(OsError::invalid_input()))?;
             if let Some(dst) = shard_arenas.get_mut(idx) {
                 *dst = Some(m.arena());
             }
@@ -746,9 +761,9 @@ impl ShardedRuntime {
             mesh: mesh_ref,
             clock,
             config: *config,
-            ready_barrier: FutexBarrier::new(party_count),
-            done_barrier: FutexBarrier::new(party_count),
-            teardown_barrier: FutexBarrier::new(party_count),
+            ready_barrier: WaitBarrier::new(party_count),
+            done_barrier: WaitBarrier::new(party_count),
+            teardown_barrier: WaitBarrier::new(party_count),
             has_init_err: AtomicBool::new(false),
             finished_count: AtomicU32::new(0),
         };
@@ -769,7 +784,7 @@ impl ShardedRuntime {
                     shared_ref.has_init_err.store(true, Ordering::Release);
                     let unspawned = party_count.saturating_sub(w_idx as u32);
                     shared_ref.ready_barrier.arrive_aborted(unspawned);
-                    return Err(ShardedError::Topology(Errno::EINVAL));
+                    return Err(ShardedError::Topology(OsError::invalid_input()));
                 };
 
                 let Some(worker_arena) = shard_arenas.get_mut(w_idx + 1).and_then(Option::take)
@@ -777,7 +792,7 @@ impl ShardedRuntime {
                     shared_ref.has_init_err.store(true, Ordering::Release);
                     let unspawned = party_count.saturating_sub(w_idx as u32);
                     shared_ref.ready_barrier.arrive_aborted(unspawned);
-                    return Err(ShardedError::Topology(Errno::EINVAL));
+                    return Err(ShardedError::Topology(OsError::invalid_input()));
                 };
 
                 let sid = ShardId::new((w_idx + 1) as u16);
@@ -786,7 +801,7 @@ impl ShardedRuntime {
                     shared_ref.has_init_err.store(true, Ordering::Release);
                     let unspawned = party_count.saturating_sub(w_idx as u32);
                     shared_ref.ready_barrier.arrive_aborted(unspawned);
-                    return Err(ShardedError::Topology(Errno::EINVAL));
+                    return Err(ShardedError::Topology(OsError::invalid_input()));
                 };
 
                 let tcfg = if config.pin_threads {
@@ -816,7 +831,7 @@ impl ShardedRuntime {
                 || {
                     shared_ref.has_init_err.store(true, Ordering::Release);
                     let _ = shared_ref.ready_barrier.wait();
-                    ShardOutcome::InitErr(ShardedError::Topology(Errno::EINVAL))
+                    ShardOutcome::InitErr(ShardedError::Topology(OsError::invalid_input()))
                 },
                 |arena0| run_one_shard(ShardId::ZERO, arena0, shared_ref, shard_fn_ref),
             );
@@ -882,12 +897,12 @@ fn run_one_shard<'s, M, R, F>(
 where
     M: Send + 's,
     R: Send + 's,
-    F: Fn(&mut ShardRuntime<'s, M>) -> Result<R, Errno> + Sync,
+    F: Fn(&mut ShardRuntime<'s, M>) -> Result<R, OsError> + Sync,
 {
     let Some(&core_info) = shared.topology.core_for_shard(sid) else {
         shared.has_init_err.store(true, Ordering::Release);
         let _ = shared.ready_barrier.wait();
-        return ShardOutcome::InitErr(ShardedError::Topology(Errno::EINVAL));
+        return ShardOutcome::InitErr(ShardedError::Topology(OsError::invalid_input()));
     };
 
     if shared.config.pin_threads

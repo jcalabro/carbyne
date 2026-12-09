@@ -50,6 +50,7 @@ impl CpuFeatures {
     pub const ARM_SHA512: Self = Self(1 << 40);
     pub const ARM_SVE: Self = Self(1 << 41);
     pub const ARM_BTI: Self = Self(1 << 42);
+    pub const ARM_DIT: Self = Self(1 << 43);
 
     /// Constructs a [`CpuFeatures`] mask directly from raw bits (useful for deterministic testing).
     #[must_use]
@@ -179,6 +180,12 @@ impl CpuFeatures {
     pub const fn has_arm_sha3(self) -> bool {
         self.contains(Self::ARM_SHA3)
     }
+
+    #[must_use]
+    #[inline]
+    pub const fn has_arm_dit(self) -> bool {
+        self.contains(Self::ARM_DIT)
+    }
 }
 
 impl fmt::Debug for CpuFeatures {
@@ -193,13 +200,16 @@ const UNINIT_SENTINEL: u64 = u64::MAX;
 static BOOT_FEATURES: AtomicU64 = AtomicU64::new(UNINIT_SENTINEL);
 static CACHED_FEATURES: AtomicU64 = AtomicU64::new(UNINIT_SENTINEL);
 
-/// Initializes the cached [`CpuFeatures`] during process startup.
+/// Returns the cached hardware capabilities for the current process.
+#[must_use]
 #[inline]
-#[cfg(all(
-    not(feature = "hosted"),
-    any(target_os = "linux", target_vendor = "apple")
-))]
-pub(crate) fn init_from_auxv(hwcap: usize, hwcap2: usize) {
+pub fn features() -> CpuFeatures {
+    CpuFeatures::cached()
+}
+
+/// Initializes the cached [`CpuFeatures`] during process startup or embedded attachment.
+#[inline]
+pub fn init_from_auxv(hwcap: usize, hwcap2: usize) {
     let _ = detect_and_cache(hwcap, hwcap2);
 }
 
@@ -362,6 +372,7 @@ const fn detect_impl(hwcap: usize, hwcap2: usize) -> CpuFeatures {
     const HWCAP_SHA3: usize = 1 << 17;
     const HWCAP_SHA512: usize = 1 << 21;
     const HWCAP_SVE: usize = 1 << 22;
+    const HWCAP_DIT: usize = 1 << 24;
     const HWCAP2_BTI: usize = 1 << 17;
 
     let mut bits = CpuFeatures::ARM_NEON.bits();
@@ -403,6 +414,10 @@ const fn detect_impl(hwcap: usize, hwcap2: usize) -> CpuFeatures {
 
     if (hwcap & HWCAP_SVE) != 0 {
         bits |= CpuFeatures::ARM_SVE.bits();
+    }
+
+    if (hwcap & HWCAP_DIT) != 0 {
+        bits |= CpuFeatures::ARM_DIT.bits();
     }
 
     if (hwcap2 & HWCAP2_BTI) != 0 {

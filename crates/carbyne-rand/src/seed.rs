@@ -1,7 +1,6 @@
 use core::fmt;
 
-use carbyne_sys::ProcessArgs;
-use carbyne_sys::sys::{self, Errno};
+use carbyne_sys::{OsError, ProcessArgs};
 
 use super::rng::chacha8_block;
 
@@ -60,9 +59,9 @@ impl Seed {
     /// Bootstraps a cryptographic root seed from the operating system via `getrandom(2)`.
     ///
     /// Call this only at the explicit process edge; pass derived `Seed`s or `Rng`s inward.
-    pub fn from_os() -> Result<Self, Errno> {
+    pub fn from_os() -> Result<Self, OsError> {
         let mut bytes = [0u8; 32];
-        sys::getrandom_fill(&mut bytes)?;
+        carbyne_sys::os::entropy::fill(&mut bytes)?;
         Ok(Self(bytes))
     }
 
@@ -87,7 +86,7 @@ impl Seed {
             b13,
             b14,
             b15,
-        ] = args.random_bytes()?;
+        ] = args.startup_random()?;
 
         let w0 = u32::from_le_bytes([b0, b1, b2, b3]);
         let w1 = u32::from_le_bytes([b4, b5, b6, b7]);

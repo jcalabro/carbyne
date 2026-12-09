@@ -336,7 +336,7 @@ impl<'a, const N: usize> SizeClassSlab<'a, N> {
         if let Some(slot) = self.frames.get(idx as usize) {
             // SAFETY: The future in this slot has been dropped; mark bytes uninit for Miri UAF checks.
             unsafe {
-                carbyne_sys::sys::miri_mark_uninit(slot.bytes.get().cast::<u8>(), N);
+                carbyne_sys::os::mem::miri_mark_uninit(slot.bytes.get().cast::<u8>(), N);
             }
         }
 
@@ -569,7 +569,7 @@ impl TaskPoolCommon<'_> {
 
             // SAFETY: Marks freed slot bytes uninitialized under Miri.
             unsafe {
-                carbyne_sys::sys::miri_mark_uninit(byte_ptr, self.frame_stride);
+                carbyne_sys::os::mem::miri_mark_uninit(byte_ptr, self.frame_stride);
             }
         }
 

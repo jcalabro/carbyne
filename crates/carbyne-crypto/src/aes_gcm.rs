@@ -102,6 +102,7 @@ impl Aes256Gcm {
     /// Constructs an [`Aes256Gcm`] instance with an explicit [`CpuFeatures`] mask.
     #[must_use]
     pub fn with_features(key: &[u8; 32], features: CpuFeatures) -> Self {
+        let _dit = crate::dit::DitGuard::enter();
         let features = features.intersection(CpuFeatures::cached());
         let cipher = Aes256::with_features(key, features);
         let mut h = cipher.encrypt_block([0u8; 16]);
@@ -150,6 +151,7 @@ impl Aes256Gcm {
             return Err(AeadError::MessageTooLong);
         }
 
+        let _dit = crate::dit::DitGuard::enter();
         let mut j0 = compute_j0(&self.ghash_proto, self.cipher.features(), nonce);
         let (mut iv_prefix, mut j0_ctr) = split_j0(&j0);
         let mut tag_mask = self.cipher.encrypt_block(j0);
@@ -190,6 +192,7 @@ impl Aes256Gcm {
             return Err(AeadError::MessageTooLong);
         }
 
+        let _dit = crate::dit::DitGuard::enter();
         let mut j0 = compute_j0(&self.ghash_proto, self.cipher.features(), nonce);
         let (mut iv_prefix, mut j0_ctr) = split_j0(&j0);
         let mut tag_mask = self.cipher.encrypt_block(j0);
@@ -387,6 +390,7 @@ impl Aes128Gcm {
 
     #[must_use]
     pub fn with_features(key: &[u8; 16], features: CpuFeatures) -> Self {
+        let _dit = crate::dit::DitGuard::enter();
         let features = features.intersection(CpuFeatures::cached());
         let cipher = Aes128::with_features(key, features);
         let mut h = cipher.encrypt_block([0u8; 16]);
@@ -432,6 +436,7 @@ impl Aes128Gcm {
             return Err(AeadError::MessageTooLong);
         }
 
+        let _dit = crate::dit::DitGuard::enter();
         let mut j0 = compute_j0(&self.ghash_proto, self.cipher.features(), nonce);
         let (mut iv_prefix, mut j0_ctr) = split_j0(&j0);
         let mut tag_mask = self.cipher.encrypt_block(j0);
@@ -471,6 +476,7 @@ impl Aes128Gcm {
             return Err(AeadError::MessageTooLong);
         }
 
+        let _dit = crate::dit::DitGuard::enter();
         let mut j0 = compute_j0(&self.ghash_proto, self.cipher.features(), nonce);
         let (mut iv_prefix, mut j0_ctr) = split_j0(&j0);
         let mut tag_mask = self.cipher.encrypt_block(j0);

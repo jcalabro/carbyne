@@ -426,7 +426,7 @@ pub fn format_progress_line(prog: &SwarmProgress, out: &mut ByteBuf<'_>) {
     );
 }
 
-fn write_sim_help(stream: fn(&[u8]) -> Result<(), carbyne_sys::Errno>) {
+fn write_sim_help(stream: fn(&[u8]) -> Result<(), carbyne_sys::OsError>) {
     let mut help_mem = [core::mem::MaybeUninit::uninit(); 2048];
     let mut help_buf = ByteBuf::from_uninit_slice(&mut help_mem);
     let _ = format_help(

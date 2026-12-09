@@ -15,15 +15,16 @@ mod linux_only {
         FileCap, IoPool, IoPoolConfig, RawIoHandle, ShardId, TcpConn, TcpListenerCap,
     };
     use carbyne_net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-    use carbyne_path::{DirFd, FileMode, OpenFlags, OpenHow, ResolveFlags, UnlinkFlags};
+    use carbyne_path::{DirFd, FileMode, LeafName, OpenFlags, OpenHow, ResolveFlags, UnlinkFlags};
     use carbyne_rand::Seed;
     use carbyne_runtime::ArenaRuntimeExt;
     use carbyne_runtime::uring::{KernelCapMask, UringTier};
     use carbyne_runtime::{
         __CARBYNE_DEBUG_ROOT, DEBUG_ROOT_MAGIC, DiskSchedConfig, InlineSlabConfig, RuntimeError,
-        ShardConfig, TaskExecState, UringReactor, UringReactorConfig, WaitKind,
+        ShardConfig, TaskExecState, TimerPrecision, UringReactor, UringReactorConfig, WaitKind,
     };
-    use carbyne_sys::{ProcessArgs, write_stdout_all};
+    use carbyne_sys::os::linux::FromRawFd;
+    use carbyne_sys::{OsError, ProcessArgs, write_stdout_all};
     use carbyne_time::{Duration, OsClock};
 
     use super::common::{
@@ -135,7 +136,7 @@ mod linux_only {
         shard_cfg.max_inflight_io = 64;
         shard_cfg.inline_slabs = InlineSlabConfig::new(48, 24, 16);
 
-        let mut r_cfg = UringReactorConfig::new(shard_cfg)
+        let mut r_cfg = UringReactorConfig::new(shard_cfg, TimerPrecision::Precise)
             .with_cap_mask(mask)
             .with_disk_sched(DiskSchedConfig::default());
         r_cfg.uring.direct_file_capacity = 16;
@@ -151,14 +152,29 @@ mod linux_only {
         let _ = reactor.register_io_pool(io_pool);
 
         let mut entropy = [0u8; 8];
-        let _ = carbyne_sys::sys::getrandom_fill(&mut entropy);
+        let _ = carbyne_sys::os::entropy::fill(&mut entropy);
         let salt = u64::from_le_bytes(entropy) ^ (tier_tag.wrapping_mul(0x517C_C1B7));
         let mut dir_buf = [0u8; 64];
         let dir_path = format_conf_dir(&mut dir_buf, salt);
-        let _ = carbyne_io::mkdir_at_sync(DirFd::AT_FDCWD, dir_path, FileMode::PRIVATE_DIR);
+        let mut lbuf = [0u8; 64];
+        let dir_leaf = dir_path
+            .strip_prefix(b"/tmp/")
+            .and_then(|b| {
+                let l = b.len().min(63);
+                lbuf[..l].copy_from_slice(&b[..l]);
+                lbuf[l] = 0;
+                core::ffi::CStr::from_bytes_until_nul(&lbuf[..=l]).ok()
+            })
+            .and_then(LeafName::from_cstr)
+            .unwrap_or_else(|| fail(118, b"invalid conf dir leaf"));
+        if let Ok(tmp) = carbyne_io::open_dir_sync(DirFd::CWD, b"/tmp", ResolveFlags::NONE)
+            && let RawIoHandle::OsFd(tfd) = tmp.into_raw()
+        {
+            let _ = carbyne_io::mkdir_at_sync(DirFd::from_fd(tfd), dir_leaf, FileMode::PRIVATE_DIR);
+            let _ = carbyne_sys::os::fs::close(tfd);
+        }
 
-        let Ok(root_dir_val) =
-            carbyne_io::open_dir_sync(DirFd::AT_FDCWD, dir_path, ResolveFlags::NONE)
+        let Ok(root_dir_val) = carbyne_io::open_dir_sync(DirFd::CWD, dir_path, ResolveFlags::NONE)
         else {
             fail(118, b"open_dir_sync root failed");
         };
@@ -168,20 +184,35 @@ mod linux_only {
         };
 
         let root_dfd = DirFd::from_fd(raw_root_fd);
-        if carbyne_io::symlink_at_sync(b"../outside", root_dfd, b"sym_out").is_err()
-            || carbyne_io::symlink_at_sync(b"sub/a.bin", root_dfd, b"sym_in").is_err()
-            || carbyne_io::symlink_at_sync(b"sub/c.bin", root_dfd, b"sym_c").is_err()
+        if carbyne_io::symlink_at_sync(
+            b"../outside",
+            root_dfd,
+            LeafName::from_cstr(c"sym_out").unwrap(),
+        )
+        .is_err()
+            || carbyne_io::symlink_at_sync(
+                b"sub/a.bin",
+                root_dfd,
+                LeafName::from_cstr(c"sym_in").unwrap(),
+            )
+            .is_err()
+            || carbyne_io::symlink_at_sync(
+                b"sub/c.bin",
+                root_dfd,
+                LeafName::from_cstr(c"sym_c").unwrap(),
+            )
+            .is_err()
         {
             fail(120, b"symlink_at_sync failed");
         }
 
         // Use `/tmp/carbyne_full` (64K tmpfs in QEMU VMs) when mounted, falling back to `/dev/full` on unprivileged hosts.
         let (quota_dir_val, quota_is_dev_full) =
-            carbyne_io::open_dir_sync(DirFd::AT_FDCWD, b"/tmp/carbyne_full", ResolveFlags::NONE)
+            carbyne_io::open_dir_sync(DirFd::CWD, b"/tmp/carbyne_full", ResolveFlags::NONE)
                 .map_or_else(
                     |_| {
                         let Ok(d) =
-                            carbyne_io::open_dir_sync(DirFd::AT_FDCWD, b"/dev", ResolveFlags::NONE)
+                            carbyne_io::open_dir_sync(DirFd::CWD, b"/dev", ResolveFlags::NONE)
                         else {
                             fail(121, b"neither /tmp/carbyne_full nor /dev available");
                         };
@@ -228,7 +259,7 @@ mod linux_only {
         };
 
         let ctx = reactor.ctx();
-        let bad_file = FileCap::new_buffered(RawIoHandle::OsFd(carbyne_sys::Fd::from_raw(9999)));
+        let bad_file = FileCap::new_buffered(RawIoHandle::OsFd(carbyne_sys::Fd::from_raw_fd(9999)));
 
         let env = HarnessEnv {
             ctx,
@@ -275,18 +306,57 @@ mod linux_only {
         }
 
         if let RawIoHandle::OsFd(qfd) = quota_dir.raw_handle() {
-            let _ = carbyne_sys::sys::close_fd(qfd);
+            let _ = carbyne_sys::os::fs::close(qfd);
         }
 
-        let _ = carbyne_io::unlink_at_sync(root_dfd, b"quota_fill.bin", UnlinkFlags::NONE);
-        let _ = carbyne_io::unlink_at_sync(root_dfd, b"sub/c.bin", UnlinkFlags::NONE);
-        let _ = carbyne_io::unlink_at_sync(root_dfd, b"sub", UnlinkFlags::REMOVEDIR);
-        let _ = carbyne_io::unlink_at_sync(root_dfd, b"sub2", UnlinkFlags::REMOVEDIR);
-        let _ = carbyne_io::unlink_at_sync(root_dfd, b"sym_out", UnlinkFlags::NONE);
-        let _ = carbyne_io::unlink_at_sync(root_dfd, b"sym_in", UnlinkFlags::NONE);
-        let _ = carbyne_io::unlink_at_sync(root_dfd, b"sym_c", UnlinkFlags::NONE);
-        let _ = carbyne_sys::sys::close_fd(raw_root_fd);
-        let _ = carbyne_io::unlink_at_sync(DirFd::AT_FDCWD, dir_path, UnlinkFlags::REMOVEDIR);
+        if let Ok(sub_d) = carbyne_io::open_dir_sync(root_dfd, b"sub", ResolveFlags::BENEATH)
+            && let RawIoHandle::OsFd(sfd) = sub_d.into_raw()
+        {
+            let _ = carbyne_io::unlink_at_sync(
+                DirFd::from_fd(sfd),
+                LeafName::from_cstr(c"c.bin").unwrap(),
+                UnlinkFlags::NONE,
+            );
+            let _ = carbyne_sys::os::fs::close(sfd);
+        }
+        let _ = carbyne_io::unlink_at_sync(
+            root_dfd,
+            LeafName::from_cstr(c"quota_fill.bin").unwrap(),
+            UnlinkFlags::NONE,
+        );
+        let _ = carbyne_io::unlink_at_sync(
+            root_dfd,
+            LeafName::from_cstr(c"sub").unwrap(),
+            UnlinkFlags::REMOVEDIR,
+        );
+        let _ = carbyne_io::unlink_at_sync(
+            root_dfd,
+            LeafName::from_cstr(c"sub2").unwrap(),
+            UnlinkFlags::REMOVEDIR,
+        );
+        let _ = carbyne_io::unlink_at_sync(
+            root_dfd,
+            LeafName::from_cstr(c"sym_out").unwrap(),
+            UnlinkFlags::NONE,
+        );
+        let _ = carbyne_io::unlink_at_sync(
+            root_dfd,
+            LeafName::from_cstr(c"sym_in").unwrap(),
+            UnlinkFlags::NONE,
+        );
+        let _ = carbyne_io::unlink_at_sync(
+            root_dfd,
+            LeafName::from_cstr(c"sym_c").unwrap(),
+            UnlinkFlags::NONE,
+        );
+        let _ = carbyne_sys::os::fs::close(raw_root_fd);
+        if let Ok(tmp) = carbyne_io::open_dir_sync(DirFd::CWD, b"/tmp", ResolveFlags::NONE)
+            && let RawIoHandle::OsFd(tfd) = tmp.into_raw()
+        {
+            let _ =
+                carbyne_io::unlink_at_sync(DirFd::from_fd(tfd), dir_leaf, UnlinkFlags::REMOVEDIR);
+            let _ = carbyne_sys::os::fs::close(tfd);
+        }
 
         Ok(report.snapshot())
     }
@@ -327,7 +397,7 @@ mod linux_only {
         if let Some(slot47) = report.slots.get(47) {
             slot47.set(ScenarioRecord {
                 populated: true,
-                status: wr.map(|n| n as u64),
+                status: wr.map(|n| n as u64).map_err(OsError::kind),
                 digest: 0,
             });
         }
@@ -370,9 +440,11 @@ mod linux_only {
         shard_cfg.max_inflight_io = 32;
         shard_cfg.register_debug_root = true;
 
-        let Ok(mut reactor) =
-            UringReactor::new_in(&mut arena, clock, UringReactorConfig::new(shard_cfg))
-        else {
+        let Ok(mut reactor) = UringReactor::new_in(
+            &mut arena,
+            clock,
+            UringReactorConfig::new(shard_cfg, TimerPrecision::Precise),
+        ) else {
             fail(141, b"UringReactor debug_root failed");
         };
 
@@ -455,10 +527,9 @@ mod linux_only {
         drop(held_permit);
         let _ = reactor.run_until_done();
 
-        let _ = carbyne_sys::sys::close_fd(match listener_raw {
-            RawIoHandle::OsFd(fd) => fd,
-            _ => carbyne_sys::Fd::from_raw(-1),
-        });
+        if let RawIoHandle::OsFd(fd) = listener_raw {
+            let _ = carbyne_sys::os::fs::close(fd);
+        }
     }
 
     pub(crate) fn run(args: ProcessArgs) -> i32 {

@@ -12,7 +12,7 @@ use core::task::{Context, Poll, Waker};
 use crate::{ShardCtx, TaskId, WaitReason};
 use carbyne_alloc::{AllocError, Arena};
 use carbyne_collections::{SlotKey, SlotMap};
-use carbyne_sys::Errno;
+use carbyne_sys::OsError;
 use carbyne_time::{Deadline, TimerToken};
 
 const NONE_U32: u32 = u32::MAX;
@@ -337,11 +337,11 @@ pub struct LocalMutexLock<'a, T> {
 }
 
 impl<'a, T: 'a> Future for LocalMutexLock<'a, T> {
-    type Output = Result<LocalMutexGuard<'a, T>, Errno>;
+    type Output = Result<LocalMutexGuard<'a, T>, OsError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if self.done {
-            return Poll::Ready(Err(Errno::EINVAL));
+            return Poll::Ready(Err(OsError::invalid_input()));
         }
 
         let cur_tk = self.ctx.current_task_key();
@@ -364,7 +364,7 @@ impl<'a, T: 'a> LocalMutexLock<'a, T> {
         cur_tk: Option<SlotKey>,
         cur_raw: u64,
         cx: &Context<'_>,
-    ) -> Option<Poll<Result<LocalMutexGuard<'a, T>, Errno>>> {
+    ) -> Option<Poll<Result<LocalMutexGuard<'a, T>, OsError>>> {
         let state_and_owner = {
             let m = self.mutex.meta.borrow();
             (m.waiters.get(wk).map(|w| w.state), m.owner_task_raw)
@@ -391,7 +391,7 @@ impl<'a, T: 'a> LocalMutexLock<'a, T> {
                 let _ = self.ctx.consume_coop_budget();
                 let Ok(guard) = self.mutex.data.try_borrow_mut() else {
                     self.mutex.unlock_or_pass();
-                    return Some(Poll::Ready(Err(Errno::EBUSY)));
+                    return Some(Poll::Ready(Err(OsError::busy())));
                 };
 
                 Some(Poll::Ready(Ok(LocalMutexGuard {
@@ -414,7 +414,7 @@ impl<'a, T: 'a> LocalMutexLock<'a, T> {
                     if expired {
                         self.cancel_waiter();
                         self.done = true;
-                        return Some(Poll::Ready(Err(Errno::ETIMEDOUT)));
+                        return Some(Poll::Ready(Err(OsError::timed_out())));
                     }
 
                     if let Some(tok) = self.timer_token {
@@ -443,14 +443,14 @@ impl<'a, T: 'a> LocalMutexLock<'a, T> {
         cur_tk: Option<SlotKey>,
         cur_raw: u64,
         cx: &Context<'_>,
-    ) -> Poll<Result<LocalMutexGuard<'a, T>, Errno>> {
+    ) -> Poll<Result<LocalMutexGuard<'a, T>, OsError>> {
         let owner_raw = {
             let mut m = self.mutex.meta.borrow_mut();
             if let Some(dl) = self.deadline
                 && dl.is_expired(self.ctx.now())
             {
                 self.done = true;
-                return Poll::Ready(Err(Errno::ETIMEDOUT));
+                return Poll::Ready(Err(OsError::timed_out()));
             }
 
             if !m.locked && m.head.is_none() {
@@ -464,7 +464,7 @@ impl<'a, T: 'a> LocalMutexLock<'a, T> {
 
                 let Ok(guard) = self.mutex.data.try_borrow_mut() else {
                     self.done = true;
-                    return Poll::Ready(Err(Errno::EBUSY));
+                    return Poll::Ready(Err(OsError::busy()));
                 };
 
                 m.locked = true;
@@ -487,7 +487,7 @@ impl<'a, T: 'a> LocalMutexLock<'a, T> {
                 next_slot: NONE_U32,
             }) else {
                 self.done = true;
-                return Poll::Ready(Err(Errno::ENOMEM));
+                return Poll::Ready(Err(OsError::out_of_memory()));
             };
 
             LocalMutex::<T>::push_waiter_locked(&mut m, wk);

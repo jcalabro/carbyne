@@ -65,24 +65,32 @@ pub use carbyne_time as time;
 #[cfg(feature = "tls")]
 pub use carbyne_tls as tls;
 
-#[cfg(all(feature = "runtime", target_os = "linux"))]
-pub use carbyne_runtime::thread;
+mod platform;
+
 #[cfg(feature = "runtime")]
 pub use carbyne_runtime::{process, signal, sync, trace};
+#[cfg(feature = "runtime")]
+#[allow(unused_imports, unreachable_pub)]
+pub use platform::*;
 
+#[cfg(all(not(test), not(miri)))]
+#[doc(hidden)]
+pub use carbyne_sys::__carbyne_mem_anchor;
 #[cfg(all(not(test), miri))]
 #[doc(hidden)]
 pub use carbyne_sys::__carbyne_miri_start;
-#[cfg(all(not(test), not(miri)))]
+#[cfg(all(not(test), not(miri), not(feature = "hosted")))]
 #[doc(hidden)]
-pub use carbyne_sys::{__carbyne_mem_anchor, __carbyne_start};
+pub use carbyne_sys::__carbyne_start;
+#[cfg(not(feature = "hosted"))]
+pub use carbyne_sys::entry;
+#[doc(hidden)]
+pub use carbyne_sys::mem;
 pub use carbyne_sys::{
-    Args, AuxEntries, AuxEntry, AuxKey, CpuFeatures, EnvEntry, Envs, Errno, Fd, PageFaults,
-    ProcessArgs, ShardId, cpu, entry, exit, invariant, invariant_eq, invariant_ne, monotonic_nanos,
-    page_fault_counts, sys, write_stderr, write_stderr_all, write_stdout, write_stdout_all,
+    Args, CodeSpace, CpuFeatures, EnvEntry, Envs, ErrorKind, Fd, OsError, PageFaults, ProcessArgs,
+    ShardId, StartInfo, cpu, exit, invariant, invariant_eq, invariant_ne, monotonic_nanos, os,
+    page_fault_counts, write_stderr, write_stderr_all, write_stdout, write_stdout_all,
 };
-#[doc(hidden)]
-pub use carbyne_sys::{StackArgs, SyntheticAux, SyntheticStackFrame, mem};
 
 /// Ergonomic extension traits for carving types from [`alloc::Arena`].
 pub mod prelude {

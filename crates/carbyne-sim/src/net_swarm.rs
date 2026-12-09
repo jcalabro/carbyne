@@ -218,7 +218,10 @@ pub fn run_m6_net_seed(
 
     let trust = arena.alloc_val(trust_val).map_err(SwarmFailure::Alloc)?;
     let tls_cli_cfg = arena
-        .alloc_val(TlsClientConfig::new(trust).with_alpn(&["h2", "http/1.1"]))
+        .alloc_val(
+            TlsClientConfig::new(carbyne_tls::TrustPolicy::Custom(trust))
+                .with_alpn(&["h2", "http/1.1"]),
+        )
         .map_err(SwarmFailure::Alloc)?;
 
     let mut zone = StaticDnsZone::<4>::new();
@@ -552,7 +555,10 @@ pub fn run_m6_tls_backpressure_seed(
 
     let trust: &_ = arena.alloc_val(trust_val).map_err(SwarmFailure::Alloc)?;
     let ccfg: &_ = arena
-        .alloc_val(TlsClientConfig::new(trust).with_kex(KeyExchangePolicy::X25519Only))
+        .alloc_val(
+            TlsClientConfig::new(carbyne_tls::TrustPolicy::Custom(trust))
+                .with_kex(KeyExchangePolicy::X25519Only),
+        )
         .map_err(SwarmFailure::Alloc)?;
     let Ok(sni_val) = ServerName::parse("bp.carbyne.sim") else {
         return Err(SwarmFailure::SafetyViolation { seed, code: 206 });

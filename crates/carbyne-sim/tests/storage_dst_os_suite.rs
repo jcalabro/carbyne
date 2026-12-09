@@ -13,16 +13,20 @@ mod linux_only {
     use core::cell::RefCell;
 
     use carbyne_alloc::{MapConfig, MemoryMap};
-    use carbyne_io::{IoPool, IoPoolConfig, RawIoHandle, ShardId, open_dir_sync, unlink_at_sync};
-    use carbyne_path::{DirFd, OpenHow, ResolveFlags};
+    use carbyne_io::{
+        IoPool, IoPoolConfig, RawIoHandle, ShardId, mkdir_at_sync, open_dir_sync, unlink_at_sync,
+    };
+    use carbyne_path::{DirFd, FileMode, LeafName, OpenHow, ResolveFlags};
     use carbyne_rand::Seed;
-    use carbyne_runtime::{ShardConfig, ShardCtx, UringReactor, UringReactorConfig};
+    use carbyne_runtime::{
+        ShardConfig, ShardCtx, TimerPrecision, UringReactor, UringReactorConfig,
+    };
     use carbyne_sim::{SimConfig, SimEngine, SimStorageConfig, SwarmProfile};
     use carbyne_storage::{
         AppendEntry, CheckpointHeader, CheckpointStore, LogIdentity, RecordLog, SyncMode,
         WalRecoveryAnchor, compact_wal_with_checkpoint,
     };
-    use carbyne_sys::{ProcessArgs, sys};
+    use carbyne_sys::ProcessArgs;
     use carbyne_time::OsClock;
 
     fn fail(code: i32, msg: &[u8]) -> ! {
@@ -391,16 +395,33 @@ mod linux_only {
         let _ = sim.run_until(carbyne_time::Instant::from_nanos(100_000_000), 10_000);
 
         // Now run the exact same workload on real Linux `io_uring`.
-        let pid = carbyne_sys::monotonic_nanos().unwrap_or(1) & 0xFFFF_FFFF;
+        let pid = carbyne_sys::os::time::now_nanos(carbyne_sys::os::time::ClockId::Monotonic)
+            .unwrap_or(1)
+            & 0xFFFF_FFFF;
         let mut path_raw = [core::mem::MaybeUninit::<u8>::uninit(); 96];
         let mut pbuf = carbyne_bytes::ByteBuf::from_uninit_slice(&mut path_raw);
         let _ = core::fmt::write(&mut pbuf, format_args!("/tmp/carbyne_twin_{pid}"));
         let mut dir_bytes = [0u8; 96];
         let dlen = pbuf.len().min(95);
         dir_bytes[..dlen].copy_from_slice(&pbuf.as_bytes()[..dlen]);
-        let cstr = core::ffi::CStr::from_bytes_until_nul(&dir_bytes[..=dlen]).unwrap();
-        let _ = sys::mkdirat_raw(DirFd::AT_FDCWD.as_raw(), cstr, 0o700);
         let dir_path = &dir_bytes[..dlen];
+        let mut lbuf = [0u8; 96];
+        let dir_leaf = dir_path
+            .strip_prefix(b"/tmp/")
+            .and_then(|b| {
+                let l = b.len().min(95);
+                lbuf[..l].copy_from_slice(&b[..l]);
+                lbuf[l] = 0;
+                core::ffi::CStr::from_bytes_until_nul(&lbuf[..=l]).ok()
+            })
+            .and_then(LeafName::from_cstr)
+            .unwrap_or_else(|| fail(25, b"invalid twin dir leaf"));
+        if let Ok(tmp) = open_dir_sync(DirFd::CWD, b"/tmp", ResolveFlags::NONE)
+            && let RawIoHandle::OsFd(tfd) = tmp.into_raw()
+        {
+            let _ = mkdir_at_sync(DirFd::from_fd(tfd), dir_leaf, FileMode::PRIVATE_DIR);
+            let _ = carbyne_sys::os::fs::close(tfd);
+        }
 
         let Ok(mut rt_map) = MemoryMap::with_config(4 * 1024 * 1024, cfg) else {
             fail(25, b"rt MemoryMap failed");
@@ -423,18 +444,25 @@ mod linux_only {
 
         let rt_cap_ref: &RefCell<ConformanceCapture> = rt_cap_mut;
         let allow_enosys = args.args().any(|a| a == b"--allow-enosys");
-        let rcfg =
-            UringReactorConfig::new(ShardConfig::new(ShardId::new(0), Seed::from_u64(0x2222)));
+        let rcfg = UringReactorConfig::new(
+            ShardConfig::new(ShardId::new(0), Seed::from_u64(0x2222)),
+            TimerPrecision::Precise,
+        );
 
         let mut reactor = match UringReactor::new_in(&mut rt_arena, OsClock::from_args(*args), rcfg)
         {
             Ok(r) => r,
             Err(_) if allow_enosys => {
-                let _ = unlink_at_sync(
-                    DirFd::AT_FDCWD,
-                    dir_path,
-                    carbyne_path::UnlinkFlags::REMOVEDIR,
-                );
+                if let Ok(tmp) = open_dir_sync(DirFd::CWD, b"/tmp", ResolveFlags::NONE)
+                    && let RawIoHandle::OsFd(tfd) = tmp.into_raw()
+                {
+                    let _ = unlink_at_sync(
+                        DirFd::from_fd(tfd),
+                        dir_leaf,
+                        carbyne_path::UnlinkFlags::REMOVEDIR,
+                    );
+                    let _ = carbyne_sys::os::fs::close(tfd);
+                }
 
                 return;
             }
@@ -442,7 +470,7 @@ mod linux_only {
         };
 
         let ctx = reactor.ctx();
-        let Ok(rt_dir) = open_dir_sync(DirFd::AT_FDCWD, dir_path, ResolveFlags::NONE) else {
+        let Ok(rt_dir) = open_dir_sync(DirFd::CWD, dir_path, ResolveFlags::NONE) else {
             fail(28, b"open_dir_sync failed");
         };
 
@@ -457,21 +485,28 @@ mod linux_only {
         let _ = reactor.run_until_done();
 
         // Cleanup temp directory.
-        if let Ok(d) = open_dir_sync(DirFd::AT_FDCWD, dir_path, ResolveFlags::NONE)
+        if let Ok(d) = open_dir_sync(DirFd::CWD, dir_path, ResolveFlags::NONE)
             && let RawIoHandle::OsFd(fd) = d.raw_handle()
         {
             let dfd = DirFd::from_fd(fd);
-            let _ = unlink_at_sync(dfd, b"wal.log", carbyne_path::UnlinkFlags::NONE);
-            let _ = unlink_at_sync(dfd, b"ckpt.dat", carbyne_path::UnlinkFlags::NONE);
-            let _ = unlink_at_sync(dfd, b"ckpt.tmp", carbyne_path::UnlinkFlags::NONE);
-            let _ = sys::close_fd(fd);
+            for name in [c"wal.log", c"ckpt.dat", c"ckpt.tmp"] {
+                if let Some(leaf) = LeafName::from_cstr(name) {
+                    let _ = unlink_at_sync(dfd, leaf, carbyne_path::UnlinkFlags::NONE);
+                }
+            }
+            let _ = carbyne_sys::os::fs::close(fd);
         }
 
-        let _ = unlink_at_sync(
-            DirFd::AT_FDCWD,
-            dir_path,
-            carbyne_path::UnlinkFlags::REMOVEDIR,
-        );
+        if let Ok(tmp) = open_dir_sync(DirFd::CWD, b"/tmp", ResolveFlags::NONE)
+            && let RawIoHandle::OsFd(tfd) = tmp.into_raw()
+        {
+            let _ = unlink_at_sync(
+                DirFd::from_fd(tfd),
+                dir_leaf,
+                carbyne_path::UnlinkFlags::REMOVEDIR,
+            );
+            let _ = carbyne_sys::os::fs::close(tfd);
+        }
 
         let sc = sim_cap_ref.borrow();
         let rc = rt_cap_ref.borrow();

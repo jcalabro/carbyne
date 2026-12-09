@@ -2,12 +2,15 @@
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
+mod adapter;
 pub mod clone;
 pub mod futex;
 pub mod topology;
 mod vdso;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
+
+pub(crate) use adapter::*;
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 use aarch64 as arch;
@@ -21,7 +24,7 @@ use core::ptr::NonNull;
 
 use crate::process::CStrPtr;
 
-use super::{Errno, Fd, PageFaults};
+use crate::sys::{Errno, Fd, PageFaults};
 
 #[cfg(not(miri))]
 pub const PROT_NONE: usize = 0x0;
@@ -84,6 +87,11 @@ const CLOCK_REALTIME: usize = 0;
 const CLOCK_MONOTONIC: usize = 1;
 
 #[cfg(not(miri))]
+const CLOCK_BOOTTIME: usize = 7;
+
+static CACHED_PAGE_SIZE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(not(miri))]
 const RUSAGE_SELF: usize = 0;
 
 #[cfg(all(not(test), not(miri), not(feature = "hosted")))]
@@ -101,9 +109,11 @@ extern "C" fn entry_trampoline(initial_sp: *const usize) -> ! {
     // SAFETY: `initial_sp` is the unmodified stack pointer handed to `_start` by
     // the kernel ELF loader and remains valid for the entire lifetime of the process.
     let args = unsafe { crate::ProcessArgs::from_raw_stack(initial_sp) };
+    CACHED_PAGE_SIZE.store(args.page_size(), core::sync::atomic::Ordering::Relaxed);
 
-    let hwcap = args.aux_value(crate::AuxKey::HWCAP).unwrap_or(0);
-    let hwcap2 = args.aux_value(crate::AuxKey::HWCAP2).unwrap_or(0);
+    let start = args.start_info();
+    let hwcap = start.aux_value(crate::args::AuxKey::HWCAP).unwrap_or(0);
+    let hwcap2 = start.aux_value(crate::args::AuxKey::HWCAP2).unwrap_or(0);
     crate::mem::init_auxv_hwcaps(hwcap, hwcap2);
     crate::cpu::init_from_auxv(hwcap, hwcap2);
 
@@ -182,13 +192,13 @@ pub unsafe fn __carbyne_miri_start(
     frame.slots[env_base + 2] = core::ptr::null();
 
     let aux_base = env_base + 3;
-    frame.slots[aux_base] = core::ptr::without_provenance(crate::AuxKey::PAGESZ.as_raw());
+    frame.slots[aux_base] = core::ptr::without_provenance(crate::args::AuxKey::PAGESZ.as_raw());
     frame.slots[aux_base + 1] = core::ptr::without_provenance(4096);
-    frame.slots[aux_base + 2] = core::ptr::without_provenance(crate::AuxKey::RANDOM.as_raw());
+    frame.slots[aux_base + 2] = core::ptr::without_provenance(crate::args::AuxKey::RANDOM.as_raw());
     frame.slots[aux_base + 3] = RANDOM_BYTES.as_ptr();
-    frame.slots[aux_base + 4] = core::ptr::without_provenance(crate::AuxKey::EXECFN.as_raw());
+    frame.slots[aux_base + 4] = core::ptr::without_provenance(crate::args::AuxKey::EXECFN.as_raw());
     frame.slots[aux_base + 5] = EXEC_NAME.as_ptr();
-    frame.slots[aux_base + 6] = core::ptr::without_provenance(crate::AuxKey::NULL.as_raw());
+    frame.slots[aux_base + 6] = core::ptr::without_provenance(crate::args::AuxKey::NULL.as_raw());
     frame.slots[aux_base + 7] = core::ptr::null();
 
     let dst = STARTUP_FRAME.0.get();
@@ -202,9 +212,11 @@ pub unsafe fn __carbyne_miri_start(
 
     // SAFETY: `sp` points to `STARTUP_FRAME`, valid and immutable for `'static`.
     let args = unsafe { crate::ProcessArgs::from_raw_stack(sp) };
+    CACHED_PAGE_SIZE.store(args.page_size(), Ordering::Relaxed);
+    let start = args.start_info();
     crate::cpu::init_from_auxv(
-        args.aux_value(crate::AuxKey::HWCAP).unwrap_or(0),
-        args.aux_value(crate::AuxKey::HWCAP2).unwrap_or(0),
+        start.aux_value(crate::args::AuxKey::HWCAP).unwrap_or(0),
+        start.aux_value(crate::args::AuxKey::HWCAP2).unwrap_or(0),
     );
 
     main_fn(args) as isize
@@ -603,27 +615,92 @@ impl OsClockSource {
 
     #[must_use]
     #[allow(unsafe_code)]
-    pub fn from_args(args: crate::ProcessArgs) -> Self {
+    pub fn from_start_info(start: crate::args::StartInfo) -> Self {
         #[cfg(not(miri))]
         {
-            let vdso_fn = args.aux_ptr(crate::AuxKey::SYSINFO_EHDR).and_then(|ehdr| {
-                // SAFETY: `ProcessArgs` is constructed exclusively from the kernel ELF loader's
-                // initial stack, so `AT_SYSINFO_EHDR` points to the kernel's immutable vDSO image.
-                unsafe { vdso::resolve_clock_gettime(ehdr) }
-            });
+            let vdso_fn = start
+                .aux_ptr(crate::args::AuxKey::SYSINFO_EHDR)
+                .and_then(|ehdr| {
+                    // SAFETY: `StartInfo` is constructed exclusively from the kernel ELF loader's
+                    // initial stack, so `AT_SYSINFO_EHDR` points to the kernel's immutable vDSO image.
+                    unsafe { vdso::resolve_clock_gettime(ehdr) }
+                });
 
             Self { vdso_fn }
         }
 
         #[cfg(miri)]
         {
-            if let Some(ehdr) = args.aux_ptr(crate::AuxKey::SYSINFO_EHDR) {
+            if let Some(ehdr) = start.aux_ptr(crate::args::AuxKey::SYSINFO_EHDR) {
                 // SAFETY: Exercises the full vDSO ELF64 parser under Miri when `AT_SYSINFO_EHDR` is present.
                 let _ = unsafe { vdso::resolve_clock_gettime_offset(ehdr) };
             }
 
             Self {}
         }
+    }
+
+    #[must_use]
+    pub fn from_args(args: crate::ProcessArgs) -> Self {
+        Self::from_start_info(args.start_info())
+    }
+
+    #[inline]
+    pub fn now_nanos_os(
+        self,
+        clock: crate::os::time::ClockId,
+    ) -> Result<u64, crate::error::OsError> {
+        #[cfg(not(miri))]
+        {
+            const MAX_SAFE_SECS: u64 = (u64::MAX - 999_999_999) / 1_000_000_000;
+
+            let raw_id = match clock {
+                crate::os::time::ClockId::Monotonic => CLOCK_MONOTONIC,
+                crate::os::time::ClockId::Boot => CLOCK_BOOTTIME,
+                crate::os::time::ClockId::Wall => CLOCK_REALTIME,
+            };
+
+            let (secs, nsecs) =
+                read_clock(raw_id, self.vdso_fn).map_err(crate::error::OsError::from)?;
+            let secs_u64 = secs.cast_unsigned();
+            if secs_u64 <= MAX_SAFE_SECS {
+                return Ok(secs_u64
+                    .wrapping_mul(1_000_000_000)
+                    .wrapping_add(u64::from(nsecs)));
+            }
+
+            if secs < 0 {
+                return Err(crate::error::OsError::invalid_input());
+            }
+
+            secs_u64
+                .checked_mul(1_000_000_000)
+                .and_then(|base| base.checked_add(u64::from(nsecs)))
+                .ok_or_else(crate::error::OsError::invalid_input)
+        }
+
+        #[cfg(miri)]
+        {
+            match clock {
+                crate::os::time::ClockId::Monotonic | crate::os::time::ClockId::Boot => {
+                    monotonic_nanos().map_err(crate::error::OsError::from)
+                }
+                crate::os::time::ClockId::Wall => {
+                    let (secs, nsec) = realtime_clock().map_err(crate::error::OsError::from)?;
+                    let secs_u64 =
+                        u64::try_from(secs).map_err(|_| crate::error::OsError::invalid_input())?;
+                    secs_u64
+                        .checked_mul(1_000_000_000)
+                        .and_then(|b| b.checked_add(u64::from(nsec)))
+                        .ok_or_else(crate::error::OsError::invalid_input)
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn wall_clock_os(self) -> Result<(i64, u32), crate::error::OsError> {
+        self.realtime_clock().map_err(crate::error::OsError::from)
     }
 
     #[must_use]

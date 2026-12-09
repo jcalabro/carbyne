@@ -2164,6 +2164,7 @@ macro_rules! define_mldsa_variant {
             /// Generates an ML-DSA keypair deterministically from a 32-byte seed `xi` (FIPS 204 Alg. 6).
             #[must_use]
             pub fn from_seed(xi: &[u8; 32]) -> (Self, $pk_ty) {
+                let _dit = crate::dit::DitGuard::enter();
                 let mut pk_bytes = [0u8; $pk_len];
                 let mut sk_bytes = SecretBytes::<$sk_len>::zeroed();
                 mldsa_keygen_internal::<$k, $l>(
@@ -2302,6 +2303,7 @@ macro_rules! define_mldsa_variant {
                 context: &[u8],
                 rnd: &[u8; 32],
             ) -> Result<$sig_ty, MlDsaError> {
+                let _dit = crate::dit::DitGuard::enter();
                 let mut ws = [Poly::default(); 4 * $l + 4 * $k];
                 let mut sig = [0u8; $sig_len];
                 mldsa_sign_with_workspace::<$k, $l>(
@@ -2325,6 +2327,7 @@ macro_rules! define_mldsa_variant {
                 context: &[u8],
                 rnd: &[u8; 32],
             ) -> Result<$sig_ty, MlDsaError> {
+                let _dit = crate::dit::DitGuard::enter();
                 let mut scope = scratch.scope();
                 let total_polys = $k * $l + 4 * $l + 4 * $k;
                 let all_polys = scope

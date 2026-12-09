@@ -32,6 +32,7 @@
 
 pub mod handshake;
 pub mod key_schedule;
+pub mod platform;
 pub mod record;
 pub mod resumption;
 pub mod stream;
@@ -48,6 +49,7 @@ pub use crate::handshake::{
     HandshakeInfo, KeyExchangePolicy, MAX_ALPN_LEN, MAX_ALPN_PROTOCOLS, MAX_IDENTITY_CERTS,
     PrecompressedCert, RX_WIRE_CAP, RevocationPolicy, ServerConfigWith, SniHostEntry, SniRule,
     TX_WIRE_CAP, TlsConnWith, TlsError, TlsHandshakeScratchWith, TlsIdentity, TlsRxScratch,
+    TrustPolicy,
 };
 #[cfg(feature = "native-crypto")]
 pub use crate::handshake::{ServerConfig, TlsConn, TlsHandshakeScratch};

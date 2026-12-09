@@ -3,7 +3,7 @@
 
 //! Integration & property suite for `carbyne-sys::cpu::CpuFeatures` and always-on `invariant!`.
 
-use carbyne_sys::{AuxKey, CpuFeatures, ProcessArgs, invariant, invariant_eq, invariant_ne};
+use carbyne_sys::{CpuFeatures, ProcessArgs, invariant, invariant_eq, invariant_ne};
 
 carbyne_sys::entry!(main);
 
@@ -12,8 +12,21 @@ fn test_cpu_features(args: ProcessArgs) {
     let cached2 = CpuFeatures::cached();
     invariant_eq!(cached, cached2);
 
-    let hwcap = args.aux_value(AuxKey::HWCAP).unwrap_or(0);
-    let hwcap2 = args.aux_value(AuxKey::HWCAP2).unwrap_or(0);
+    #[cfg(target_os = "linux")]
+    let (hwcap, hwcap2) = {
+        let start = args.start_info();
+        (
+            carbyne_sys::os::linux::aux_value(&start, carbyne_sys::os::linux::AuxKey::HWCAP)
+                .unwrap_or(0),
+            carbyne_sys::os::linux::aux_value(&start, carbyne_sys::os::linux::AuxKey::HWCAP2)
+                .unwrap_or(0),
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (hwcap, hwcap2) = {
+        let _ = args;
+        (0usize, 0usize)
+    };
     let fresh = CpuFeatures::detect_from_auxv(hwcap, hwcap2);
     invariant_eq!(cached, fresh);
 

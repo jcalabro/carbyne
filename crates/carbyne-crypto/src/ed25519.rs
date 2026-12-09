@@ -239,6 +239,7 @@ impl Ed25519SigningKey {
     /// Expands a 32-byte RFC 8032 Ed25519 private seed into a signing keypair.
     #[must_use]
     pub fn from_bytes(seed: &[u8; 32]) -> Self {
+        let _dit = crate::dit::DitGuard::enter();
         let mut h = Sha512::new();
         h.update(seed);
         let mut digest = Digest::finalize_in_place(&mut h);
@@ -291,6 +292,7 @@ impl Ed25519SigningKey {
     /// Deterministically signs `message` per RFC 8032 §5.1.6 in constant time.
     #[must_use]
     pub fn sign(&self, message: &[u8]) -> Ed25519Signature {
+        let _dit = crate::dit::DitGuard::enter();
         // r = SHA-512(prefix || message) mod L
         let mut h_r = Sha512::new();
         h_r.update(self.prefix.expose_secret());

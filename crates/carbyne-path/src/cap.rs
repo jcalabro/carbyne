@@ -1,42 +1,37 @@
 use core::fmt;
-use core::mem::{align_of, size_of};
 use core::ops::{BitAnd, BitOr};
 
 use carbyne_sys::Fd;
+use carbyne_sys::os::fs as os_fs;
 
-/// Typed capability handle representing an open directory descriptor for `*at` / `openat2` syscalls.
-#[repr(transparent)]
+/// Opaque capability handle representing an open directory descriptor (or process CWD)
+/// for `*at` filesystem operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DirFd(Fd);
+pub struct DirFd {
+    inner: Option<Fd>,
+}
 
 impl DirFd {
-    /// Linux `AT_FDCWD` (`-100`) sentinel: resolve relative paths against the process CWD.
-    ///
-    /// Prefer an explicit opened directory capability over `AT_FDCWD` whenever possible.
-    pub const AT_FDCWD: Self = Self(Fd::from_raw(-100));
+    /// Sentinel representing the process current working directory (translated to `AT_FDCWD`
+    /// inside `carbyne-sys::imp`). Prefer an explicit opened directory capability whenever possible.
+    pub const CWD: Self = Self { inner: None };
 
     #[must_use]
     #[inline]
     pub const fn from_fd(fd: Fd) -> Self {
-        Self(fd)
+        Self { inner: Some(fd) }
     }
 
     #[must_use]
     #[inline]
-    pub const fn as_fd(self) -> Fd {
-        self.0
+    pub const fn as_fd(self) -> Option<Fd> {
+        self.inner
     }
 
     #[must_use]
     #[inline]
-    pub const fn as_raw(self) -> i32 {
-        self.0.as_raw()
-    }
-
-    #[must_use]
-    #[inline]
-    pub const fn is_at_fdcwd(self) -> bool {
-        self.0.as_raw() == -100
+    pub const fn is_cwd(self) -> bool {
+        self.inner.is_none()
     }
 }
 
@@ -72,94 +67,53 @@ impl FileMode {
     }
 }
 
-/// Typed Linux `openat` / `openat2` flags with architecture-accurate ABI bit values.
-///
-/// Note: On Linux, `O_DIRECTORY`, `O_NOFOLLOW`, `O_DIRECT`, `O_LARGEFILE`, and `O_TMPFILE`
-/// have different numeric values on `aarch64` than on `x86_64`.
+/// OS-neutral semantic file open flags translated into native kernel bitmasks inside `carbyne-sys::imp`.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct OpenFlags(u64);
+pub struct OpenFlags(u32);
 
 impl OpenFlags {
-    /// Read-only access mode (`0`). Because its bit pattern is zero, inspect access mode via
-    /// [`Self::access_mode`] or [`Self::is_read_only`] rather than [`Self::contains`].
-    pub const RDONLY: Self = Self(0o0);
+    /// Read-only access mode (`0`). Inspect access mode via [`Self::access_mode`] or [`Self::is_read_only`].
+    pub const RDONLY: Self = Self(0);
+    pub const WRONLY: Self = Self(1 << 0);
+    pub const RDWR: Self = Self(1 << 1);
+    pub const ACCMODE: Self = Self(Self::WRONLY.0 | Self::RDWR.0);
 
-    pub const WRONLY: Self = Self(0o1);
-    pub const RDWR: Self = Self(0o2);
-    pub const ACCMODE: Self = Self(0o3);
+    pub const CREAT: Self = Self(1 << 2);
+    pub const EXCL: Self = Self(1 << 3);
+    pub const TRUNC: Self = Self(1 << 4);
+    pub const APPEND: Self = Self(1 << 5);
+    pub const NONBLOCK: Self = Self(1 << 6);
+    pub const DIRECTORY: Self = Self(1 << 7);
+    pub const NOFOLLOW: Self = Self(1 << 8);
+    pub const CLOEXEC: Self = Self(1 << 9);
+    pub const DIRECT: Self = Self(1 << 10);
+    pub const SYNC: Self = Self(1 << 11);
+    pub const DSYNC: Self = Self(1 << 12);
 
-    pub const CREAT: Self = Self(0o100);
-    pub const EXCL: Self = Self(0o200);
-    pub const NOCTTY: Self = Self(0o400);
-    pub const TRUNC: Self = Self(0o1000);
-    pub const APPEND: Self = Self(0o2000);
-    pub const NONBLOCK: Self = Self(0o4000);
-    pub const DSYNC: Self = Self(0o10000);
-    pub const SYNC: Self = Self(0o401_0000);
-    pub const NOATIME: Self = Self(0o100_0000);
-    pub const CLOEXEC: Self = Self(0o200_0000);
-    pub const PATH: Self = Self(0o1000_0000);
-
-    #[cfg(target_arch = "aarch64")]
-    pub const DIRECTORY: Self = Self(0o40000);
-
-    #[cfg(not(target_arch = "aarch64"))]
-    pub const DIRECTORY: Self = Self(0o200_000);
-
-    #[cfg(target_arch = "aarch64")]
-    pub const NOFOLLOW: Self = Self(0o100_000);
-
-    #[cfg(not(target_arch = "aarch64"))]
-    pub const NOFOLLOW: Self = Self(0o400_000);
-
-    #[cfg(target_arch = "aarch64")]
-    pub const DIRECT: Self = Self(0o200_000);
-
-    #[cfg(not(target_arch = "aarch64"))]
-    pub const DIRECT: Self = Self(0o40000);
-
-    #[cfg(target_arch = "aarch64")]
-    pub const LARGEFILE: Self = Self(0o400_000);
-
-    #[cfg(not(target_arch = "aarch64"))]
-    pub const LARGEFILE: Self = Self(0o100_000);
-
-    pub const TMPFILE: Self = Self(Self::RAW_TMPFILE_BIT | Self::DIRECTORY.0);
-
-    const RAW_TMPFILE_BIT: u64 = 0o2000_0000;
-
-    const ALL_KNOWN: u64 = Self::WRONLY.0
+    const ALL_KNOWN: u32 = Self::WRONLY.0
         | Self::RDWR.0
         | Self::CREAT.0
         | Self::EXCL.0
-        | Self::NOCTTY.0
         | Self::TRUNC.0
         | Self::APPEND.0
         | Self::NONBLOCK.0
-        | Self::DSYNC.0
-        | Self::SYNC.0
-        | Self::NOATIME.0
-        | Self::CLOEXEC.0
-        | Self::PATH.0
         | Self::DIRECTORY.0
         | Self::NOFOLLOW.0
+        | Self::CLOEXEC.0
         | Self::DIRECT.0
-        | Self::LARGEFILE.0
-        | Self::TMPFILE.0;
-
-    const PATH_ALLOWED_MASK: u64 =
-        Self::PATH.0 | Self::DIRECTORY.0 | Self::NOFOLLOW.0 | Self::CLOEXEC.0;
+        | Self::SYNC.0
+        | Self::DSYNC.0;
 
     #[must_use]
     #[inline]
-    pub const fn from_bits(bits: u64) -> Self {
+    pub const fn from_bits(bits: u32) -> Self {
         Self(bits)
     }
 
     #[must_use]
     #[inline]
-    pub const fn bits(self) -> u64 {
+    pub const fn bits(self) -> u32 {
         self.0
     }
 
@@ -169,10 +123,6 @@ impl OpenFlags {
         Self(self.0 | other.0)
     }
 
-    /// Returns `true` if all 1-bits in `other` are set in `self`.
-    ///
-    /// Note: [`Self::RDONLY`] is `0`, so `flags.contains(OpenFlags::RDONLY)` is always `true`;
-    /// use [`Self::is_read_only`] or [`Self::access_mode`] to test read-only mode.
     #[must_use]
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
@@ -206,13 +156,71 @@ impl OpenFlags {
     #[must_use]
     #[inline]
     pub const fn requires_mode(self) -> bool {
-        self.contains(Self::CREAT) || self.contains(Self::TMPFILE)
+        self.contains(Self::CREAT)
     }
 
     #[must_use]
     #[inline]
     pub const fn access_mode_valid(self) -> bool {
-        (self.0 & Self::ACCMODE.0) != 0o3
+        (self.0 & Self::ACCMODE.0) != Self::ACCMODE.0
+    }
+
+    /// Translates to [`carbyne_sys::os::fs::OpenFlags`].
+    #[must_use]
+    pub const fn to_os(self) -> os_fs::OpenFlags {
+        let mut out = if self.is_read_write() {
+            os_fs::OpenFlags::READ_WRITE
+        } else if self.is_write_only() {
+            os_fs::OpenFlags::WRITE
+        } else {
+            os_fs::OpenFlags::READ
+        };
+
+        if self.contains(Self::CREAT) {
+            out = out.union(os_fs::OpenFlags::CREATE);
+        }
+
+        if self.contains(Self::EXCL) {
+            out = out.union(os_fs::OpenFlags::EXCLUSIVE);
+        }
+
+        if self.contains(Self::TRUNC) {
+            out = out.union(os_fs::OpenFlags::TRUNCATE);
+        }
+
+        if self.contains(Self::APPEND) {
+            out = out.union(os_fs::OpenFlags::APPEND);
+        }
+
+        if self.contains(Self::NONBLOCK) {
+            out = out.union(os_fs::OpenFlags::NONBLOCK);
+        }
+
+        if self.contains(Self::DIRECTORY) {
+            out = out.union(os_fs::OpenFlags::DIRECTORY);
+        }
+
+        if self.contains(Self::NOFOLLOW) {
+            out = out.union(os_fs::OpenFlags::NOFOLLOW);
+        }
+
+        if self.contains(Self::CLOEXEC) {
+            out = out.union(os_fs::OpenFlags::CLOEXEC);
+        }
+
+        if self.contains(Self::DIRECT) {
+            out = out.union(os_fs::OpenFlags::DIRECT);
+        }
+
+        if self.contains(Self::SYNC) {
+            out = out.union(os_fs::OpenFlags::SYNC);
+        }
+
+        if self.contains(Self::DSYNC) {
+            out = out.union(os_fs::OpenFlags::DSYNC);
+        }
+
+        out
     }
 }
 
@@ -234,53 +242,35 @@ impl BitAnd for OpenFlags {
     }
 }
 
-/// Typed Linux `openat2` `RESOLVE_*` path resolution confinement flags.
+/// OS-neutral path-resolution confinement flags translated per-OS inside `carbyne-sys::imp`.
 ///
 /// Defaults to [`Self::BENEATH`] so relative capability opens cannot escape their `DirFd`.
+/// Linux-only `openat2` flags (`NO_XDEV`, `NO_MAGICLINKS`, `IN_ROOT`, `CACHED`) live in
+/// `carbyne_sys::os::linux`.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ResolveFlags(u64);
+pub struct ResolveFlags(u8);
 
 impl ResolveFlags {
     pub const NONE: Self = Self(0);
 
-    /// Block crossing mount-point boundaries (including bind mounts).
-    pub const NO_XDEV: Self = Self(0x01);
+    /// Prevent path resolution from escaping beneath `dirfd` (`RESOLVE_BENEATH` / `O_RESOLVE_BENEATH`).
+    pub const BENEATH: Self = Self(1 << 0);
 
-    /// Block magic-link traversal (e.g. `/proc/self/fd/*`).
-    pub const NO_MAGICLINKS: Self = Self(0x02);
-
-    /// Block all symbolic link resolution.
-    pub const NO_SYMLINKS: Self = Self(0x04);
-
-    /// Prevent path resolution from escaping beneath `dirfd` (rejects absolute paths and `..`).
-    pub const BENEATH: Self = Self(0x08);
-
-    /// Treat `dirfd` as the root directory during resolution (chroot-like).
-    pub const IN_ROOT: Self = Self(0x10);
-
-    /// Only succeed if lookup can be satisfied from kernel dcache without blocking.
-    pub const CACHED: Self = Self(0x20);
+    /// Block all symbolic link resolution (`RESOLVE_NO_SYMLINKS` / `O_NOFOLLOW_ANY`).
+    pub const NO_SYMLINKS: Self = Self(1 << 1);
 
     /// Default resolution policy: confined beneath `dirfd`.
     pub const DEFAULT: Self = Self::BENEATH;
 
-    /// Recommended capability policy: beneath `dirfd`, no symlinks, no magiclinks.
-    pub const CONFINED: Self = Self(Self::BENEATH.0 | Self::NO_SYMLINKS.0 | Self::NO_MAGICLINKS.0);
+    /// Strict portable capability policy: confined beneath `dirfd` with no symlink traversal.
+    pub const CONFINED: Self = Self(Self::BENEATH.0 | Self::NO_SYMLINKS.0);
 
-    /// Strictest policy: confined plus no mount-point crossings.
-    pub const STRICT: Self = Self(Self::CONFINED.0 | Self::NO_XDEV.0);
-
-    const ALL_KNOWN: u64 = Self::NO_XDEV.0
-        | Self::NO_MAGICLINKS.0
-        | Self::NO_SYMLINKS.0
-        | Self::BENEATH.0
-        | Self::IN_ROOT.0
-        | Self::CACHED.0;
+    const ALL_KNOWN: u8 = Self::BENEATH.0 | Self::NO_SYMLINKS.0;
 
     #[must_use]
     #[inline]
-    pub const fn from_bits(bits: u64) -> Option<Self> {
+    pub const fn from_bits(bits: u8) -> Option<Self> {
         if (bits & !Self::ALL_KNOWN) != 0 {
             return None;
         }
@@ -290,7 +280,7 @@ impl ResolveFlags {
 
     #[must_use]
     #[inline]
-    pub const fn bits(self) -> u64 {
+    pub const fn bits(self) -> u8 {
         self.0
     }
 
@@ -306,11 +296,25 @@ impl ResolveFlags {
         (self.0 & other.0) == other.0
     }
 
-    /// Validates Linux `openat2` constraints (`BENEATH` and `IN_ROOT` are mutually exclusive).
     #[must_use]
     #[inline]
     pub const fn is_valid(self) -> bool {
-        !(self.contains(Self::BENEATH) && self.contains(Self::IN_ROOT))
+        (self.0 & !Self::ALL_KNOWN) == 0
+    }
+
+    /// Translates to [`carbyne_sys::os::fs::ResolveMode`].
+    #[must_use]
+    pub const fn to_os(self) -> os_fs::ResolveMode {
+        let mut out = os_fs::ResolveMode::NONE;
+        if self.contains(Self::BENEATH) {
+            out = out.union(os_fs::ResolveMode::BENEATH);
+        }
+
+        if self.contains(Self::NO_SYMLINKS) {
+            out = out.union(os_fs::ResolveMode::NO_SYMLINKS);
+        }
+
+        out
     }
 }
 
@@ -342,17 +346,16 @@ impl BitAnd for ResolveFlags {
 /// Validation error returned when constructing an [`OpenHow`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OpenHowError {
-    /// Access mode bits were `0o3` or incompatible with `O_TMPFILE` (which requires write access).
+    /// Access mode bits were invalid.
     InvalidAccessMode,
 
-    /// Flags contained unknown bits or an illegal Linux combination (e.g. `O_PATH` with `O_CREAT`,
-    /// `O_TMPFILE` with `O_CREAT`, or `__O_TMPFILE` without `O_DIRECTORY`).
+    /// Flags contained unknown bits or an illegal combination.
     InvalidFlags,
 
-    /// `RESOLVE_BENEATH` and `RESOLVE_IN_ROOT` were both set.
+    /// Resolve flags contained invalid or conflicting bits.
     ConflictingResolveFlags,
 
-    /// Non-zero `mode` was supplied without `O_CREAT` or `O_TMPFILE` (kernel rejects with `EINVAL`).
+    /// Non-zero `mode` was supplied without `CREAT`.
     UnexpectedMode,
 }
 
@@ -361,8 +364,8 @@ impl fmt::Display for OpenHowError {
         let msg = match self {
             Self::InvalidAccessMode => "invalid open access mode",
             Self::InvalidFlags => "invalid or conflicting open flags",
-            Self::ConflictingResolveFlags => "conflicting openat2 resolve flags",
-            Self::UnexpectedMode => "unexpected non-zero mode without O_CREAT or O_TMPFILE",
+            Self::ConflictingResolveFlags => "conflicting open resolve flags",
+            Self::UnexpectedMode => "unexpected non-zero mode without CREAT",
         };
 
         f.pad(msg)
@@ -371,26 +374,26 @@ impl fmt::Display for OpenHowError {
 
 impl core::error::Error for OpenHowError {}
 
-/// Typed bitflags for `unlinkat(2)` / `IORING_OP_UNLINKAT`.
+/// OS-neutral bitflags for `unlink_at`.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct UnlinkFlags(u32);
+pub struct UnlinkFlags(u8);
 
 impl UnlinkFlags {
     pub const NONE: Self = Self(0);
 
-    /// Remove an empty directory (`AT_REMOVEDIR = 0x200`).
-    pub const REMOVEDIR: Self = Self(0x200);
+    /// Remove an empty directory.
+    pub const REMOVEDIR: Self = Self(1 << 0);
 
     #[must_use]
     #[inline]
-    pub const fn from_bits(bits: u32) -> Self {
+    pub const fn from_bits(bits: u8) -> Self {
         Self(bits)
     }
 
     #[must_use]
     #[inline]
-    pub const fn bits(self) -> u32 {
+    pub const fn bits(self) -> u8 {
         self.0
     }
 
@@ -398,6 +401,16 @@ impl UnlinkFlags {
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn to_os(self) -> os_fs::UnlinkFlags {
+        if self.contains(Self::REMOVEDIR) {
+            os_fs::UnlinkFlags::REMOVE_DIR
+        } else {
+            os_fs::UnlinkFlags::NONE
+        }
     }
 }
 
@@ -419,32 +432,29 @@ impl BitAnd for UnlinkFlags {
     }
 }
 
-/// Typed bitflags for `renameat2(2)` / `IORING_OP_RENAMEAT`.
+/// OS-neutral bitflags for `rename_at`.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct RenameFlags(u32);
+pub struct RenameFlags(u8);
 
 impl RenameFlags {
     pub const NONE: Self = Self(0);
 
-    /// Fail with `EEXIST` if the target path already exists (`RENAME_NOREPLACE = 1`).
-    pub const NOREPLACE: Self = Self(1);
+    /// Fail with `AlreadyExists` if the target path already exists (`RENAME_NOREPLACE` / `RENAME_EXCL`).
+    pub const NOREPLACE: Self = Self(1 << 0);
 
-    /// Atomically exchange two existing paths (`RENAME_EXCHANGE = 2`).
-    pub const EXCHANGE: Self = Self(2);
-
-    /// Create a whiteout entry at the source path (`RENAME_WHITEOUT = 4`).
-    pub const WHITEOUT: Self = Self(4);
+    /// Atomically exchange two existing paths (`RENAME_EXCHANGE` / `RENAME_SWAP`).
+    pub const EXCHANGE: Self = Self(1 << 1);
 
     #[must_use]
     #[inline]
-    pub const fn from_bits(bits: u32) -> Self {
+    pub const fn from_bits(bits: u8) -> Self {
         Self(bits)
     }
 
     #[must_use]
     #[inline]
-    pub const fn bits(self) -> u32 {
+    pub const fn bits(self) -> u8 {
         self.0
     }
 
@@ -452,6 +462,20 @@ impl RenameFlags {
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
+    }
+
+    #[must_use]
+    pub const fn to_os(self) -> os_fs::RenameFlags {
+        let mut out = os_fs::RenameFlags::NONE;
+        if self.contains(Self::NOREPLACE) {
+            out = out.union(os_fs::RenameFlags::NO_REPLACE);
+        }
+
+        if self.contains(Self::EXCHANGE) {
+            out = out.union(os_fs::RenameFlags::EXCHANGE);
+        }
+
+        out
     }
 }
 
@@ -473,36 +497,32 @@ impl BitAnd for RenameFlags {
     }
 }
 
-/// Typed mode bitflags for `fallocate(2)` / `IORING_OP_FALLOCATE`.
+/// OS-neutral space allocation / hole-punching modes.
+///
+/// Linux-only `COLLAPSE_RANGE` and `ZERO_RANGE` live in `carbyne_sys::os::linux`.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct FallocateMode(u32);
+pub struct FallocateMode(u8);
 
 impl FallocateMode {
     /// Allocate and extend file size if `offset + len > size`.
     pub const ALLOCATE: Self = Self(0);
 
-    /// Allocate space without changing file size (`FALLOC_FL_KEEP_SIZE = 0x01`).
-    pub const KEEP_SIZE: Self = Self(0x01);
+    /// Allocate space without changing apparent file size.
+    pub const KEEP_SIZE: Self = Self(1 << 0);
 
-    /// Deallocate range and zero-fill reads (`FALLOC_FL_PUNCH_HOLE = 0x02`, requires `KEEP_SIZE`).
-    pub const PUNCH_HOLE: Self = Self(0x02);
-
-    /// Remove a byte range and shift subsequent data (`FALLOC_FL_COLLAPSE_RANGE = 0x08`).
-    pub const COLLAPSE_RANGE: Self = Self(0x08);
-
-    /// Zero a byte range (`FALLOC_FL_ZERO_RANGE = 0x10`).
-    pub const ZERO_RANGE: Self = Self(0x10);
+    /// Deallocate range and zero-fill reads (requires `KEEP_SIZE`).
+    pub const PUNCH_HOLE: Self = Self(1 << 1);
 
     #[must_use]
     #[inline]
-    pub const fn from_bits(bits: u32) -> Self {
+    pub const fn from_bits(bits: u8) -> Self {
         Self(bits)
     }
 
     #[must_use]
     #[inline]
-    pub const fn bits(self) -> u32 {
+    pub const fn bits(self) -> u8 {
         self.0
     }
 
@@ -531,22 +551,20 @@ impl BitAnd for FallocateMode {
     }
 }
 
-/// Linux ABI-exact `struct open_how` (24 bytes) for `SYS_OPENAT2`.
+/// Validated OS-neutral file open specification (flags, mode, and confinement policy).
 ///
-/// Safe constructors default `resolve` to [`ResolveFlags::BENEATH`] and include `O_CLOEXEC`.
-/// Fields are private so callers cannot bypass validation invariants.
-#[repr(C)]
+/// Safe constructors default `resolve` to [`ResolveFlags::BENEATH`] and include [`OpenFlags::CLOEXEC`].
+/// Platform backends translate `OpenHow` to native kernel structures (`struct open_how` on Linux,
+/// `openat` flags + `F_NOCACHE` on Darwin).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OpenHow {
-    flags: u64,
-    mode: u64,
-    resolve: u64,
+    flags: OpenFlags,
+    mode: FileMode,
+    resolve: ResolveFlags,
 }
 
 impl OpenHow {
-    pub const SIZE: usize = 24;
-
-    /// Constructs a validated `OpenHow`, automatically enforcing `O_CLOEXEC`.
+    /// Constructs a validated `OpenHow`, automatically enforcing [`OpenFlags::CLOEXEC`].
     pub const fn new(
         flags: OpenFlags,
         mode: FileMode,
@@ -564,47 +582,25 @@ impl OpenHow {
             return Err(OpenHowError::ConflictingResolveFlags);
         }
 
-        if flags.contains(OpenFlags::PATH) {
-            // Linux `build_open_flags`: when `O_PATH` is set, only `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
-            // may accompany it, and `how.mode` must be 0.
-            if (flags.0 & !OpenFlags::PATH_ALLOWED_MASK) != 0 {
-                return Err(OpenHowError::InvalidFlags);
-            }
-
-            if mode.bits() != 0 {
-                return Err(OpenHowError::UnexpectedMode);
-            }
-        } else {
-            if (flags.0 & OpenFlags::RAW_TMPFILE_BIT) != 0 {
-                if !flags.contains(OpenFlags::TMPFILE) || flags.contains(OpenFlags::CREAT) {
-                    return Err(OpenHowError::InvalidFlags);
-                }
-
-                if flags.is_read_only() {
-                    return Err(OpenHowError::InvalidAccessMode);
-                }
-            }
-
-            if !flags.requires_mode() && mode.bits() != 0 {
-                return Err(OpenHowError::UnexpectedMode);
-            }
+        if !flags.requires_mode() && mode.bits() != 0 {
+            return Err(OpenHowError::UnexpectedMode);
         }
 
         Ok(Self {
-            flags: flags.union(OpenFlags::CLOEXEC).bits(),
-            mode: mode.bits() as u64,
-            resolve: resolve.bits(),
+            flags: flags.union(OpenFlags::CLOEXEC),
+            mode,
+            resolve,
         })
     }
 
-    /// Read-only open confined beneath `dirfd` (`O_RDONLY | O_CLOEXEC`, `RESOLVE_BENEATH`).
+    /// Read-only open confined beneath `dirfd` (`RDONLY | CLOEXEC`, `BENEATH`).
     #[must_use]
     #[inline]
     pub const fn read_only() -> Self {
         Self {
-            flags: OpenFlags::RDONLY.union(OpenFlags::CLOEXEC).bits(),
-            mode: 0,
-            resolve: ResolveFlags::BENEATH.bits(),
+            flags: OpenFlags::RDONLY.union(OpenFlags::CLOEXEC),
+            mode: FileMode::ZERO,
+            resolve: ResolveFlags::BENEATH,
         }
     }
 
@@ -615,24 +611,22 @@ impl OpenHow {
         Self {
             flags: OpenFlags::RDWR
                 .union(OpenFlags::CREAT)
-                .union(OpenFlags::CLOEXEC)
-                .bits(),
-            mode: mode.bits() as u64,
-            resolve: ResolveFlags::BENEATH.bits(),
+                .union(OpenFlags::CLOEXEC),
+            mode,
+            resolve: ResolveFlags::BENEATH,
         }
     }
 
-    /// Opens a directory capability handle (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`, `RESOLVE_BENEATH`).
+    /// Opens a directory capability handle (`RDONLY | DIRECTORY | CLOEXEC`, `BENEATH`).
     #[must_use]
     #[inline]
     pub const fn open_dir() -> Self {
         Self {
             flags: OpenFlags::RDONLY
                 .union(OpenFlags::DIRECTORY)
-                .union(OpenFlags::CLOEXEC)
-                .bits(),
-            mode: 0,
-            resolve: ResolveFlags::BENEATH.bits(),
+                .union(OpenFlags::CLOEXEC),
+            mode: FileMode::ZERO,
+            resolve: ResolveFlags::BENEATH,
         }
     }
 
@@ -646,59 +640,46 @@ impl OpenHow {
         Ok(Self {
             flags: self.flags,
             mode: self.mode,
-            resolve: resolve.bits(),
+            resolve,
         })
     }
 
-    /// Returns the raw `open_how.flags` bitmask.
     #[must_use]
     #[inline]
-    pub const fn flags(self) -> u64 {
+    pub const fn open_flags(self) -> OpenFlags {
         self.flags
     }
 
-    /// Returns the raw `open_how.mode` bitmask.
     #[must_use]
     #[inline]
-    pub const fn mode(self) -> u64 {
+    pub const fn file_mode(self) -> FileMode {
         self.mode
     }
 
-    /// Returns the raw `open_how.resolve` bitmask.
     #[must_use]
     #[inline]
-    pub const fn resolve(self) -> u64 {
+    pub const fn resolve_flags(self) -> ResolveFlags {
         self.resolve
     }
 
-    /// Returns a copy with `O_DIRECT` added, rejecting `O_PATH` descriptors where `O_DIRECT` is invalid.
+    /// Returns a copy with [`OpenFlags::DIRECT`] added.
     #[inline]
     pub const fn with_direct(self) -> Result<Self, OpenHowError> {
-        if (self.flags & OpenFlags::PATH.bits()) != 0 {
-            return Err(OpenHowError::InvalidFlags);
-        }
-
         Ok(Self {
-            flags: self.flags | OpenFlags::DIRECT.bits(),
+            flags: self.flags.union(OpenFlags::DIRECT),
             mode: self.mode,
             resolve: self.resolve,
         })
     }
 
-    /// Returns a copy with `O_CLOEXEC` cleared specifically for Linux `io_uring` fixed-file
-    /// (`IORING_OP_OPENAT2` with `file_index != 0`) installs, where the kernel rejects `O_CLOEXEC`
-    /// because direct descriptors never enter the POSIX fd table.
+    /// Returns a copy with [`OpenFlags::CLOEXEC`] cleared for direct fixed-file opens.
     #[must_use]
     #[inline]
     pub const fn for_fixed_file(self) -> Self {
         Self {
-            flags: self.flags & !OpenFlags::CLOEXEC.bits(),
+            flags: OpenFlags::from_bits(self.flags.bits() & !OpenFlags::CLOEXEC.bits()),
             mode: self.mode,
             resolve: self.resolve,
         }
     }
 }
-
-// Compile-time Linux kernel `struct open_how` ABI assertions.
-const _: () = assert!(size_of::<OpenHow>() == 24);
-const _: () = assert!(align_of::<OpenHow>() == 8);

@@ -41,7 +41,12 @@ use carbyne_storage::{
     WalRecoveryAnchor, checkpoint_total_bytes, compact_wal_with_checkpoint, decode_sector,
     encode_checkpoint_with, encode_sector, verify_checkpoint_bytes,
 };
-use carbyne_sys::Errno;
+use carbyne_sys::{ErrorKind, OsError};
+
+#[inline]
+const fn sim_err(kind: ErrorKind) -> OsError {
+    OsError::from_sim(kind)
+}
 use carbyne_time::{Deadline, Duration};
 
 use super::cluster::{RunOutcome, SimConfig, SimEngine};
@@ -573,13 +578,13 @@ impl<'a> KvStateMachine<'a> {
 
     /// Applies a committed [`WalRecord`] in strictly consecutive `lsn` order (`applied_lsn + 1`).
     #[allow(clippy::cast_possible_truncation)]
-    pub fn apply(&mut self, rec: &WalRecord) -> Result<u64, Errno> {
+    pub fn apply(&mut self, rec: &WalRecord) -> Result<u64, OsError> {
         if rec.lsn <= self.applied_lsn {
             return Ok(self.applied_lsn);
         }
 
         if rec.lsn != self.applied_lsn + 1 {
-            return Err(Errno::EINVAL);
+            return Err(sim_err(ErrorKind::InvalidInput));
         }
 
         if let Some(prev_lsn) = self.check_dedup(rec.client_id, rec.client_seq) {
@@ -599,14 +604,14 @@ impl<'a> KvStateMachine<'a> {
                     }
                 } else {
                     let Some(free_idx) = self.slots.iter().position(|s| !s.occupied) else {
-                        return Err(Errno::ENOSPC);
+                        return Err(sim_err(ErrorKind::NoSpace));
                     };
 
                     let idx_u16 = free_idx as u16;
                     let _ = self
                         .index
                         .try_insert(rec.key, idx_u16)
-                        .map_err(|_| Errno::ENOSPC)?;
+                        .map_err(|_| sim_err(ErrorKind::NoSpace))?;
                     if let Some(slot) = self.slots.get_mut(free_idx) {
                         *slot = KvSlot {
                             occupied: true,
@@ -722,7 +727,7 @@ impl<'a> KvStateMachine<'a> {
     /// Streams any slice `[payload_off .. payload_off + dst.len()]` of the KV checkpoint payload
     /// into `dst` with zero heap/arena allocations.
     #[allow(clippy::cast_possible_truncation)]
-    pub fn fill_checkpoint_payload(&self, payload_off: u64, dst: &mut [u8]) -> Result<(), Errno> {
+    pub fn fill_checkpoint_payload(&self, payload_off: u64, dst: &mut [u8]) -> Result<(), OsError> {
         let req_start = payload_off as usize;
         let req_end = req_start.saturating_add(dst.len());
         let mut cursor = 0usize;
@@ -858,7 +863,7 @@ impl<'a> KvStateMachine<'a> {
         expected_cluster: u64,
         expected_node: u16,
         expected_shard: u16,
-    ) -> Result<u64, Errno> {
+    ) -> Result<u64, OsError> {
         let expected_id = LogIdentity::new(
             expected_cluster,
             expected_node,
@@ -866,9 +871,10 @@ impl<'a> KvStateMachine<'a> {
             CKPT_FILE_TAG_BASE | u32::from(expected_shard),
         );
 
-        let (hdr, payload) = verify_checkpoint_bytes(raw, expected_id).map_err(|_| Errno::EIO)?;
+        let (hdr, payload) =
+            verify_checkpoint_bytes(raw, expected_id).map_err(|_| sim_err(ErrorKind::Io))?;
         if hdr.format_version != KV_CKPT_FORMAT_VERSION || payload.len() < Self::CKPT_PAYLOAD_HDR {
-            return Err(Errno::EINVAL);
+            return Err(sim_err(ErrorKind::InvalidInput));
         }
 
         let entry_count = get_le_u16(payload, 0) as usize;
@@ -877,27 +883,27 @@ impl<'a> KvStateMachine<'a> {
             .saturating_add(entry_count.saturating_mul(Self::CKPT_ENTRY_STRIDE))
             .saturating_add(dedup_count.saturating_mul(Self::CKPT_DEDUP_STRIDE));
         if payload.len() != expected_len {
-            return Err(Errno::EINVAL);
+            return Err(sim_err(ErrorKind::InvalidInput));
         }
 
         if entry_count > self.slots.len() || dedup_count > self.dedup.len() {
-            return Err(Errno::ENOSPC);
+            return Err(sim_err(ErrorKind::NoSpace));
         }
 
         for idx in 0..entry_count {
             let off = Self::CKPT_PAYLOAD_HDR + idx * Self::CKPT_ENTRY_STRIDE;
             let Some(rec_src) = payload.get(off..off + Self::CKPT_ENTRY_STRIDE) else {
-                return Err(Errno::EINVAL);
+                return Err(sim_err(ErrorKind::InvalidInput));
             };
 
             let klen = get_u8(rec_src, 0) as usize;
             let vlen = get_le_u16(rec_src, 2) as usize;
             if klen == 0 || klen > MAX_KEY_LEN || vlen > MAX_VAL_LEN {
-                return Err(Errno::EINVAL);
+                return Err(sim_err(ErrorKind::InvalidInput));
             }
 
             let Some(k_i) = rec_src.get(16..16 + klen) else {
-                return Err(Errno::EINVAL);
+                return Err(sim_err(ErrorKind::InvalidInput));
             };
 
             for prev in 0..idx {
@@ -905,7 +911,7 @@ impl<'a> KvStateMachine<'a> {
                 if let Some(p_src) = payload.get(p_off..p_off + Self::CKPT_ENTRY_STRIDE) {
                     let pk_len = get_u8(p_src, 0) as usize;
                     if pk_len == klen && p_src.get(16..16 + pk_len) == Some(k_i) {
-                        return Err(Errno::EINVAL);
+                        return Err(sim_err(ErrorKind::InvalidInput));
                     }
                 }
             }
@@ -915,7 +921,7 @@ impl<'a> KvStateMachine<'a> {
         for idx in 0..entry_count {
             let off = Self::CKPT_PAYLOAD_HDR + idx * Self::CKPT_ENTRY_STRIDE;
             let Some(rec_src) = payload.get(off..off + Self::CKPT_ENTRY_STRIDE) else {
-                return Err(Errno::EINVAL);
+                return Err(sim_err(ErrorKind::InvalidInput));
             };
 
             let klen = get_u8(rec_src, 0) as usize;
@@ -942,7 +948,7 @@ impl<'a> KvStateMachine<'a> {
             let _ = self
                 .index
                 .try_insert(key, idx_u16)
-                .map_err(|_| Errno::ENOSPC)?;
+                .map_err(|_| sim_err(ErrorKind::NoSpace))?;
             if let Some(slot) = self.slots.get_mut(idx) {
                 #[allow(clippy::cast_possible_truncation)]
                 {
@@ -1046,7 +1052,7 @@ impl KvCheckpointStreamDecoder {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn feed(&mut self, state: &mut KvStateMachine<'_>, mut chunk: &[u8]) -> Result<(), Errno> {
+    fn feed(&mut self, state: &mut KvStateMachine<'_>, mut chunk: &[u8]) -> Result<(), OsError> {
         while !chunk.is_empty() {
             if self.hdr_fill < KvStateMachine::CKPT_PAYLOAD_HDR {
                 let need = KvStateMachine::CKPT_PAYLOAD_HDR - self.hdr_fill;
@@ -1065,7 +1071,7 @@ impl KvCheckpointStreamDecoder {
                     self.dedup_count = get_le_u16(&self.hdr_buf, 2) as usize;
                     if self.entry_count > state.slots.len() || self.dedup_count > state.dedup.len()
                     {
-                        return Err(Errno::ENOSPC);
+                        return Err(sim_err(ErrorKind::NoSpace));
                     }
 
                     state.reset_for_checkpoint_load();
@@ -1087,7 +1093,7 @@ impl KvCheckpointStreamDecoder {
                     let klen = get_u8(&self.rec_buf, 0) as usize;
                     let vlen = get_le_u16(&self.rec_buf, 2) as usize;
                     if klen == 0 || klen > MAX_KEY_LEN || vlen > MAX_VAL_LEN {
-                        return Err(Errno::EINVAL);
+                        return Err(sim_err(ErrorKind::InvalidInput));
                     }
 
                     let ver = get_le_u64(&self.rec_buf, 8);
@@ -1110,7 +1116,7 @@ impl KvCheckpointStreamDecoder {
                     #[allow(clippy::cast_possible_truncation)]
                     let slot_u16 = self.cur_kv_idx as u16;
                     if state.index.try_insert(key, slot_u16).is_err() {
-                        return Err(Errno::EINVAL);
+                        return Err(sim_err(ErrorKind::InvalidInput));
                     }
 
                     if let Some(slot) = state.slots.get_mut(self.cur_kv_idx) {
@@ -1156,7 +1162,7 @@ impl KvCheckpointStreamDecoder {
                     self.dedup_fill = 0;
                 }
             } else {
-                return Err(Errno::EINVAL);
+                return Err(sim_err(ErrorKind::InvalidInput));
             }
         }
 
@@ -1167,14 +1173,14 @@ impl KvCheckpointStreamDecoder {
         self,
         state: &mut KvStateMachine<'_>,
         hdr: CheckpointHeader,
-    ) -> Result<(), Errno> {
+    ) -> Result<(), OsError> {
         if !self.reset_done
             || self.cur_kv_idx != self.entry_count
             || self.cur_dedup_idx != self.dedup_count
             || self.rec_fill != 0
             || self.dedup_fill != 0
         {
-            return Err(Errno::EINVAL);
+            return Err(sim_err(ErrorKind::InvalidInput));
         }
 
         state.dedup_cursor = self.dedup_count;
@@ -1214,22 +1220,22 @@ impl<'a> ShardWalEngine<'a> {
         shard_id: u16,
         max_keys: usize,
         deadline: Option<Deadline>,
-    ) -> Result<Self, Errno> {
+    ) -> Result<Self, OsError> {
         let hash_seed = splitmix64(cluster_id ^ (u64::from(node_id) << 16) ^ u64::from(shard_id));
         let Ok(mut state) = KvStateMachine::new_in(arena, max_keys, max_keys.max(16), hash_seed)
         else {
             let _ = ctx.close_raw(dir.into_raw(), None).await;
-            return Err(Errno::ENOMEM);
+            return Err(sim_err(ErrorKind::OutOfMemory));
         };
 
         let Ok(prepared_ring) = arena.alloc_with(PREPARED_RING_CAP, |_| None) else {
             let _ = ctx.close_raw(dir.into_raw(), None).await;
-            return Err(Errno::ENOMEM);
+            return Err(sim_err(ErrorKind::OutOfMemory));
         };
 
         let Some(mut buf) = pool.acquire_one() else {
             let _ = ctx.close_raw(dir.into_raw(), None).await;
-            return Err(Errno::ENOMEM);
+            return Err(sim_err(ErrorKind::OutOfMemory));
         };
 
         // 1. Optional atomic checkpoint load (`ckpt_<shard>.dat`) via `carbyne_storage::CheckpointStore`.
@@ -1262,7 +1268,7 @@ impl<'a> ShardWalEngine<'a> {
                 {
                     drop(buf);
                     let _ = ctx.close_raw(dir.into_raw(), None).await;
-                    return Err(Errno::EINVAL);
+                    return Err(sim_err(ErrorKind::InvalidInput));
                 }
 
                 WalRecoveryAnchor::Checkpoint {
@@ -1274,7 +1280,7 @@ impl<'a> ShardWalEngine<'a> {
             Err(e) => {
                 drop(buf);
                 let _ = ctx.close_raw(dir.into_raw(), None).await;
-                return Err(e.to_errno());
+                return Err(e.to_os_error());
             }
         };
 
@@ -1298,7 +1304,7 @@ impl<'a> ShardWalEngine<'a> {
             deadline,
             |rec_ref| {
                 let rec = WalRecord::decode_from_storage(rec_ref.header, rec_ref.payload)
-                    .map_err(|_| Errno::EINVAL)?;
+                    .map_err(|_| sim_err(ErrorKind::InvalidInput))?;
                 let _ = state.apply(&rec)?;
                 Ok(())
             },
@@ -1309,7 +1315,7 @@ impl<'a> ShardWalEngine<'a> {
             Ok(v) => v,
             Err(e) => {
                 let _ = ctx.close_raw(dir.into_raw(), None).await;
-                return Err(e.to_errno());
+                return Err(e.to_os_error());
             }
         };
 
@@ -1348,21 +1354,21 @@ impl<'a> ShardWalEngine<'a> {
         shard_id: u16,
         max_keys: usize,
         deadline: Option<Deadline>,
-    ) -> Result<Self, Errno> {
+    ) -> Result<Self, OsError> {
         let hash_seed = splitmix64(cluster_id ^ (u64::from(node_id) << 16) ^ u64::from(shard_id));
         let Ok(state) = KvStateMachine::new_in(arena, max_keys, max_keys.max(16), hash_seed) else {
             let _ = ctx.close_raw(dir.into_raw(), None).await;
-            return Err(Errno::ENOMEM);
+            return Err(sim_err(ErrorKind::OutOfMemory));
         };
 
         let Ok(prepared_ring) = arena.alloc_with(PREPARED_RING_CAP, |_| None) else {
             let _ = ctx.close_raw(dir.into_raw(), None).await;
-            return Err(Errno::ENOMEM);
+            return Err(sim_err(ErrorKind::OutOfMemory));
         };
 
         let Some(mut buf) = pool.acquire_one() else {
             let _ = ctx.close_raw(dir.into_raw(), None).await;
-            return Err(Errno::ENOMEM);
+            return Err(sim_err(ErrorKind::OutOfMemory));
         };
 
         let mut ckpt_name_buf = [0u8; 32];
@@ -1386,7 +1392,7 @@ impl<'a> ShardWalEngine<'a> {
             Ok(l) => l,
             Err(e) => {
                 let _ = ctx.close_raw(dir.into_raw(), None).await;
-                return Err(e.to_errno());
+                return Err(e.to_os_error());
             }
         };
 
@@ -1466,16 +1472,16 @@ impl<'a> ShardWalEngine<'a> {
         value: &[u8],
         apply_immediately: bool,
         deadline: Option<Deadline>,
-    ) -> (Result<(WalRecord, u64), Errno>, IoBuf<'b>) {
+    ) -> (Result<(WalRecord, u64), OsError>, IoBuf<'b>) {
         if term < self.current_term {
-            return (Err(Errno::ESTALE), buf);
+            return (Err(sim_err(ErrorKind::StaleHandle)), buf);
         }
 
         if !apply_immediately
             && self.log.last_lsn().saturating_sub(self.state.applied_lsn())
                 >= PREPARED_RING_CAP as u64
         {
-            return (Err(Errno::EBUSY), buf);
+            return (Err(sim_err(ErrorKind::Busy)), buf);
         }
 
         self.current_term = term;
@@ -1494,7 +1500,7 @@ impl<'a> ShardWalEngine<'a> {
             key,
             value,
         ) else {
-            return (Err(Errno::EINVAL), buf);
+            return (Err(sim_err(ErrorKind::InvalidInput)), buf);
         };
 
         let (app_res, b2) = self
@@ -1514,7 +1520,7 @@ impl<'a> ShardWalEngine<'a> {
         buf = b2;
         let appended = match app_res {
             Ok(a) => a,
-            Err(e) => return (Err(e.to_errno()), buf),
+            Err(e) => return (Err(e.to_os_error()), buf),
         };
 
         self.stats.appended_records += 1;
@@ -1546,9 +1552,9 @@ impl<'a> ShardWalEngine<'a> {
         mut rec: WalRecord,
         apply_immediately: bool,
         deadline: Option<Deadline>,
-    ) -> (Result<u64, Errno>, IoBuf<'b>) {
+    ) -> (Result<u64, OsError>, IoBuf<'b>) {
         if rec.term < self.current_term {
-            return (Err(Errno::ESTALE), buf);
+            return (Err(sim_err(ErrorKind::StaleHandle)), buf);
         }
 
         self.current_term = rec.term;
@@ -1561,7 +1567,7 @@ impl<'a> ShardWalEngine<'a> {
             let slot_idx = (rec.lsn as usize) % PREPARED_RING_CAP;
             let existing_opt = self.prepared_ring.get(slot_idx).copied().flatten();
             let Some(existing) = existing_opt.filter(|e| e.lsn == rec.lsn) else {
-                return (Err(Errno::EIO), buf);
+                return (Err(sim_err(ErrorKind::Io)), buf);
             };
 
             let same_entry = existing.term == rec.term
@@ -1592,7 +1598,7 @@ impl<'a> ShardWalEngine<'a> {
                 )
                 .await
             {
-                return (Err(e.to_errno()), buf);
+                return (Err(e.to_os_error()), buf);
             }
 
             let mut purge = rec.lsn;
@@ -1610,14 +1616,14 @@ impl<'a> ShardWalEngine<'a> {
         }
 
         if rec.lsn != self.log.last_lsn() + 1 {
-            return (Err(Errno::EAGAIN), buf);
+            return (Err(sim_err(ErrorKind::WouldBlock)), buf);
         }
 
         if !apply_immediately
             && self.log.last_lsn().saturating_sub(self.state.applied_lsn())
                 >= PREPARED_RING_CAP as u64
         {
-            return (Err(Errno::EBUSY), buf);
+            return (Err(sim_err(ErrorKind::Busy)), buf);
         }
 
         rec.node_id = self.node_id;
@@ -1642,7 +1648,7 @@ impl<'a> ShardWalEngine<'a> {
             .await;
         buf = b2;
         if let Err(e) = app_res {
-            return (Err(e.to_errno()), buf);
+            return (Err(e.to_os_error()), buf);
         }
 
         self.stats.appended_records += 1;
@@ -1663,9 +1669,9 @@ impl<'a> ShardWalEngine<'a> {
     }
 
     /// Commits and applies all durably prepared WAL entries up to `commit_lsn` in `term`.
-    pub fn commit_up_to(&mut self, term: u64, commit_lsn: u64) -> Result<u64, Errno> {
+    pub fn commit_up_to(&mut self, term: u64, commit_lsn: u64) -> Result<u64, OsError> {
         if term < self.current_term {
-            return Err(Errno::ESTALE);
+            return Err(sim_err(ErrorKind::StaleHandle));
         }
 
         self.advance_term(term);
@@ -1761,7 +1767,7 @@ impl<'a> ShardWalEngine<'a> {
         new_term: u64,
         snap_chain_csum: u64,
         deadline: Option<Deadline>,
-    ) -> (Result<(), Errno>, IoBuf<'b>) {
+    ) -> (Result<(), OsError>, IoBuf<'b>) {
         if src_state.applied_lsn() > 0 {
             let mut tmp_name_buf = [0u8; 32];
             let tmp_name = format_shard_filename("ckpt", self.shard_id, "tmp", &mut tmp_name_buf);
@@ -1790,7 +1796,7 @@ impl<'a> ShardWalEngine<'a> {
             .await;
             buf = b1;
             if let Err(e) = comp_res {
-                return (Err(e.to_errno()), buf);
+                return (Err(e.to_os_error()), buf);
             }
 
             self.stats.checkpoints_written += 1;
@@ -1800,7 +1806,7 @@ impl<'a> ShardWalEngine<'a> {
                 .compact_reset(ctx, 0, GENESIS_CHAIN_SEED, deadline)
                 .await
             {
-                return (Err(e.to_errno()), buf);
+                return (Err(e.to_os_error()), buf);
             }
 
             let mut ckpt_name_buf = [0u8; 32];
@@ -1822,7 +1828,7 @@ impl<'a> ShardWalEngine<'a> {
         mut buf: IoBuf<'b>,
         has_ckpt: bool,
         deadline: Option<Deadline>,
-    ) -> (Result<(), Errno>, IoBuf<'b>) {
+    ) -> (Result<(), OsError>, IoBuf<'b>) {
         let mut target_lsn = self.state.applied_lsn();
         let mut target_hash = self.log.prev_hash();
         if has_ckpt {
@@ -1851,7 +1857,7 @@ impl<'a> ShardWalEngine<'a> {
             .await;
             buf = b1;
             if let Err(e) = res {
-                return (Err(e.to_errno()), buf);
+                return (Err(e.to_os_error()), buf);
             }
 
             self.stats.checkpoints_written += 1;
@@ -1862,7 +1868,7 @@ impl<'a> ShardWalEngine<'a> {
             .compact_reset(ctx, target_lsn, target_hash, deadline)
             .await
         {
-            return (Err(e.to_errno()), buf);
+            return (Err(e.to_os_error()), buf);
         }
 
         if !has_ckpt {
@@ -1882,7 +1888,7 @@ impl<'a> ShardWalEngine<'a> {
         ctx: ShardCtx<'b>,
         mut buf: IoBuf<'b>,
         deadline: Option<Deadline>,
-    ) -> (Result<(), Errno>, IoBuf<'b>) {
+    ) -> (Result<(), OsError>, IoBuf<'b>) {
         if self.state.applied_lsn > 0 {
             let (ck_res, b1) = self.write_checkpoint_atomic(ctx, buf, deadline).await;
             buf = b1;
@@ -1896,7 +1902,7 @@ impl<'a> ShardWalEngine<'a> {
             .compact_reset(ctx, self.state.applied_lsn, self.log.prev_hash(), deadline)
             .await
         {
-            return (Err(e.to_errno()), buf);
+            return (Err(e.to_os_error()), buf);
         }
 
         if self.state.applied_lsn == 0 {
@@ -1917,7 +1923,7 @@ impl<'a> ShardWalEngine<'a> {
         ctx: ShardCtx<'b>,
         buf: IoBuf<'b>,
         deadline: Option<Deadline>,
-    ) -> (Result<(), Errno>, IoBuf<'b>) {
+    ) -> (Result<(), OsError>, IoBuf<'b>) {
         if self.state.applied_lsn() != self.log.last_lsn() {
             return (Ok(()), buf);
         }
@@ -1951,7 +1957,7 @@ impl<'a> ShardWalEngine<'a> {
                 self.stats.checkpoints_written += 1;
                 (Ok(()), out_buf)
             }
-            Err(e) => (Err(e.to_errno()), out_buf),
+            Err(e) => (Err(e.to_os_error()), out_buf),
         }
     }
 
@@ -2610,28 +2616,28 @@ impl FlagshipClient {
         key: KvKey,
         value: &[u8],
         deadline: Option<Deadline>,
-    ) -> (Result<RpcFrame, Errno>, IoBuf<'a>) {
+    ) -> (Result<RpcFrame, OsError>, IoBuf<'a>) {
         if self.poisoned {
-            return (Err(Errno::EPIPE), buf);
+            return (Err(sim_err(ErrorKind::BrokenPipe)), buf);
         }
 
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         let Some(mut req) = RpcFrame::new_wire_req(op, self.client_id, seq, key, value) else {
-            return (Err(Errno::EINVAL), buf);
+            return (Err(sim_err(ErrorKind::InvalidInput)), buf);
         };
 
         req.term = term;
         req.lsn = lsn;
         if req.encode_wire(&mut buf).is_err() {
-            return (Err(Errno::ENOMEM), buf);
+            return (Err(sim_err(ErrorKind::OutOfMemory)), buf);
         }
 
         let (s_res, b1) = ctx.send_all(&self.conn, buf, deadline).await;
         buf = b1;
         if let Err(e) = s_res {
             self.poisoned = true;
-            return (Err(e.errno), buf);
+            return (Err(e.err), buf);
         }
 
         loop {
@@ -2640,14 +2646,14 @@ impl FlagshipClient {
                     self.accum.consume(consumed);
                     if frame.req_id != seq {
                         self.poisoned = true;
-                        return (Err(Errno::EPROTO), buf);
+                        return (Err(sim_err(ErrorKind::Protocol)), buf);
                     }
 
                     return (Ok(frame), buf);
                 }
                 DecodePoll::ProtocolError => {
                     self.poisoned = true;
-                    return (Err(Errno::EPROTO), buf);
+                    return (Err(sim_err(ErrorKind::Protocol)), buf);
                 }
                 DecodePoll::NeedMoreBytes => {}
             }
@@ -2659,13 +2665,13 @@ impl FlagshipClient {
             match r_res {
                 Ok(0) => {
                     self.poisoned = true;
-                    return (Err(Errno::ECONNRESET), buf);
+                    return (Err(sim_err(ErrorKind::ConnectionReset)), buf);
                 }
                 Ok(n) => {
                     let chunk = buf.as_slice().get(..n).unwrap_or(&[]);
                     if self.accum.push(chunk).is_err() {
                         self.poisoned = true;
-                        return (Err(Errno::EMSGSIZE), buf);
+                        return (Err(sim_err(ErrorKind::MessageTooLarge)), buf);
                     }
                 }
                 Err(e) => {
@@ -2686,7 +2692,7 @@ impl FlagshipClient {
         key: KvKey,
         value: &[u8],
         deadline: Option<Deadline>,
-    ) -> (Result<RpcFrame, Errno>, IoBuf<'a>) {
+    ) -> (Result<RpcFrame, OsError>, IoBuf<'a>) {
         self.call_wire_with_term(ctx, buf, op, 0, 0, key, value, deadline)
             .await
     }
@@ -2701,9 +2707,9 @@ impl FlagshipClient {
         term: u64,
         body: &[u8],
         deadline: Option<Deadline>,
-    ) -> (Result<DecodedHttpResponse, Errno>, IoBuf<'a>) {
+    ) -> (Result<DecodedHttpResponse, OsError>, IoBuf<'a>) {
         if self.poisoned {
-            return (Err(Errno::EPIPE), buf);
+            return (Err(sim_err(ErrorKind::BrokenPipe)), buf);
         }
 
         let seq = self.next_seq;
@@ -2712,7 +2718,7 @@ impl FlagshipClient {
 
         {
             let Ok(parsed_method) = Method::parse(method.as_bytes()) else {
-                return (Err(Errno::EINVAL), buf);
+                return (Err(sim_err(ErrorKind::InvalidInput)), buf);
             };
 
             let mut cid_s = InlineStr::<16>::new();
@@ -2741,7 +2747,7 @@ impl FlagshipClient {
                 || buf.put_slice(hdr.as_bytes()).is_err()
                 || buf.put_slice(body).is_err()
             {
-                return (Err(Errno::ENOMEM), buf);
+                return (Err(sim_err(ErrorKind::OutOfMemory)), buf);
             }
         }
 
@@ -2749,7 +2755,7 @@ impl FlagshipClient {
         buf = b1;
         if let Err(e) = s_res {
             self.poisoned = true;
-            return (Err(e.errno), buf);
+            return (Err(e.err), buf);
         }
 
         loop {
@@ -2757,7 +2763,7 @@ impl FlagshipClient {
                 self.accum.consume(resp.consumed);
                 if !resp.has_req_id || resp.req_id != seq {
                     self.poisoned = true;
-                    return (Err(Errno::EPROTO), buf);
+                    return (Err(sim_err(ErrorKind::Protocol)), buf);
                 }
 
                 return (Ok(resp), buf);
@@ -2770,13 +2776,13 @@ impl FlagshipClient {
             match r_res {
                 Ok(0) => {
                     self.poisoned = true;
-                    return (Err(Errno::ECONNRESET), buf);
+                    return (Err(sim_err(ErrorKind::ConnectionReset)), buf);
                 }
                 Ok(n) => {
                     let chunk = buf.as_slice().get(..n).unwrap_or(&[]);
                     if self.accum.push(chunk).is_err() {
                         self.poisoned = true;
-                        return (Err(Errno::EMSGSIZE), buf);
+                        return (Err(sim_err(ErrorKind::MessageTooLarge)), buf);
                     }
                 }
                 Err(e) => {
@@ -2797,7 +2803,7 @@ impl FlagshipClient {
         path: &str,
         body: &[u8],
         deadline: Option<Deadline>,
-    ) -> (Result<DecodedHttpResponse, Errno>, IoBuf<'a>) {
+    ) -> (Result<DecodedHttpResponse, OsError>, IoBuf<'a>) {
         self.call_http_with_term(ctx, buf, method, path, 0, body, deadline)
             .await
     }
@@ -3742,8 +3748,8 @@ async fn run_sim_tcp_acceptor<'a>(
                     break;
                 }
             }
-            Err(Errno::EBADF | Errno::EINVAL) => break,
-            Err(Errno::ETIMEDOUT | Errno::ECANCELED) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::BadHandle | ErrorKind::InvalidInput) => break,
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Canceled) => {}
             Err(_) => {
                 // Transient accept fault: keep listener open until `Gate::close` initiates drain.
                 let _ = ctx
@@ -3757,6 +3763,44 @@ async fn run_sim_tcp_acceptor<'a>(
     }
 
     let _ = ctx.close_raw(listener.into_raw(), None).await;
+}
+
+fn encode_sim_response(
+    frame: &RpcFrame,
+    resp_status: RpcStatus,
+    served_shard: u16,
+    lsn: u64,
+    buf: &mut IoBuf<'_>,
+) -> bool {
+    let mut resp = *frame;
+    resp.status = resp_status;
+    resp.lsn = lsn;
+
+    if resp_status == RpcStatus::Ok && frame.op == RpcOp::Get {
+        let vlen = buf.len().min(MAX_VAL_LEN);
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            resp.val_len = vlen as u16;
+        }
+
+        if let Some(vd) = resp.val.get_mut(..vlen)
+            && let Some(vs) = buf.as_slice().get(..vlen)
+        {
+            vd.copy_from_slice(vs);
+        }
+    } else if frame.op == RpcOp::Health {
+        resp.val_len = 2;
+        resp.val[0] = b'O';
+        resp.val[1] = b'K';
+    } else {
+        resp.val_len = 0;
+    }
+
+    if frame.is_http {
+        resp.encode_http_response(served_shard, buf).is_ok()
+    } else {
+        resp.encode_wire(buf).is_ok()
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -3795,6 +3839,7 @@ async fn handle_sim_ingress_conn<'a>(
             try_decode_request_stream(accum.as_bytes())
         {
             accum.consume(consumed);
+            let keep_alive = frame.keep_alive;
             let (resp_status, served_shard, lsn, val_slice_opt) =
                 dispatch_sim_request(ctx, pool, slot_cell, smp, shards, &frame, buf).await;
             let Some(val_slice_buf) = val_slice_opt else {
@@ -3804,36 +3849,7 @@ async fn handle_sim_ingress_conn<'a>(
 
             buf = val_slice_buf;
 
-            let mut resp = frame;
-            resp.status = resp_status;
-            resp.lsn = lsn;
-
-            if resp_status == RpcStatus::Ok && frame.op == RpcOp::Get {
-                let vlen = buf.len().min(MAX_VAL_LEN);
-                #[allow(clippy::cast_possible_truncation)]
-                {
-                    resp.val_len = vlen as u16;
-                }
-
-                if let Some(vd) = resp.val.get_mut(..vlen)
-                    && let Some(vs) = buf.as_slice().get(..vlen)
-                {
-                    vd.copy_from_slice(vs);
-                }
-            } else if frame.op == RpcOp::Health {
-                resp.val_len = 2;
-                resp.val[0] = b'O';
-                resp.val[1] = b'K';
-            } else {
-                resp.val_len = 0;
-            }
-
-            let enc_ok = if frame.is_http {
-                resp.encode_http_response(served_shard, &mut buf).is_ok()
-            } else {
-                resp.encode_wire(&mut buf).is_ok()
-            };
-
+            let enc_ok = encode_sim_response(&frame, resp_status, served_shard, lsn, &mut buf);
             if !enc_ok {
                 let _ = ctx.close_raw(conn.into_raw(), None).await;
                 return;
@@ -3843,7 +3859,7 @@ async fn handle_sim_ingress_conn<'a>(
             let (s_res, b_after) = ctx.send_all(&conn, buf, send_dl).await;
             buf = b_after;
 
-            if s_res.is_err() || !frame.keep_alive {
+            if s_res.is_err() || !keep_alive {
                 drop(buf);
                 let _ = ctx.close_raw(conn.into_raw(), None).await;
                 return;
@@ -4076,7 +4092,9 @@ async fn execute_local_shard_op<'a>(
                         b2.clear();
                         (RpcStatus::Ok, served, rec.lsn, b2)
                     }
-                    Err(e) if e == Errno::ESTALE => (RpcStatus::StaleTerm, served, 0, b2),
+                    Err(e) if e.kind() == ErrorKind::StaleHandle => {
+                        (RpcStatus::StaleTerm, served, 0, b2)
+                    }
                     Err(_) => (RpcStatus::InternalError, served, 0, b2),
                 }
             } else {
@@ -4111,7 +4129,9 @@ async fn execute_local_shard_op<'a>(
                         b2.clear();
                         (RpcStatus::Ok, served, lsn, b2)
                     }
-                    Err(e) if e == Errno::ESTALE => (RpcStatus::StaleTerm, served, 0, b2),
+                    Err(e) if e.kind() == ErrorKind::StaleHandle => {
+                        (RpcStatus::StaleTerm, served, 0, b2)
+                    }
                     Err(_) => (RpcStatus::InternalError, served, 0, b2),
                 }
             }
@@ -4152,7 +4172,9 @@ async fn execute_local_shard_op<'a>(
                     b2.clear();
                     return match c_res {
                         Ok(_) => (RpcStatus::Created, served, prep_lsn, b2),
-                        Err(e) if e == Errno::ESTALE => (RpcStatus::StaleTerm, served, 0, b2),
+                        Err(e) if e.kind() == ErrorKind::StaleHandle => {
+                            (RpcStatus::StaleTerm, served, 0, b2)
+                        }
                         Err(_) => (RpcStatus::InternalError, served, 0, b2),
                     };
                 }
@@ -4208,7 +4230,9 @@ async fn execute_local_shard_op<'a>(
                     b2.clear();
                     (st_code, served, rec.lsn, b2)
                 }
-                Err(e) if e == Errno::ESTALE => (RpcStatus::StaleTerm, served, 0, b2),
+                Err(e) if e.kind() == ErrorKind::StaleHandle => {
+                    (RpcStatus::StaleTerm, served, 0, b2)
+                }
                 Err(_) => (RpcStatus::InternalError, served, 0, b2),
             }
         }
@@ -4241,7 +4265,9 @@ async fn execute_local_shard_op<'a>(
             b2.clear();
             match c_res {
                 Ok(applied) => (RpcStatus::Ok, served, applied, b2),
-                Err(e) if e == Errno::ESTALE => (RpcStatus::StaleTerm, served, 0, b2),
+                Err(e) if e.kind() == ErrorKind::StaleHandle => {
+                    (RpcStatus::StaleTerm, served, 0, b2)
+                }
                 Err(_) => (RpcStatus::InternalError, served, 0, b2),
             }
         }
@@ -4451,7 +4477,7 @@ fn spawn_quorum_client_batch<'a>(
             }
 
             if must_succeed {
-                safety_err.set(80_000 + u32::from(ce.as_raw()));
+                safety_err.set(80_000 + ce.code());
             }
 
             round_done.set(true);
@@ -4480,7 +4506,7 @@ fn spawn_quorum_client_batch<'a>(
             buf = b1;
             r
         } else {
-            Err(Errno::EINVAL)
+            Err(sim_err(ErrorKind::InvalidInput))
         };
 
         if let Ok(hz) = hz_res {

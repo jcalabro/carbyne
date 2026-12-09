@@ -29,7 +29,16 @@ import tempfile
 from pathlib import Path
 from typing import Final
 
-from _lib import REPO_ROOT, ScriptError, require_env_path, require_tool, run_cmd
+from _lib import (
+    REPO_ROOT,
+    ScriptError,
+    parse_cargo_binaries,
+    require_env_path,
+    require_tool,
+    run_cmd,
+)
+
+DARWIN_TARGET: Final[str] = "aarch64-apple-darwin"
 
 ORACLE_BIN: Final[Path] = (
     REPO_ROOT / "target" / "x86_64-unknown-linux-gnu" / "profiling" / "examples" / "crypto_oracle"
@@ -917,6 +926,33 @@ func main() {
 """
 
 
+def _build_darwin_oracle_binary() -> Path:
+    res = run_cmd(
+        [
+            "bash",
+            "./scripts/with-nix-env.sh",
+            "default",
+            "clang",
+            "cargo",
+            "build",
+            "--profile",
+            "profiling",
+            "-p",
+            "carbyne-crypto",
+            "--target",
+            DARWIN_TARGET,
+            "--example",
+            "crypto_oracle",
+            "--message-format=json-render-diagnostics",
+        ]
+    )
+    bins = parse_cargo_binaries(res.stdout, target_triple=DARWIN_TARGET)
+    oracle = bins.get("crypto_oracle")
+    if oracle is None or not oracle.is_file():
+        raise ScriptError("failed to locate Darwin crypto_oracle binary")
+    return oracle
+
+
 def _build_oracle_binaries() -> tuple[Path, Path]:
     cmd = [
         "bash",
@@ -942,13 +978,15 @@ def _build_oracle_binaries() -> tuple[Path, Path]:
     return ORACLE_BIN, ARM64_ORACLE_BIN
 
 
-def _gate1_wycheproof() -> None:
+def _gate1_wycheproof(*, is_darwin: bool = False) -> None:
     print("[Gate 1] NIST/RFC/FIPS 203/204 + Project Wycheproof adversarial vectors...")
+    linker_probe = "clang" if is_darwin else "mold"
+    target = DARWIN_TARGET if is_darwin else "x86_64-unknown-linux-gnu"
     cmd = [
         "bash",
         "./scripts/with-nix-env.sh",
         "default",
-        "mold",
+        linker_probe,
         "cargo",
         "test",
         "--profile",
@@ -956,7 +994,7 @@ def _gate1_wycheproof() -> None:
         "-p",
         "carbyne-crypto",
         "--target",
-        "x86_64-unknown-linux-gnu",
+        target,
         "--tests",
     ]
 
@@ -1368,7 +1406,7 @@ def _diff_openssl_pqc(carbyne: OracleClient, ossl: OracleClient, rng: random.Ran
 
 
 def _diff_openssl(carbyne: OracleClient, rng: random.Random) -> None:
-    gcc = require_tool("gcc")
+    cc = require_tool("clang" if platform.system() == "Darwin" else "gcc")
     openssl_bin = require_tool("openssl")
     ossl_ver = _tool_version_line([openssl_bin, "version"]).split()[:2]
     ossl_label = " ".join(ossl_ver)
@@ -1380,7 +1418,7 @@ def _diff_openssl(carbyne: OracleClient, rng: random.Random) -> None:
         c_src.write_text(OPENSSL_C_SRC)
 
         res = subprocess.run(
-            [gcc, "-O2", str(c_src), "-o", str(c_bin), *_find_openssl_flags()],
+            [cc, "-O2", str(c_src), "-o", str(c_bin), *_find_openssl_flags()],
             capture_output=True,
             text=True,
             check=False,
@@ -1934,8 +1972,94 @@ def _gate5_zeroize(x86_oracle: Path, arm64_oracle: Path) -> None:
     )
 
 
+def _gate3_darwin_dit(darwin_oracle: Path) -> None:
+    print(
+        "[Gate 3] Arm64 FEAT_DIT (PSTATE.DIT) runtime & disassembly audit "
+        "(Valgrind ctgrind runs dual-ISA on Linux CI)..."
+    )
+    res = subprocess.run([str(darwin_oracle), "--dit"], capture_output=True, text=True, check=True)
+    _expect("dit ok" in res.stdout, f"Darwin PSTATE.DIT check failed: {res.stdout}")
+
+    objdump = _resolve_llvm_objdump()
+    dit_read = _disassemble_symbol(objdump, darwin_oracle, "__carbyne_isa_arm64_dit_read")
+    dit_write = _disassemble_symbol(objdump, darwin_oracle, "__carbyne_isa_arm64_dit_write")
+    _expect(
+        any("mrs" in ln for ln in dit_read),
+        "missing `mrs` PSTATE.DIT read instruction in __carbyne_isa_arm64_dit_read",
+    )
+    _expect(
+        any("msr" in ln for ln in dit_write),
+        "missing `msr` PSTATE.DIT write instruction in __carbyne_isa_arm64_dit_write",
+    )
+    print("  PASS: Apple Silicon FEAT_DIT active (live PSTATE.DIT + mrs/msr disassembly verified)")
+
+
+def _gate4_dudect_and_asm_darwin(darwin_oracle: Path) -> None:
+    print("[Gate 4] Dudect Welch's t-test timing + aarch64 llvm-objdump ASM audit...")
+    max_attempts = 2
+    for attempt in range(1, max_attempts + 1):
+        dudect = subprocess.run(
+            [str(darwin_oracle), "--dudect"], capture_output=True, text=True, check=False
+        )
+        warn_lines: list[str] = []
+        for line in dudect.stdout.splitlines():
+            print(f"  {line}")
+            if line.startswith("dudect ") and "WARN" in line:
+                warn_lines.append(line)
+
+        if dudect.returncode == 0 and not warn_lines:
+            break
+
+        reason = warn_lines[0] if warn_lines else f"exit={dudect.returncode}"
+        if attempt < max_attempts:
+            print(f"  RETRY: transient Dudect timing jitter ({reason}); re-measuring...")
+        else:
+            raise ScriptError(f"Dudect timing threshold exceeded: {reason}")
+
+    objdump = _resolve_llvm_objdump()
+    _audit_aarch64_asm(objdump, darwin_oracle)
+    print("  PASS: llvm-objdump verified branchless subtle::* ops and zero udiv/sdiv on aarch64")
+
+
+def _gate5_zeroize_darwin(darwin_oracle: Path) -> None:
+    print("[Gate 5] aarch64 volatile zeroization runtime + disassembly audit...")
+    res = subprocess.run(
+        [str(darwin_oracle), "--zeroize"], capture_output=True, text=True, check=True
+    )
+    _expect("zeroize ok" in res.stdout, f"aarch64 zeroize check failed: {res.stdout}")
+
+    objdump = _resolve_llvm_objdump()
+    arm_stores = 0
+    arm_store_re = re.compile(r"\b(strb|strh|str|stp|st1|zeroize_bytes)\b")
+    for sym in (
+        "carbyne_audit_zeroize_64",
+        "carbyne_audit_secret_drop_32",
+        "carbyne_audit_ecdsa_p256_zeroize",
+    ):
+        insns_arm = _disassemble_symbol(objdump, darwin_oracle, sym)
+        _expect(bool(insns_arm), f"aarch64 {sym} not found in binary")
+        stores_arm = [ln for ln in insns_arm if arm_store_re.search(ln)]
+        _expect(
+            bool(stores_arm),
+            f"aarch64 {sym} zeroization stores appear eliminated by DSE:\n" + "\n".join(insns_arm),
+        )
+        arm_stores += len(stores_arm)
+
+    print(f"  PASS: volatile zeroize + SecretBytes::drop verified on aarch64 ({arm_stores} ops)")
+
+
 def main() -> int:
     os.chdir(REPO_ROOT)
+    if platform.system() == "Darwin":
+        _gate1_wycheproof(is_darwin=True)
+        darwin_oracle = _build_darwin_oracle_binary()
+        _gate2_differential(darwin_oracle)
+        _gate3_darwin_dit(darwin_oracle)
+        _gate4_dudect_and_asm_darwin(darwin_oracle)
+        _gate5_zeroize_darwin(darwin_oracle)
+        print("verify_crypto ok (4 Darwin gates + Arm64 FEAT_DIT passed on aarch64-apple-darwin)")
+        return 0
+
     _gate1_wycheproof()
     x86_oracle, arm64_oracle = _build_oracle_binaries()
     _gate2_differential(x86_oracle)

@@ -39,5 +39,12 @@ harness = false
 name = "cpu_and_invariant_suite"
 harness = false
 
+[[bench]]
+name = "mem_bench"
+harness = false
+
+[[example]]
+name = "darwin_abi_probe"
+
 [lints]
 workspace = true

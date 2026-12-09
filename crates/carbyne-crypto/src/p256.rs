@@ -1532,6 +1532,7 @@ impl EcdsaP256SigningKey {
 
     /// Constructs a signing key from a 32-byte big-endian scalar `1 <= d < n` in constant time.
     pub fn from_bytes(bytes: &[u8; 32]) -> Result<Self, EcdsaP256Error> {
+        let _dit = crate::dit::DitGuard::enter();
         let (valid, mut d_fn) = Fn256::from_be_bytes_nonzero_ct(bytes);
         if !valid.to_bool() {
             d_fn.zeroize();
@@ -1598,6 +1599,7 @@ impl EcdsaP256SigningKey {
         digest: &[u8; 32],
         extra_entropy: Option<&[u8; 32]>,
     ) -> EcdsaP256Signature {
+        let _dit = crate::dit::DitGuard::enter();
         // RFC 6979 §2.3.4: bits2octets(h1) reduces h1 mod n into 32 big-endian octets.
         let z = Fn256::from_u256_reduced_ct(U256::from_be_bytes(*digest));
         let mut h1_octets = z.to_u256_ct().to_be_bytes();
@@ -1949,6 +1951,7 @@ impl P256SecretKey {
 
     /// Constructs an ECDHE secret key from 32 big-endian bytes (`1 <= d < n`) in constant time.
     pub fn from_bytes(bytes: &[u8; 32]) -> Result<Self, EcdsaP256Error> {
+        let _dit = crate::dit::DitGuard::enter();
         let (valid, mut d_fn) = Fn256::from_be_bytes_nonzero_ct(bytes);
         if !valid.to_bool() {
             d_fn.zeroize();
@@ -1963,6 +1966,7 @@ impl P256SecretKey {
     /// Derives the 65-byte uncompressed SEC1 (`0x04 || X || Y`) public key share in constant time.
     #[must_use]
     pub fn public_key(&self) -> P256PublicKey {
+        let _dit = crate::dit::DitGuard::enter();
         let pt = ProjectivePoint::mul_base_ct(self.scalar_limbs);
         let (_, x, y) = pt.to_affine_ct();
         let mut sec1 = [0u8; 65];
@@ -1992,6 +1996,7 @@ impl P256SecretKey {
     /// Branchless ECDH returning `(not_infinity, Secret<[u8; 32]>)` (used directly by `ctgrind`).
     #[doc(hidden)]
     pub fn diffie_hellman_ct(&self, peer_pub: &P256PublicKey) -> (Choice, Secret<[u8; 32]>) {
+        let _dit = crate::dit::DitGuard::enter();
         let mut shared_pt = ProjectivePoint::mul_ct(&peer_pub.point, self.scalar_limbs);
         let (not_inf, mut x, mut y) = shared_pt.to_affine_ct();
         shared_pt.zeroize();

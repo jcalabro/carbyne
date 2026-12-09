@@ -70,6 +70,7 @@ http = ["encoding", "crypto-native", "ops", "dns", "tls", "runtime", "dep:carbyn
 storage = ["hash", "path", "time", "runtime", "dep:carbyne-storage"]
 sim = ["cli", "runtime", "dep:carbyne-sim"]
 sim-workloads = ["sim", "crypto-native", "dns", "tls", "http", "storage", "text", "carbyne-sim/workloads"]
+hosted = ["carbyne-sys/hosted", "carbyne-runtime?/hosted"]
 
 [dependencies]
 carbyne-sys = { workspace = true }
@@ -99,6 +100,10 @@ carbyne-sim = { workspace = true, optional = true, default-features = false }
 
 [[test]]
 name = "kernel_edge_runner"
+harness = false
+
+[[test]]
+name = "darwin_heap_quiet"
 harness = false
 
 [lints]
