@@ -276,10 +276,28 @@ fn io_pool_foreign_round_trip() {
     assert!(foreign.origin() == ShardId::new(origin) && foreign.capacity() == BUF);
     assert!(pool.foreign_in_flight() == 1 && pool.in_use() == skip + 1);
 
-    if kani::any() {
+    let path: u8 = kani::any();
+    if path == 0 {
         drop(foreign);
         assert!(pool.available_local() == POOL - skip - 1);
         assert!(pool.reap_foreign() == 1);
+    } else if path == 1 {
+        // With every other buffer out, an acquire has to reap the return to succeed.
+        let mut rest = [const { None }; POOL];
+        let taken = pool.acquire_batch(&mut rest);
+        assert!(taken == POOL - skip - 1 && pool.acquire_one().is_none());
+        drop(foreign);
+        let mut one = [None];
+        if kani::any() {
+            one[0] = pool.acquire_one();
+        } else {
+            assert!(pool.acquire_batch(&mut one) == 1);
+        }
+        assert!(one[0].as_ref().unwrap().buf_index() == index);
+        assert!(pool.in_use() == POOL);
+        // Released last, so the free stack hands it out first below.
+        drop(rest);
+        drop(one);
     } else {
         let home = foreign.try_reclaim_into_pool(&pool).ok().unwrap();
         assert!(home.buf_index() == index && home.len() == len);
