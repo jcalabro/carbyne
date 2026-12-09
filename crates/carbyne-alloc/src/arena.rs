@@ -53,21 +53,18 @@ impl<'a> Arena<'a> {
     }
 
     /// Arena over caller-owned words. Kani cannot run `mmap`, so harnesses start here. The
-    /// words are zeroed first, as a fresh mapping would be, so zeroed allocations skip the
-    /// assembly `memset` that Kani cannot translate.
+    /// words are left as they are: Kani gives fresh memory arbitrary contents, so a read of a
+    /// slot nobody wrote shows up as a wrong value. Zeroed allocations do not work on this
+    /// arena, because they reach an assembly `memset` that Kani cannot translate.
     #[cfg(kani)]
     #[must_use]
     #[allow(unsafe_code)]
     pub const fn for_kani(words: &'a mut [MaybeUninit<u64>]) -> Self {
         let len = size_of_val(words);
-        let ptr = words.as_mut_ptr();
-        // SAFETY: `ptr` is valid for `words.len()` writes.
-        unsafe {
-            ptr.write_bytes(0, words.len());
-        }
         // SAFETY: Same allocation and byte length, and `MaybeUninit<u8>` accepts any byte.
-        let bytes = unsafe { slice::from_raw_parts_mut(ptr.cast::<MaybeUninit<u8>>(), len) };
-        Self::from_raw_parts(bytes, Align::of::<u64>(), true)
+        let bytes =
+            unsafe { slice::from_raw_parts_mut(words.as_mut_ptr().cast::<MaybeUninit<u8>>(), len) };
+        Self::from_raw_parts(bytes, Align::of::<u64>(), false)
     }
 
     /// Unallocated byte capacity remaining in this arena.
