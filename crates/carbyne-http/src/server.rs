@@ -23,8 +23,8 @@ use carbyne_runtime::ShardCtx;
 use carbyne_sys::ErrorKind;
 use carbyne_time::{Clock, Deadline, Duration, Instant, UnixTimestamp, format_http_date};
 use carbyne_tls::{
-    ArenaTlsExt, ServerConfig as TlsServerConfig, ServerName as TlsServerName, TlsConn, TlsPools,
-    TlsStream,
+    ArenaTlsExt, ServerConfig as TlsServerConfig, ServerName as TlsServerName, TlsConn,
+    TlsHandshakeScratch, TlsPools, TlsRxScratch, TlsStream,
 };
 
 use crate::h1::{
@@ -369,6 +369,93 @@ struct PendingH2Resp<'a> {
     body: IoBuf<'a>,
 }
 
+/// Pool capacities for one shard's [`HttpServer`].
+///
+/// Every capacity is the caller's choice and is used as given. Size them from measured peaks
+/// (the `mem-ledger` feature reports peak and failed acquires per pool) and expected load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ServerPools {
+    /// Concurrent HTTP/2 connections (`0` reserves no HTTP/2 memory).
+    pub h2_sessions: u32,
+
+    /// Concurrent TLS connections (`0` reserves no TLS memory).
+    pub tls_sessions: u32,
+
+    /// Concurrent TLS handshakes. A slot is held only until its handshake completes, so this
+    /// can be far smaller than `tls_sessions`.
+    pub tls_handshakes: u32,
+
+    /// TLS receive scratch slots, held only while a connection reassembles a record.
+    pub tls_rx_scratch: u32,
+}
+
+impl ServerPools {
+    /// Cleartext server with room for `h2_sessions` HTTP/2 connections.
+    #[must_use]
+    pub const fn cleartext(h2_sessions: u32) -> Self {
+        Self {
+            h2_sessions,
+            tls_sessions: 0,
+            tls_handshakes: 0,
+            tls_rx_scratch: 0,
+        }
+    }
+
+    /// Worst-case starting point for `max_conns` concurrent connections: every connection may
+    /// speak HTTP/2 and, with `tls`, hold a session, a handshake, and receive scratch at once.
+    /// Trim the fields once a ledger shows the real peaks.
+    #[must_use]
+    pub const fn for_connections(max_conns: u32, tls: bool) -> Self {
+        let tls_slots = if tls { max_conns } else { 0 };
+        Self {
+            h2_sessions: max_conns,
+            tls_sessions: tls_slots,
+            tls_handshakes: tls_slots,
+            tls_rx_scratch: tls_slots,
+        }
+    }
+
+    /// Upper bound on the arena bytes [`HttpServer::new_with_pools_in`] carves for these pools
+    /// and `cfg`, for budgeting a shard arena.
+    #[must_use]
+    pub const fn arena_bytes(&self, cfg: &ServerConfig) -> usize {
+        let scratch = if cfg.max_response_body_bytes > 512 {
+            cfg.max_response_body_bytes
+        } else {
+            512
+        };
+
+        let mut total = scratch.saturating_add(pool_bytes::<H2Session<'_>>(self.h2_sessions));
+        if self.tls_sessions > 0 {
+            total = total
+                .saturating_add(pool_bytes::<TlsConn>(self.tls_sessions))
+                .saturating_add(pool_bytes::<TlsHandshakeScratch>(self.tls_handshakes))
+                .saturating_add(pool_bytes::<TlsRxScratch>(self.tls_rx_scratch));
+        }
+
+        total
+    }
+}
+
+/// Worst-case bytes of one cache-line-aligned `Pool<T>`: slots, free stack, and lead padding.
+const fn pool_bytes<T>(capacity: u32) -> usize {
+    if capacity == 0 {
+        return 0;
+    }
+
+    let line = Align::CACHE_LINE.as_usize();
+    let align = if align_of::<T>() > line {
+        align_of::<T>()
+    } else {
+        line
+    };
+    let stride = size_of::<T>().saturating_add(align - 1) & !(align - 1);
+    (capacity as usize)
+        .saturating_mul(stride.saturating_add(size_of::<usize>()))
+        .saturating_add(align)
+        .saturating_add(size_of::<usize>())
+}
+
 /// Per-HTTP/2-connection state leased from [`HttpServer`]'s optional `h2_pool` only when a
 /// connection actually speaks HTTP/2 (`h2c` prior knowledge or `Upgrade: h2c`).
 struct H2Session<'a> {
@@ -458,44 +545,23 @@ impl<'a> HttpServer<'a> {
         })
     }
 
-    /// Carves a shard-local `HttpServer` with pre-allocated HTTP/2 and decoupled PQ-first TLS 1.3 pools.
-    pub fn new_tls_in(
+    /// Carves a shard-local `HttpServer` with exactly the pool capacities in `pools`.
+    ///
+    /// With `pools.tls_sessions > 0` the handshake and receive-scratch pools hold at least one
+    /// slot each, since TLS cannot run without them.
+    pub fn new_with_pools_in(
         arena: &mut Arena<'a>,
         io_pool: &'a IoPool<'a>,
         cfg: ServerConfig,
-        max_h2_conns: u32,
-        max_tls_conns: u32,
+        pools: ServerPools,
     ) -> Result<Self, AllocError> {
-        let max_hs = max_tls_conns.clamp(1, 128);
-        let max_rx = max_tls_conns.clamp(1, 256);
-        Self::new_tls_with_limits_in(
-            arena,
-            io_pool,
-            cfg,
-            max_h2_conns,
-            max_tls_conns,
-            max_hs,
-            max_rx,
-        )
-    }
-
-    /// Carves a shard-local `HttpServer` with explicit TLS session, concurrent-handshake, and RX-scratch limits.
-    pub fn new_tls_with_limits_in(
-        arena: &mut Arena<'a>,
-        io_pool: &'a IoPool<'a>,
-        cfg: ServerConfig,
-        max_h2_conns: u32,
-        max_tls_conns: u32,
-        max_concurrent_handshakes: u32,
-        max_rx_scratch: u32,
-    ) -> Result<Self, AllocError> {
-        let mut srv = Self::new_in(arena, io_pool, cfg, max_h2_conns)?;
-        if max_tls_conns > 0 {
+        let mut srv = Self::new_in(arena, io_pool, cfg, pools.h2_sessions)?;
+        if pools.tls_sessions > 0 {
             arena.section("http.tls_pools");
             srv.tls_pools = Some(arena.carve_tls_pools(
-                max_tls_conns,
-                max_concurrent_handshakes.max(1),
-                max_rx_scratch.max(1),
+                pools.tls_sessions,
+                pools.tls_handshakes.max(1),
+                pools.tls_rx_scratch.max(1),
             )?);
         }
 

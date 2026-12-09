@@ -14,7 +14,7 @@ use carbyne::crypto::Ed25519SigningKey;
 use carbyne::dns::OsSocketFactory;
 use carbyne::http::{
     ClientRequest, ConnPool, ConnPoolConfig, HttpServer, Origin, PoolIo, Request, ResponseBuilder,
-    ServerConfig, StatusCode, Version,
+    ServerConfig, ServerPools, StatusCode, Version,
 };
 use carbyne::io::{
     DirCap, IoPoolConfig, RawIoHandle, bind_tcp_listener, mkdir_at_sync, open_dir_sync,
@@ -258,8 +258,13 @@ fn run_https_shard(shard: &mut ShardRuntime<'_, u64>, os_clock: OsClock) -> Resu
         .alloc_val(TlsClientConfig::new(TrustPolicy::Custom(trust)).with_alpn(&["h2", "http/1.1"]))
         .map_err(|_| OsError::out_of_memory())?;
 
-    let srv_val = HttpServer::new_tls_in(shard.arena_mut(), io_pool, ServerConfig::STANDARD, 4, 4)
-        .map_err(|_| OsError::out_of_memory())?;
+    let srv_val = HttpServer::new_with_pools_in(
+        shard.arena_mut(),
+        io_pool,
+        ServerConfig::STANDARD,
+        ServerPools::for_connections(4, true),
+    )
+    .map_err(|_| OsError::out_of_memory())?;
     let srv: &_ = shard
         .arena_mut()
         .alloc_val(srv_val)

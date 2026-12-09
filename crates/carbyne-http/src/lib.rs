@@ -60,7 +60,9 @@ pub use semantics::{
     SameSite, SetCookie, SseEvent, constant_time_token_eq, etag_list_matches, evaluate_if_range,
     evaluate_preconditions, negotiate_accept, parse_byte_ranges, write_blake3_etag,
 };
-pub use server::{ConnStats, DateCache, HttpServer, Request, ResponseBuilder, ServerConfig};
+pub use server::{
+    ConnStats, DateCache, HttpServer, Request, ResponseBuilder, ServerConfig, ServerPools,
+};
 pub use transport::{HttpTransport, TransportError};
 pub use types::{
     CustomHeaderName, DEFAULT_MAX_HEADERS, ExtensionMethod, Header, HeaderError, HeaderName,
@@ -91,8 +93,7 @@ pub trait ArenaHttpExt<'a> {
         &mut self,
         io_pool: &'a IoPool<'a>,
         cfg: ServerConfig,
-        max_h2_conns: u32,
-        max_tls_conns: u32,
+        pools: ServerPools,
     ) -> Result<&'a HttpServer<'a>, AllocError>;
 
     /// Carves a shard-local bounded HTTP/HTTPS/HTTP2 [`ConnPool`] from the arena.
@@ -121,10 +122,9 @@ impl<'a> ArenaHttpExt<'a> for Arena<'a> {
         &mut self,
         io_pool: &'a IoPool<'a>,
         cfg: ServerConfig,
-        max_h2_conns: u32,
-        max_tls_conns: u32,
+        pools: ServerPools,
     ) -> Result<&'a HttpServer<'a>, AllocError> {
-        let srv = HttpServer::new_tls_in(self, io_pool, cfg, max_h2_conns, max_tls_conns)?;
+        let srv = HttpServer::new_with_pools_in(self, io_pool, cfg, pools)?;
         self.alloc_val(srv).map(|r| &*r)
     }
 

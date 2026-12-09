@@ -27,7 +27,7 @@ use carbyne_http::{
 };
 #[cfg(not(miri))]
 use carbyne_http::{
-    ClientRequest, HttpServer, Request, ServerConfig, http1_request, http2_request,
+    ClientRequest, HttpServer, Request, ServerConfig, ServerPools, http1_request, http2_request,
 };
 #[cfg(not(miri))]
 use carbyne_io::ShardId;
@@ -2335,8 +2335,13 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                 ..ServerConfig::default()
             };
 
-            let http_srv_val =
-                HttpServer::new_tls_in(&mut arena, pool1, srv_cfg, 4, 4).map_err(|_| 779)?;
+            let http_srv_val = HttpServer::new_with_pools_in(
+                &mut arena,
+                pool1,
+                srv_cfg,
+                ServerPools::for_connections(4, true),
+            )
+            .map_err(|_| 779)?;
             let http_srv: &_ = arena.alloc_val(http_srv_val).map_err(|_| 780)?;
             let (wss_srv_tls, wss_srv_hs, wss_srv_rx) =
                 arena.carve_tls_workspace().map_err(|_| 781)?;
@@ -2806,8 +2811,13 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
 
     // Node 0: PQ HTTPS HTTP/1.1 server + stale-close server + plain `ws://` echo server.
     if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::ZERO) {
-        let srv_val = HttpServer::new_tls_in(&mut arena, pool0, ServerConfig::STANDARD, 4, 4)
-            .map_err(|_| 825)?;
+        let srv_val = HttpServer::new_with_pools_in(
+            &mut arena,
+            pool0,
+            ServerConfig::STANDARD,
+            ServerPools::for_connections(4, true),
+        )
+        .map_err(|_| 825)?;
         let srv: &_ = arena.alloc_val(srv_val).map_err(|_| 826)?;
         let srv_clock: &_ = arena.alloc_val(SimClock { mono_ns }).map_err(|_| 826)?;
 
@@ -4011,8 +4021,13 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
     let done_bits: &_ = arena.alloc_val(Cell::new(0u8)).map_err(|_| 982)?;
 
     if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::ZERO) {
-        let srv_val = HttpServer::new_tls_in(&mut arena, pool0, ServerConfig::STANDARD, 4, 4)
-            .map_err(|_| 983)?;
+        let srv_val = HttpServer::new_with_pools_in(
+            &mut arena,
+            pool0,
+            ServerConfig::STANDARD,
+            ServerPools::for_connections(4, true),
+        )
+        .map_err(|_| 983)?;
         let srv: &_ = arena.alloc_val(srv_val).map_err(|_| 983)?;
         let srv_clock: &_ = arena.alloc_val(SimClock).map_err(|_| 983)?;
 
@@ -4312,7 +4327,69 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
     Ok(())
 }
 
+/// `ServerPools` capacities are used as given, and `arena_bytes` bounds what the server carves.
+fn test_server_pools_sizing(args: &ProcessArgs) -> Result<(), i32> {
+    check(
+        ServerPools::for_connections(9, false) == ServerPools::cleartext(9),
+        1200,
+    )?;
+    let worst = ServerPools::for_connections(9, true);
+    check(
+        worst.h2_sessions == 9
+            && worst.tls_sessions == 9
+            && worst.tls_handshakes == 9
+            && worst.tls_rx_scratch == 9,
+        1201,
+    )?;
+
+    let mut map = MemoryMap::new(8 * 1024 * 1024, args).map_err(|_| 1202)?;
+    let mut arena = map.arena();
+    let io_pool_val =
+        carbyne_io::IoPool::new_in(&mut arena, carbyne_io::IoPoolConfig::page_4k(4, 4096))
+            .map_err(|_| 1203)?;
+    let io_pool: &_ = arena.alloc_val(io_pool_val).map_err(|_| 1203)?;
+
+    let decoupled = ServerPools {
+        h2_sessions: 2,
+        tls_sessions: 7,
+        tls_handshakes: 1,
+        tls_rx_scratch: 3,
+    };
+
+    for (pools, code) in [
+        ServerPools::cleartext(0),
+        ServerPools::cleartext(3),
+        ServerPools::for_connections(5, true),
+        decoupled,
+    ]
+    .into_iter()
+    .zip(1205..)
+    {
+        let cfg = ServerConfig::STANDARD;
+        let before = arena.remaining();
+        let srv =
+            HttpServer::new_with_pools_in(&mut arena, io_pool, cfg, pools).map_err(|_| 1204)?;
+        let used = before - arena.remaining();
+        let bound = pools.arena_bytes(&cfg);
+        check(used <= bound && bound - used < 1024, code)?;
+        check(srv.h2_capacity() == pools.h2_sessions as usize, 1210)?;
+
+        match srv.tls_pools() {
+            Some(tls) => check(
+                tls.sessions.capacity() == pools.tls_sessions as usize
+                    && tls.handshakes.capacity() == pools.tls_handshakes as usize
+                    && tls.rx_scratch.capacity() == pools.tls_rx_scratch as usize,
+                1211,
+            )?,
+            None => check(pools.tls_sessions == 0, 1212)?,
+        }
+    }
+
+    Ok(())
+}
+
 fn run(args: &ProcessArgs) -> Result<(), i32> {
+    test_server_pools_sizing(args)?;
     test_h1_invariants()?;
     test_hpack_and_h2_invariants()?;
     test_semantics_invariants()?;

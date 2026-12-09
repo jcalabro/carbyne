@@ -11,7 +11,7 @@
 use core::fmt;
 use core::mem::MaybeUninit;
 
-use carbyne_alloc::{Align, Arena, Scratch};
+use carbyne_alloc::{Arena, Scratch};
 use carbyne_bytes::{ByteBuf, InlineStr};
 use carbyne_collections::{CapError, InlineVec};
 use carbyne_compress::Level as CompressLevel;
@@ -358,18 +358,11 @@ impl<'a> TlsIdentity<'a> {
     }
 
     /// Pre-compresses this identity's TLS 1.3 `Certificate` payload (`Zstd` + `Zlib`, plus
-    /// OCSP-stapled variants if [`Self::with_ocsp_staple`] was set) into `arena` once at startup
-    /// so handshakes pay **zero runtime compression CPU**.
-    pub fn with_precompressed_in(self, arena: &mut Arena<'a>) -> Result<Self, TlsError> {
-        let mut scratch = arena
-            .carve_scratch(Self::PRECOMPRESS_SCRATCH_BYTES, Align::CACHE_LINE)
-            .map(|scratch| scratch.tagged("tls_precompress"))
-            .map_err(|_| TlsError::BufferFull)?;
-        self.with_precompressed_using_scratch(arena, &mut scratch)
-    }
-
-    /// Pre-compresses this identity's TLS 1.3 `Certificate` payload into `out_arena` using a
-    /// caller-supplied reusable `scratch` (`>= Self::PRECOMPRESS_SCRATCH_BYTES`).
+    /// OCSP-stapled variants if [`Self::with_ocsp_staple`] was set) into `out_arena` once at
+    /// startup so handshakes pay no compression CPU.
+    ///
+    /// `scratch` (`>= Self::PRECOMPRESS_SCRATCH_BYTES`) is only needed during this call, so
+    /// carve it from a startup-only map rather than a long-lived arena.
     #[allow(clippy::large_stack_arrays)]
     pub fn with_precompressed_using_scratch(
         mut self,

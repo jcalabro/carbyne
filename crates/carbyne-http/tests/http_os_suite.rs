@@ -16,8 +16,8 @@ mod os_reactor_tests {
     use carbyne_dns::OsSocketFactory;
     use carbyne_http::{
         ClientRequest, ConnPool, ConnPoolConfig, H2Connection, H2Role, HttpLimits, HttpServer,
-        Origin, PoolIo, RadixRouter, Request, ResponseBuilder, ServerConfig, StatusCode, Version,
-        http1_request, http2_request,
+        Origin, PoolIo, RadixRouter, Request, ResponseBuilder, ServerConfig, ServerPools,
+        StatusCode, Version, http1_request, http2_request,
     };
     use carbyne_io::{IoPoolConfig, bind_tcp_listener, open_tcp_socket};
     use carbyne_net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -335,9 +335,13 @@ mod os_reactor_tests {
                 )
                 .map_err(|_| OsError::out_of_memory())?;
 
-            let srv_val =
-                HttpServer::new_tls_in(shard.arena_mut(), io_pool, ServerConfig::STANDARD, 4, 4)
-                    .map_err(|_| OsError::out_of_memory())?;
+            let srv_val = HttpServer::new_with_pools_in(
+                shard.arena_mut(),
+                io_pool,
+                ServerConfig::STANDARD,
+                ServerPools::for_connections(4, true),
+            )
+            .map_err(|_| OsError::out_of_memory())?;
             let srv: &_ = shard
                 .arena_mut()
                 .alloc_val(srv_val)

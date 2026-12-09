@@ -1,7 +1,7 @@
 //! M6 Networking Swarm DST workload (`run_m6_net_seed`).
 //!
 //! Deterministic 3-node cluster exercising `carbyne-net::IpPrefixTrie`, `carbyne-dns`, `carbyne-tls`
-//! (PQ `X25519MLKEM768`), and `carbyne-http` (`HttpServer::new_tls_in` + `ConnPool::send_h2_batch`)
+//! (PQ `X25519MLKEM768`), and `carbyne-http` (`HttpServer::new_with_pools_in` + `ConnPool::send_h2_batch`)
 //! under Swarm fault injection.
 
 #![forbid(unsafe_code)]
@@ -17,7 +17,7 @@ use carbyne_dns::{
 };
 use carbyne_http::{
     ArenaHttpExt, ClientRequest, ConnPool, ConnPoolConfig, Origin, PoolIo, Request,
-    ResponseBuilder, ServerConfig, StatusCode,
+    ResponseBuilder, ServerConfig, ServerPools, StatusCode,
 };
 use carbyne_io::ShardId;
 use carbyne_net::{
@@ -299,7 +299,11 @@ pub fn run_m6_net_seed(
     let mut srv_opt = None;
     if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::ZERO) {
         let srv_val = arena
-            .carve_https_server(pool1, ServerConfig::STANDARD, 4, 4)
+            .carve_https_server(
+                pool1,
+                ServerConfig::STANDARD,
+                ServerPools::for_connections(4, true),
+            )
             .map_err(SwarmFailure::Alloc)?;
         let srv: &_ = arena.alloc_val(srv_val).map_err(SwarmFailure::Alloc)?;
         srv_opt = Some(srv);

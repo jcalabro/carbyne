@@ -782,9 +782,15 @@ mod os_driver {
                 };
 
                 let sk_ref: &_ = arena.alloc_val(sk).expect("sk");
+                let mut precompress_scratch = arena
+                    .carve_scratch(
+                        TlsIdentity::PRECOMPRESS_SCRATCH_BYTES,
+                        carbyne_alloc::Align::CACHE_LINE,
+                    )
+                    .expect("precompress scratch");
                 let cid_val = TlsIdentity::new(certs.as_slice(), sk_ref)
                     .expect("cid")
-                    .with_precompressed_in(&mut arena)
+                    .with_precompressed_using_scratch(&mut arena, &mut precompress_scratch)
                     .expect("precomp cid");
                 let id: &_ = arena.alloc_val(cid_val).expect("id");
                 ccfg_val = ccfg_val.with_client_identity(id);
@@ -1032,8 +1038,14 @@ mod os_driver {
                 id_val = id_val.with_ocsp_staple(oslice);
             }
 
+            let mut precompress_scratch = arena
+                .carve_scratch(
+                    TlsIdentity::PRECOMPRESS_SCRATCH_BYTES,
+                    carbyne_alloc::Align::CACHE_LINE,
+                )
+                .expect("precompress scratch");
             id_val = id_val
-                .with_precompressed_in(&mut arena)
+                .with_precompressed_using_scratch(&mut arena, &mut precompress_scratch)
                 .expect("precompress srv_id");
 
             let srv_id: &_ = arena.alloc_val(id_val).expect("sid");

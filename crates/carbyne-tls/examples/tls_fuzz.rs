@@ -404,9 +404,12 @@ fn build_fixtures<'a>(arena: &mut Arena<'a>, rng: &mut Rng) -> SharedFixtures<'a
     let pq_key_ref = arena.alloc_val(pq_leaf_key).unwrap();
     let pq_chain = arena.alloc_copied(1, &[][..]).unwrap();
     pq_chain[0] = pq_leaf_der;
+    let mut precompress_scratch = arena
+        .carve_scratch(TlsIdentity::PRECOMPRESS_SCRATCH_BYTES, Align::CACHE_LINE)
+        .unwrap();
     let server_pq_comp_id = TlsIdentity::new(pq_chain, pq_key_ref)
         .unwrap()
-        .with_precompressed_in(arena)
+        .with_precompressed_using_scratch(arena, &mut precompress_scratch)
         .unwrap();
 
     let cli_key_ref = arena.alloc_val(cli_leaf_key).unwrap();

@@ -29,7 +29,7 @@ mod os_server {
     use carbyne_alloc::MemoryMap;
     use carbyne_bytes::{ByteBuf, InlineStr};
     use carbyne_cli::{
-        ArgParser, CliItem, FlagSpec, format_error, format_help, parse_u16, parse_utf8,
+        ArgParser, CliItem, FlagSpec, format_error, format_help, parse_u16, parse_u32, parse_utf8,
     };
     use carbyne_collections::InlineVec;
     use carbyne_crypto::Ed25519SigningKey;
@@ -37,7 +37,8 @@ mod os_server {
     use carbyne_encoding::json::JsonWriter;
     use carbyne_http::{
         HttpServer, HttpTransport, RadixRouter, Request, ResponseBuilder, RouteParams,
-        ServerConfig, StatusCode, WellKnownHeader, WsCloseCode, WsLimits, WsMessageKind,
+        ServerConfig, ServerPools, StatusCode, WellKnownHeader, WsCloseCode, WsLimits,
+        WsMessageKind,
     };
     use carbyne_io::{IoPoolConfig, tcp_peer_addr};
     use carbyne_net::{IpAddr, IpNet, IpPrefixTrie, Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -74,6 +75,16 @@ mod os_server {
     const FLAG_KEY: u16 = 8;
     const FLAG_WS: u16 = 9;
     const FLAG_MEM_LEDGER: u16 = 10;
+    const FLAG_MAX_CONNS: u16 = 11;
+    const FLAG_H2_SESSIONS: u16 = 12;
+    const FLAG_TLS_HANDSHAKES: u16 = 13;
+    const FLAG_TLS_RX_SCRATCH: u16 = 14;
+    const FLAG_IO_BUFS: u16 = 15;
+    const FLAG_SHARD_MIB: u16 = 16;
+    const FLAG_MAX_TASKS: u16 = 17;
+    const FLAG_TASKS_256B: u16 = 18;
+    const FLAG_TASKS_1K: u16 = 19;
+    const FLAG_TASKS_4K: u16 = 20;
 
     /// Period between per-shard memory-ledger snapshots.
     const LEDGER_INTERVAL_NS: u64 = 250_000_000;
@@ -132,6 +143,76 @@ mod os_server {
             "allow-cidr",
             "CIDR",
             "Restrict X-Forwarded-For/client IP via carbyne-net IpPrefixTrie",
+        ),
+        FlagSpec::option(
+            FLAG_MAX_CONNS,
+            None,
+            "max-conns",
+            "N",
+            "Per-shard connection target sizing every server pool (default 128, 64 with TLS)",
+        ),
+        FlagSpec::option(
+            FLAG_H2_SESSIONS,
+            None,
+            "h2-sessions",
+            "N",
+            "Per-shard HTTP/2 session slots (default: --max-conns)",
+        ),
+        FlagSpec::option(
+            FLAG_TLS_HANDSHAKES,
+            None,
+            "tls-handshakes",
+            "N",
+            "Per-shard concurrent TLS handshake slots (default: --max-conns)",
+        ),
+        FlagSpec::option(
+            FLAG_TLS_RX_SCRATCH,
+            None,
+            "tls-rx-scratch",
+            "N",
+            "Per-shard TLS receive scratch slots (default: --max-conns)",
+        ),
+        FlagSpec::option(
+            FLAG_IO_BUFS,
+            None,
+            "io-bufs",
+            "N",
+            "Per-shard 32 KiB I/O buffers (default 256)",
+        ),
+        FlagSpec::option(
+            FLAG_SHARD_MIB,
+            None,
+            "shard-mib",
+            "MIB",
+            "Per-shard arena size in MiB (default 32)",
+        ),
+        FlagSpec::option(
+            FLAG_MAX_TASKS,
+            None,
+            "max-tasks",
+            "N",
+            "Per-shard task limit (default 256)",
+        ),
+        FlagSpec::option(
+            FLAG_TASKS_256B,
+            None,
+            "tasks-256b",
+            "N",
+            "Per-shard 256 B task frames (default 64)",
+        ),
+        FlagSpec::option(
+            FLAG_TASKS_1K,
+            None,
+            "tasks-1k",
+            "N",
+            "Per-shard 1 KiB task frames (default 160)",
+        ),
+        FlagSpec::option(
+            FLAG_TASKS_4K,
+            None,
+            "tasks-4k",
+            "N",
+            "Per-shard 4 KiB task frames (default 160)",
         ),
         FlagSpec::option(
             FLAG_MEM_LEDGER,
@@ -235,7 +316,69 @@ mod os_server {
         ca_out: Option<&'a [u8]>,
         allow_cidr: Option<&'a str>,
         mem_ledger: Option<&'a [u8]>,
+        sizing: Sizing,
         show_help: bool,
+    }
+
+    /// Per-shard memory sizing. Every value is a flag so it can follow measured peaks.
+    #[derive(Clone, Copy)]
+    struct Sizing {
+        max_conns: Option<u32>,
+        h2_sessions: Option<u32>,
+        tls_handshakes: Option<u32>,
+        tls_rx_scratch: Option<u32>,
+        io_bufs: u16,
+        shard_mib: u32,
+        max_tasks: u32,
+        task_slabs: InlineSlabConfig,
+    }
+
+    impl Sizing {
+        const DEFAULT: Self = Self {
+            max_conns: None,
+            h2_sessions: None,
+            tls_handshakes: None,
+            tls_rx_scratch: None,
+            io_bufs: 256,
+            shard_mib: 32,
+            max_tasks: 256,
+            task_slabs: InlineSlabConfig::new(64, 160, 160),
+        };
+
+        fn apply(&mut self, flag: u16, n: u32) {
+            match flag {
+                FLAG_MAX_CONNS => self.max_conns = Some(n),
+                FLAG_H2_SESSIONS => self.h2_sessions = Some(n),
+                FLAG_TLS_HANDSHAKES => self.tls_handshakes = Some(n),
+                FLAG_TLS_RX_SCRATCH => self.tls_rx_scratch = Some(n),
+                FLAG_IO_BUFS => self.io_bufs = u16::try_from(n).unwrap_or(u16::MAX),
+                FLAG_SHARD_MIB => self.shard_mib = n,
+                FLAG_MAX_TASKS => self.max_tasks = n,
+                FLAG_TASKS_256B => self.task_slabs.small_256b_cap = n,
+                FLAG_TASKS_1K => self.task_slabs.medium_1k_cap = n,
+                _ => self.task_slabs.large_4k_cap = n,
+            }
+        }
+
+        fn pools(&self, tls: bool) -> ServerPools {
+            let conns = self.max_conns.unwrap_or(if tls { 64 } else { 128 });
+            let mut pools = ServerPools::for_connections(conns, tls);
+            if let Some(n) = self.h2_sessions {
+                pools.h2_sessions = n;
+            }
+
+            if tls {
+                if let Some(n) = self.tls_handshakes {
+                    pools.tls_handshakes = n;
+                }
+
+                if let Some(n) = self.tls_rx_scratch {
+                    pools.tls_rx_scratch = n;
+                }
+            }
+
+            pools
+        }
     }
 
     fn parse_cli(args: ProcessArgs) -> Result<CliOpts<'static>, i32> {
@@ -249,6 +392,7 @@ mod os_server {
             ca_out: None,
             allow_cidr: None,
             mem_ledger: None,
+            sizing: Sizing::DEFAULT,
             show_help: false,
         };
 
@@ -297,6 +441,14 @@ mod os_server {
                     }
                     FLAG_CA_OUT => opts.ca_out = value,
                     FLAG_MEM_LEDGER => opts.mem_ledger = value,
+                    FLAG_MAX_CONNS..=FLAG_TASKS_4K => {
+                        let Some(n) = value.and_then(parse_u32).filter(|&n| n >= 1) else {
+                            let _ = carbyne_sys::write_stderr_all(b"invalid sizing flag value\n");
+                            return Err(2);
+                        };
+
+                        opts.sizing.apply(id, n);
+                    }
                     FLAG_ALLOW_CIDR => {
                         let Some(s) = value.and_then(parse_utf8) else {
                             let _ = carbyne_sys::write_stderr_all(b"invalid --allow-cidr UTF-8\n");
@@ -731,16 +883,16 @@ mod os_server {
             Seed::from_u64(0x4854_5450_2026),
             TimerPrecision::Precise,
         );
-        // 32 MiB per shard covers pre-allocated HTTP/2 + TLS/WebSocket sessions and 32 KiB DMA buffers.
-        cfg.shard_arena_bytes = 32 * 1024 * 1024;
-        cfg.io_pool = Some(IoPoolConfig::page_4k(256, 32 * 1024));
+        let sizing = opts.sizing;
+        cfg.shard_arena_bytes = (sizing.shard_mib as usize).saturating_mul(1024 * 1024);
+        cfg.io_pool = Some(IoPoolConfig::page_4k(sizing.io_bufs, 32 * 1024));
         #[cfg(target_os = "linux")]
         {
             cfg.reactor.uring.sq_entries = 512;
         }
         cfg.reactor.shard.max_inflight_io = 512;
-        cfg.reactor.shard.max_tasks = 256;
-        cfg.reactor.shard.inline_slabs = InlineSlabConfig::new(64, 160, 160);
+        cfg.reactor.shard.max_tasks = sizing.max_tasks;
+        cfg.reactor.shard.inline_slabs = sizing.task_slabs;
 
         let ledger_fd = if let Some(path) = opts.mem_ledger {
             if !cfg!(feature = "mem-ledger") {
@@ -803,19 +955,13 @@ mod os_server {
                     let _ = carbyne_sys::write_stdout_all(msg.as_bytes());
                 }
 
-                let server_val = if use_tls && !ws_mode {
-                    HttpServer::new_tls_in(
-                        shard.arena_mut(),
-                        io_pool,
-                        ServerConfig::STANDARD,
-                        64,
-                        64,
-                    )
-                    .map_err(|_| OsError::out_of_memory())?
-                } else {
-                    HttpServer::new_in(shard.arena_mut(), io_pool, ServerConfig::STANDARD, 128)
-                        .map_err(|_| OsError::out_of_memory())?
-                };
+                let server_val = HttpServer::new_with_pools_in(
+                    shard.arena_mut(),
+                    io_pool,
+                    ServerConfig::STANDARD,
+                    sizing.pools(use_tls && !ws_mode),
+                )
+                .map_err(|_| OsError::out_of_memory())?;
 
                 shard.arena_mut().section("app.server");
                 let server: &_ = shard
@@ -856,14 +1002,20 @@ mod os_server {
                         &["h2", "http/1.1"]
                     };
 
-                    let tls_cfg_val = if !cert_paths.is_empty() {
-                        let mut comp_scratch = shard
-                            .arena_mut()
-                            .carve_scratch(
-                                TlsIdentity::PRECOMPRESS_SCRATCH_BYTES,
-                                carbyne_alloc::Align::CACHE_LINE,
-                            )
+                    // Certificate pre-compression needs scratch only here, so it comes from a
+                    // startup map that is unmapped as soon as the TLS config is built.
+                    let mut startup_map =
+                        MemoryMap::new(TlsIdentity::PRECOMPRESS_SCRATCH_BYTES, &args)
                             .map_err(|_| OsError::out_of_memory())?;
+                    let mut comp_scratch = startup_map
+                        .arena()
+                        .carve_scratch(
+                            TlsIdentity::PRECOMPRESS_SCRATCH_BYTES,
+                            carbyne_alloc::Align::CACHE_LINE,
+                        )
+                        .map_err(|_| OsError::out_of_memory())?;
+
+                    let tls_cfg_val = if !cert_paths.is_empty() {
                         let mut loaded_ids: InlineVec<&TlsIdentity<'_>, MAX_CLI_IDENTITIES> =
                             InlineVec::new();
                         for (&cp, &kp) in cert_paths
@@ -936,7 +1088,12 @@ mod os_server {
                             )))
                             .map_err(|_| OsError::out_of_memory())?;
                         let srv_id_val = TlsIdentity::new(&[leaf_slice], leaf_key_ref)
-                            .and_then(|id| id.with_precompressed_in(shard.arena_mut()))
+                            .and_then(|id| {
+                                id.with_precompressed_using_scratch(
+                                    shard.arena_mut(),
+                                    &mut comp_scratch,
+                                )
+                            })
                             .map_err(|_| OsError::io())?;
                         let srv_id: &_ = shard
                             .arena_mut()
