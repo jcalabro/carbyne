@@ -88,8 +88,16 @@ impl Model<'_> {
 
     fn check(&self) {
         assert!(self.table.len() == self.len && self.len <= self.cap);
+        assert!(self.table.capacity() == self.cap && self.table.remaining() == self.cap - self.len);
+        assert!(self.table.is_empty() == (self.len == 0));
+        assert!(self.table.is_full() == (self.len == self.cap));
+        // One lookup only: each one costs the solver several seconds.
         let probe = any_key();
-        assert!(self.table.get(&probe).copied() == self.map[usize::from(probe)]);
+        let found = self
+            .table
+            .get_key_value(&probe)
+            .map(|(key, value)| (*key, *value));
+        assert!(found == self.map[usize::from(probe)].map(|value| (probe, value)));
     }
 }
 
