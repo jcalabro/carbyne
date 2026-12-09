@@ -138,16 +138,17 @@ fn pool_batch_acquire_replaces() {
     });
 }
 
-/// A batch acquire into five entries, one of which already holds a lease at any position,
-/// releases that lease first. Five entries take the 4-wide scan and its tail.
+/// A batch acquire into five entries, up to two of which already hold a lease at any
+/// position, releases those first. Five entries take the 4-wide scan and its tail.
 #[kani::proof]
 #[kani::unwind(6)]
 fn pool_batch_acquire_finds_existing() {
     with_pool(|m| {
         let mut out = [const { None }; 5];
-        let at: usize = kani::any();
-        kani::assume(at < out.len());
-        out[at] = m.pool.acquire_one_uninit();
+        let at: [usize; 2] = kani::any();
+        kani::assume(at[0] < out.len() && at[1] < out.len());
+        out[at[0]] = m.pool.acquire_one_uninit();
+        out[at[1]] = m.pool.acquire_one_uninit();
 
         let got = m.pool.acquire_uninit(&mut out);
         assert!(got == m.capacity);
