@@ -574,7 +574,7 @@ fn poly_pack_r26_to_r44(u: &mut [u64; 5]) -> [u64; 3] {
 /// Hardware `AVX2` 4-way parallel radix-2^26 `Poly1305` multi-block accumulator (`64` bytes/step).
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -597,7 +597,7 @@ unsafe fn __carbyne_isa_avx2_poly1305_quads(
     };
 
     #[target_feature(enable = "avx2")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn load_quad_r26(quad: &[[u8; 16]; 4], mask26: __m256i, hibit: __m256i) -> [__m256i; 5] {
         let ptr = quad.as_ptr().cast::<__m256i>();
@@ -625,7 +625,7 @@ unsafe fn __carbyne_isa_avx2_poly1305_quads(
     }
 
     #[target_feature(enable = "avx2")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn mul_unreduced(u: &[__m256i; 5], rv: &[__m256i; 5], sv: &[__m256i; 4]) -> [__m256i; 5] {
         macro_rules! dot5 {
@@ -662,7 +662,7 @@ unsafe fn __carbyne_isa_avx2_poly1305_quads(
     }
 
     #[target_feature(enable = "avx2")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn carry_reduce_vec(mut d: [__m256i; 5], mask26: __m256i) -> [__m256i; 5] {
         let c0 = _mm256_srli_epi64::<26>(d[0]);
@@ -799,7 +799,7 @@ unsafe fn __carbyne_isa_avx2_poly1305_quads(
 /// Hardware `AArch64` `NEON` 4-way parallel radix-2^26 `Poly1305` multi-block accumulator (`64` bytes/step).
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -821,7 +821,7 @@ unsafe fn __carbyne_isa_arm_neon_poly1305_quads(
     };
 
     #[target_feature(enable = "neon")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn load_pair_r26(
         b0_bytes: &[u8; 16],
@@ -849,7 +849,7 @@ unsafe fn __carbyne_isa_arm_neon_poly1305_quads(
     }
 
     #[target_feature(enable = "neon")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn mul_unreduced_pair(
         u64v: &[uint64x2_t; 5],
@@ -884,7 +884,7 @@ unsafe fn __carbyne_isa_arm_neon_poly1305_quads(
     }
 
     #[target_feature(enable = "neon")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn carry_reduce_pair(mut d: [uint64x2_t; 5], mask26: uint64x2_t) -> [uint64x2_t; 5] {
         let c0 = vshrq_n_u64::<26>(d[0]);
@@ -916,7 +916,7 @@ unsafe fn __carbyne_isa_arm_neon_poly1305_quads(
     }
 
     #[target_feature(enable = "neon")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn pair_u32(a: u64, b: u64) -> uint32x2_t {
         let arr = [a as u32, b as u32];

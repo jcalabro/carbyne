@@ -34,6 +34,10 @@ carbyne-rand = { workspace = true }
 name = "storage_suite"
 harness = false
 
+[[test]]
+name = "storage_os_suite"
+harness = false
+
 [[bench]]
 name = "storage_bench"
 harness = false

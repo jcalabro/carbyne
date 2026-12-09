@@ -193,9 +193,12 @@ const UNINIT_SENTINEL: u64 = u64::MAX;
 static BOOT_FEATURES: AtomicU64 = AtomicU64::new(UNINIT_SENTINEL);
 static CACHED_FEATURES: AtomicU64 = AtomicU64::new(UNINIT_SENTINEL);
 
-/// Initializes the cached [`CpuFeatures`] during `_start` from Linux ELF `auxv` values.
+/// Initializes the cached [`CpuFeatures`] during process startup.
 #[inline]
-#[cfg(not(feature = "hosted"))]
+#[cfg(all(
+    not(feature = "hosted"),
+    any(target_os = "linux", target_vendor = "apple")
+))]
 pub(crate) fn init_from_auxv(hwcap: usize, hwcap2: usize) {
     let _ = detect_and_cache(hwcap, hwcap2);
 }
@@ -327,7 +330,7 @@ fn detect_impl(_hwcap: usize, _hwcap2: usize) -> CpuFeatures {
 /// `x86-64-v1` purity across all baseline `.text` while allowing explicitly runtime-gated kernels.
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[inline(never)]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = crate::isa_section!())]
 #[allow(unsafe_code)]
 unsafe fn __carbyne_isa_xsave_read_xcr0() -> u64 {
     let lo: u32;
@@ -346,7 +349,7 @@ unsafe fn __carbyne_isa_xsave_read_xcr0() -> u64 {
     (u64::from(hi) << 32) | u64::from(lo)
 }
 
-#[cfg(all(not(miri), target_arch = "aarch64"))]
+#[cfg(all(not(miri), target_arch = "aarch64", target_os = "linux"))]
 const fn detect_impl(hwcap: usize, hwcap2: usize) -> CpuFeatures {
     // Linux arch/arm64/include/uapi/asm/hwcap.h stable ABI bit positions.
     const HWCAP_ASIMD: usize = 1 << 1;
@@ -409,7 +412,21 @@ const fn detect_impl(hwcap: usize, hwcap2: usize) -> CpuFeatures {
     CpuFeatures(bits)
 }
 
-#[cfg(all(not(miri), not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(all(not(miri), target_arch = "aarch64", target_vendor = "apple"))]
 fn detect_impl(_hwcap: usize, _hwcap2: usize) -> CpuFeatures {
+    crate::imp::darwin::detect_arm64_cpu_features()
+}
+
+#[cfg(all(
+    not(miri),
+    not(any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            any(target_os = "linux", target_vendor = "apple")
+        )
+    ))
+))]
+const fn detect_impl(_hwcap: usize, _hwcap2: usize) -> CpuFeatures {
     CpuFeatures::BASELINE
 }

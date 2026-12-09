@@ -11,10 +11,12 @@ use carbyne_alloc::{AllocError, Arena, Pool};
 use carbyne_bytes::ByteBuf;
 use carbyne_collections::InlineVec;
 use carbyne_io::{IoPool, StreamBuf, TcpConn, UdpSock};
+#[cfg(target_os = "linux")]
+use carbyne_net::Ipv4Addr;
 use carbyne_net::{
     DEFAULT_EDNS_UDP_SIZE, DNS_HEADER_LEN, DnsClass, DnsMessage, DnsName, DnsOpcode, DnsRcode,
-    DnsRdata, DnsRecordType, DnsWireError, IpAddr, IpVersion, Ipv4Addr, Ipv6Addr, ResolvConfig,
-    SocketAddr, decode_dns_tcp_frame, encode_dns_query, encode_dns_tcp_frame, lookup_hosts,
+    DnsRdata, DnsRecordType, DnsWireError, IpAddr, IpVersion, Ipv6Addr, ResolvConfig, SocketAddr,
+    decode_dns_tcp_frame, encode_dns_query, encode_dns_tcp_frame, lookup_hosts,
 };
 use carbyne_ops::{Backoff, BackoffConfig, Counter, JitterMode};
 use carbyne_rand::Rng;

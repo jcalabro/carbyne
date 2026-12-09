@@ -57,87 +57,7 @@ const SIG_SETMASK: usize = 2;
 #[cfg(not(miri))]
 const KERNEL_SIGSET_BYTES: usize = 8;
 
-/// POSIX/Linux signal numbers (`1..=64`) kept unblocked during [`mask_async_signals`] so hardware
-/// faults (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGSYS`, `SIGABRT`) and debuggers (`SIGTRAP`,
-/// `SIGSTOP`, `SIGKILL`) always trap immediately rather than spinning or being suppressed.
-const UNBLOCKED_FAULT_SIGNALS: &[u32] = &[
-    4,  // SIGILL
-    5,  // SIGTRAP
-    6,  // SIGABRT
-    7,  // SIGBUS
-    8,  // SIGFPE
-    9,  // SIGKILL
-    11, // SIGSEGV
-    19, // SIGSTOP
-    31, // SIGSYS
-];
-
-/// 64-bit Linux `kernel_sigset_t` bitmask covering signals `1..=64`.
-#[repr(C, align(8))]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SigSet {
-    bits: u64,
-}
-
-const _: () = {
-    assert!(size_of::<SigSet>() == 8);
-    assert!(align_of::<SigSet>() == 8);
-};
-
-impl SigSet {
-    #[must_use]
-    #[inline]
-    pub const fn empty() -> Self {
-        Self { bits: 0 }
-    }
-
-    /// Signal mask blocking every asynchronous POSIX & real-time signal while keeping synchronous
-    /// hardware fault and debugger signals unblocked.
-    #[must_use]
-    pub const fn all_async_signals() -> Self {
-        let mut bits = u64::MAX;
-        let mut rem = UNBLOCKED_FAULT_SIGNALS;
-        while let Some((&sig, tail)) = rem.split_first() {
-            if sig >= 1 && sig <= 64 {
-                bits &= !(1u64 << (sig - 1));
-            }
-
-            rem = tail;
-        }
-
-        Self { bits }
-    }
-
-    #[must_use]
-    #[inline]
-    pub const fn contains(self, signo: u32) -> bool {
-        if signo == 0 || signo > 64 {
-            return false;
-        }
-
-        (self.bits & (1u64 << (signo - 1))) != 0
-    }
-
-    #[inline]
-    pub const fn insert(&mut self, signo: u32) {
-        if signo >= 1 && signo <= 64 {
-            self.bits |= 1u64 << (signo - 1);
-        }
-    }
-
-    #[inline]
-    pub const fn remove(&mut self, signo: u32) {
-        if signo >= 1 && signo <= 64 {
-            self.bits &= !(1u64 << (signo - 1));
-        }
-    }
-
-    #[must_use]
-    #[inline]
-    pub const fn raw_bits(self) -> u64 {
-        self.bits
-    }
-}
+pub use crate::process::{ChildExitStatus, SigSet};
 
 /// Linux UAPI `struct clone_args` (`88` bytes, 8-byte aligned).
 #[repr(C, align(8))]
@@ -328,16 +248,6 @@ pub unsafe fn spawn_clone3_thread(
             Err(err)
         }
     }
-}
-
-/// Outcome of an isolated child subprocess created via [`run_in_child_process`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChildExitStatus {
-    /// Child exited normally via `_exit(code)`.
-    Exited(i32),
-
-    /// Child was terminated by fatal signal `signo` (e.g. `SIGSEGV = 11` on guard-page overflow).
-    Signaled(i32),
 }
 
 /// Forks an isolated child process via `clone3(flags = 0, exit_signal = SIGCHLD)`, runs `child_fn`

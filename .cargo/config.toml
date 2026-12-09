@@ -31,3 +31,34 @@ rustflags = [
   "-C", "link-arg=max-page-size=65536",
   "-C", "link-arg=--build-id=none",
 ]
+
+[target.aarch64-apple-darwin]
+rustflags = [
+  "-C", "panic=abort",
+  "-C", "link-arg=-Wl,-dead_strip",
+  "-C", "link-arg=-Wl,-dead_strip_dylibs",
+]
+
+[target.aarch64-apple-ios]
+rustflags = [
+  "-C", "panic=abort",
+  "-C", "link-arg=-Wl,-dead_strip",
+  "-C", "link-arg=-Wl,-dead_strip_dylibs",
+]
+
+[target.aarch64-apple-ios-sim]
+rustflags = [
+  "-C", "panic=abort",
+  "-C", "link-arg=-Wl,-dead_strip",
+  "-C", "link-arg=-Wl,-dead_strip_dylibs",
+]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+  "-C", "panic=abort",
+]
+
+[target.wasm32-unknown-unknown]
+rustflags = [
+  "-C", "panic=abort",
+]

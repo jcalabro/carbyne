@@ -2710,6 +2710,7 @@ where
 }
 
 #[inline]
+#[allow(clippy::missing_const_for_fn)]
 fn handle_peer_addr(handle: RawIoHandle) -> Option<SocketAddr> {
     #[cfg(all(target_os = "linux", not(miri)))]
     {

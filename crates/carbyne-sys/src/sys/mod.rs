@@ -16,8 +16,6 @@ pub use linux::__probe_vdso_elf;
 pub use linux::OsClockSource;
 #[cfg(all(target_os = "linux", not(miri), not(target_arch = "x86_64")))]
 pub use linux::ensure_os_page_aligned;
-#[cfg(target_os = "linux")]
-pub use linux::{CStrPtr, RawProcessSpawnSpec, spawn_execveat_pidfd};
 #[cfg(all(target_os = "linux", not(miri)))]
 pub use linux::{
     MADV_DONTDUMP, MADV_HUGEPAGE, MADV_POPULATE_WRITE, MAP_HUGE_1GB, MAP_HUGE_2MB, MAP_HUGETLB,
@@ -26,6 +24,8 @@ pub use linux::{
     mkdirat_raw, mlock_region, mmap_anonymous, mmap_shared_fd, mprotect_region, munmap_region,
     openat2_raw, setsockopt_raw, socket_raw, symlinkat_raw, unlinkat_raw,
 };
+#[cfg(target_os = "linux")]
+pub use linux::{RawProcessSpawnSpec, spawn_execveat_pidfd};
 #[cfg(target_os = "linux")]
 pub use linux::{
     block_signals, close_fd, current_pid, eventfd_create, exit, exit_group, ftruncate_fd,
@@ -37,6 +37,55 @@ pub use linux::{
 pub use linux::{clone, futex, topology};
 #[cfg(all(target_os = "linux", miri))]
 pub use linux::{miri_map_zeroed, miri_mark_uninit, miri_unmap};
+
+pub use crate::process::CStrPtr;
+
+#[cfg(not(target_os = "linux"))]
+pub mod clone {
+    pub use crate::process::{ChildExitStatus, SigSet};
+}
+
+#[cfg(not(target_os = "linux"))]
+pub use crate::topology;
+
+#[cfg(all(target_vendor = "apple", not(test), not(miri), not(feature = "hosted")))]
+#[doc(hidden)]
+pub use crate::imp::darwin::__carbyne_start;
+
+#[cfg(all(target_vendor = "apple", not(miri), not(target_arch = "x86_64")))]
+pub use crate::imp::darwin::ensure_os_page_aligned;
+
+#[cfg(target_vendor = "apple")]
+pub use crate::imp::darwin::{
+    MADV_DONTDUMP, MADV_HUGEPAGE, MADV_POPULATE_WRITE, MAP_HUGE_1GB, MAP_HUGE_2MB, MAP_HUGETLB,
+    OsClockSource, PROT_NONE, PROT_READ, PROT_WRITE, close_fd, exit, exit_group, getrandom,
+    getrandom_fill, madvise_region, mlock_region, mmap_anonymous, monotonic_nanos, mprotect_region,
+    munmap_region, page_fault_counts, realtime_clock, write, write_all,
+};
+
+#[cfg(all(
+    not(any(target_os = "linux", target_vendor = "apple")),
+    not(test),
+    not(miri),
+    not(feature = "hosted")
+))]
+#[doc(hidden)]
+pub use crate::imp::stub::__carbyne_start;
+
+#[cfg(all(
+    not(any(target_os = "linux", target_vendor = "apple")),
+    not(miri),
+    not(target_arch = "x86_64")
+))]
+pub use crate::imp::stub::ensure_os_page_aligned;
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+pub use crate::imp::stub::{
+    MADV_DONTDUMP, MADV_HUGEPAGE, MADV_POPULATE_WRITE, MAP_HUGE_1GB, MAP_HUGE_2MB, MAP_HUGETLB,
+    OsClockSource, PROT_NONE, PROT_READ, PROT_WRITE, close_fd, exit, exit_group, getrandom,
+    getrandom_fill, madvise_region, mlock_region, mmap_anonymous, monotonic_nanos, mprotect_region,
+    munmap_region, page_fault_counts, realtime_clock, write, write_all,
+};
 
 /// Cumulative process page-fault counters reported by the OS kernel.
 #[repr(C)]

@@ -249,7 +249,7 @@ pub(crate) fn try_mlkem_mul_ntt_acc_with_features(
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code)]
 fn __carbyne_isa_avx2_mldsa_mont_mul8(
@@ -277,7 +277,7 @@ fn __carbyne_isa_avx2_mldsa_mont_mul8(
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code)]
 fn __carbyne_isa_avx2_mldsa_mod_pos8(
@@ -301,7 +301,7 @@ fn __carbyne_isa_avx2_mldsa_mod_pos8(
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code, clippy::cast_ptr_alignment, clippy::indexing_slicing)]
 fn __carbyne_isa_avx2_load_i32x8(coeffs: &[i32; 256], idx: usize) -> core::arch::x86_64::__m256i {
@@ -314,7 +314,7 @@ fn __carbyne_isa_avx2_load_i32x8(coeffs: &[i32; 256], idx: usize) -> core::arch:
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code, clippy::cast_ptr_alignment, clippy::indexing_slicing)]
 fn __carbyne_isa_avx2_store_i32x8(
@@ -331,7 +331,7 @@ fn __carbyne_isa_avx2_store_i32x8(
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code)]
 fn __carbyne_isa_avx2_mldsa_canon_mont8(
@@ -349,7 +349,7 @@ fn __carbyne_isa_avx2_mldsa_canon_mont8(
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code)]
 unsafe fn __carbyne_isa_avx2_mldsa_mul_ntt(
@@ -375,7 +375,7 @@ unsafe fn __carbyne_isa_avx2_mldsa_mul_ntt(
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code, clippy::indexing_slicing)]
 unsafe fn __carbyne_isa_avx2_mldsa_row_dot(
@@ -419,7 +419,7 @@ unsafe fn __carbyne_isa_avx2_mldsa_row_dot(
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -552,7 +552,7 @@ unsafe fn __carbyne_isa_avx2_mldsa_ntt(coeffs: &mut [i32; 256], zetas_mont: &[i3
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -713,7 +713,7 @@ unsafe fn __carbyne_isa_avx2_mldsa_inv_ntt(coeffs: &mut [i32; 256], neg_zetas_mo
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code)]
 fn __carbyne_isa_avx2_mlkem_mont_mul16(
@@ -732,7 +732,7 @@ fn __carbyne_isa_avx2_mlkem_mont_mul16(
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code)]
 fn __carbyne_isa_avx2_mlkem_barrett16(
@@ -753,7 +753,7 @@ fn __carbyne_isa_avx2_mlkem_barrett16(
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code)]
 fn __carbyne_isa_avx2_mlkem_to_canon16(
@@ -773,7 +773,7 @@ fn __carbyne_isa_avx2_mlkem_to_canon16(
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code, clippy::cast_ptr_alignment, clippy::indexing_slicing)]
 fn __carbyne_isa_avx2_load_i16x16(coeffs: &[i16; 256], idx: usize) -> core::arch::x86_64::__m256i {
@@ -786,7 +786,7 @@ fn __carbyne_isa_avx2_load_i16x16(coeffs: &[i16; 256], idx: usize) -> core::arch
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code, clippy::cast_ptr_alignment, clippy::indexing_slicing)]
 fn __carbyne_isa_avx2_store_i16x16(
@@ -803,7 +803,7 @@ fn __carbyne_isa_avx2_store_i16x16(
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -945,7 +945,7 @@ unsafe fn __carbyne_isa_avx2_mlkem_ntt(coeffs: &mut [i16; 256], zetas_mont: &[i1
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -1115,7 +1115,7 @@ unsafe fn __carbyne_isa_avx2_mlkem_inv_ntt(coeffs: &mut [i16; 256], zetas_mont: 
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -1257,7 +1257,7 @@ unsafe fn __carbyne_isa_avx2_mlkem_mul_ntt_acc(
 
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code)]
 fn __carbyne_isa_arm_neon_mldsa_mont_mul4(
@@ -1282,7 +1282,7 @@ fn __carbyne_isa_arm_neon_mldsa_mont_mul4(
 
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code)]
 fn __carbyne_isa_arm_neon_mldsa_mod_pos4(
@@ -1300,7 +1300,7 @@ fn __carbyne_isa_arm_neon_mldsa_mod_pos4(
 
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code)]
 fn __carbyne_isa_arm_neon_mldsa_canon_mont4(
@@ -1315,7 +1315,7 @@ fn __carbyne_isa_arm_neon_mldsa_canon_mont4(
 
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code, clippy::indexing_slicing)]
 fn __carbyne_isa_arm_neon_load_i32x4(
@@ -1328,7 +1328,7 @@ fn __carbyne_isa_arm_neon_load_i32x4(
 
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code, clippy::indexing_slicing)]
 fn __carbyne_isa_arm_neon_store_i32x4(
@@ -1342,7 +1342,7 @@ fn __carbyne_isa_arm_neon_store_i32x4(
 
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code)]
 unsafe fn __carbyne_isa_arm_neon_mldsa_mul_ntt(
@@ -1374,7 +1374,7 @@ unsafe fn __carbyne_isa_arm_neon_mldsa_mul_ntt(
 
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code, clippy::indexing_slicing)]
 unsafe fn __carbyne_isa_arm_neon_mldsa_row_dot(
@@ -1422,7 +1422,7 @@ unsafe fn __carbyne_isa_arm_neon_mldsa_row_dot(
 
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -1521,7 +1521,7 @@ unsafe fn __carbyne_isa_arm_neon_mldsa_ntt(coeffs: &mut [i32; 256], zetas_mont: 
 
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -1662,7 +1662,7 @@ unsafe fn __carbyne_isa_arm_neon_mldsa_inv_ntt(
 
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code)]
 fn __carbyne_isa_arm_neon_mlkem_mont_mul8(
@@ -1687,7 +1687,7 @@ fn __carbyne_isa_arm_neon_mlkem_mont_mul8(
 
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code)]
 fn __carbyne_isa_arm_neon_mlkem_barrett8(
@@ -1702,7 +1702,7 @@ fn __carbyne_isa_arm_neon_mlkem_barrett8(
 
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code)]
 fn __carbyne_isa_arm_neon_mlkem_to_canon8(
@@ -1719,7 +1719,7 @@ fn __carbyne_isa_arm_neon_mlkem_to_canon8(
 
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code, clippy::indexing_slicing)]
 fn __carbyne_isa_arm_neon_load_i16x8(
@@ -1732,7 +1732,7 @@ fn __carbyne_isa_arm_neon_load_i16x8(
 
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code, clippy::indexing_slicing)]
 fn __carbyne_isa_arm_neon_store_i16x8(
@@ -1746,7 +1746,7 @@ fn __carbyne_isa_arm_neon_store_i16x8(
 
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -1857,7 +1857,7 @@ unsafe fn __carbyne_isa_arm_neon_mlkem_ntt(coeffs: &mut [i16; 256], zetas_mont: 
 
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -2006,7 +2006,7 @@ unsafe fn __carbyne_isa_arm_neon_mlkem_inv_ntt(coeffs: &mut [i16; 256], zetas_mo
 
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,

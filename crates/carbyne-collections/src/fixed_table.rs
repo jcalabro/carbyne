@@ -341,6 +341,7 @@ mod group {
         /// `ptr` must be valid for an unaligned 16-byte read.
         #[inline]
         #[allow(unsafe_code)]
+        #[allow(clippy::missing_const_for_fn)]
         pub(super) unsafe fn load_ptr(ptr: *const u8) -> Self {
             // SAFETY: Caller guarantees `ptr` is valid for an unaligned 16-byte read.
             Self(unsafe { _mm_loadu_si128(ptr.cast()) })
@@ -465,6 +466,7 @@ mod group {
         /// `ptr` must be valid for an unaligned 16-byte read.
         #[inline]
         #[allow(unsafe_code)]
+        #[allow(clippy::missing_const_for_fn)]
         pub(super) unsafe fn load_ptr(ptr: *const u8) -> Self {
             // SAFETY: Caller guarantees `ptr` is valid for an unaligned 16-byte read.
             Self(unsafe { vld1q_u8(ptr) })
@@ -560,6 +562,7 @@ mod group {
         /// `ptr` must be valid for an unaligned 16-byte read.
         #[inline]
         #[allow(unsafe_code)]
+        #[allow(clippy::missing_const_for_fn)]
         pub(super) unsafe fn load_ptr(ptr: *const u8) -> Self {
             // SAFETY: Caller guarantees `ptr` is valid for an unaligned 16-byte read.
             Self(unsafe { ptr.cast::<[u8; 16]>().read_unaligned() })

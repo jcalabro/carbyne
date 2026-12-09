@@ -305,7 +305,6 @@ pub struct SimEngine<'a> {
     nodes: &'a mut [NodePartition],
     shards: &'a mut [ShardSimSlot<'a>],
 
-    #[cfg(target_os = "linux")]
     node_topology: &'a carbyne_runtime::TopologyMap,
 
     reboot_arena: Arena<'a>,
@@ -418,7 +417,6 @@ impl<'a> SimEngine<'a> {
             timer_global_ns: u64::MAX,
         })?;
 
-        #[cfg(target_os = "linux")]
         let node_topology =
             arena.alloc_val(carbyne_runtime::TopologyMap::uniform(cfg.shards_per_node))?;
 
@@ -427,7 +425,6 @@ impl<'a> SimEngine<'a> {
             wheel,
             nodes,
             shards,
-            #[cfg(target_os = "linux")]
             node_topology,
             reboot_arena: Arena::empty(Align::PAGE_4K),
             smp_listener: None,
@@ -1092,7 +1089,6 @@ impl<'a> SimEngine<'a> {
 
             let exec =
                 ShardExecutor::new_in(node_arena, scfg).map_err(|_| AllocError::OutOfMemory)?;
-            #[cfg(target_os = "linux")]
             exec.set_topology(self.node_topology);
             exec.set_buggify_hook(true, self.fault_bridge);
 

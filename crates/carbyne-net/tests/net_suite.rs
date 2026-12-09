@@ -23,8 +23,8 @@ fn check(cond: bool, code: i32) {
     }
 }
 
-fn map_test_mem(size: usize) -> MemoryMap {
-    let mut cfg = MapConfig::for_page_size(4096);
+fn map_test_mem(size: usize, page_size: usize) -> MemoryMap {
+    let mut cfg = MapConfig::for_page_size(page_size);
     cfg.guard = GuardPolicy::None;
     cfg.huge_pages = HugePagePolicy::None;
     cfg.prefault = PrefaultPolicy::Lazy;
@@ -36,8 +36,8 @@ fn map_test_mem(size: usize) -> MemoryMap {
     m
 }
 
-fn test_lpm_ipv4_differential_oracle() {
-    let mut map = map_test_mem(128 * 1024);
+fn test_lpm_ipv4_differential_oracle(page_size: usize) {
+    let mut map = map_test_mem(128 * 1024, page_size);
     let mut arena = map.arena();
     let mut trie = arena.carve_ipv4_trie::<u32>(512).unwrap();
 
@@ -148,8 +148,8 @@ fn test_lpm_ipv4_differential_oracle() {
     check(tiny.get_exact(n1) == Some(&100), 23);
 }
 
-fn test_lpm_ipv6_and_dual_stack() {
-    let mut map = map_test_mem(128 * 1024);
+fn test_lpm_ipv6_and_dual_stack(page_size: usize) {
+    let mut map = map_test_mem(128 * 1024, page_size);
     let mut arena = map.arena();
     let mut trie = arena.carve_ip_trie::<u16>(64, 256).unwrap();
 
@@ -675,7 +675,7 @@ options ndots:3 timeout:2 attempts:4 rotate edns0 tcp
     check(empty.nameservers.len() == 1, 85);
 }
 
-fn test_fuzz_dns_and_guard_pages() {
+fn test_fuzz_dns_and_guard_pages(page_size: usize) {
     let mut rng = Rng::from_seed(Seed::from_u64(0xD15F_0022_1234_5678));
     let iters = if cfg!(miri) { 64 } else { 4_000 };
     let mut pkt = [0u8; 256];
@@ -708,18 +708,18 @@ fn test_fuzz_dns_and_guard_pages() {
         let _ = lookup_hosts(&pkt[..len], "example.com", &mut out);
     }
 
-    // Hardware PROT_NONE guard-page boundary test (native Linux).
+    // Hardware PROT_NONE guard-page boundary test.
     #[cfg(not(miri))]
     {
-        let mut cfg = MapConfig::for_page_size(4096);
+        let mut cfg = MapConfig::for_page_size(page_size);
         cfg.guard = GuardPolicy::Pages(1);
         cfg.huge_pages = HugePagePolicy::None;
-        let Ok(mut map) = MemoryMap::with_config(4096, cfg) else {
+        let Ok(mut map) = MemoryMap::with_config(page_size, cfg) else {
             carbyne_sys::exit(90);
         };
 
         let mut arena = map.arena();
-        let slice = arena.alloc_zeroed::<u8>(4096).unwrap();
+        let slice = arena.alloc_zeroed::<u8>(page_size).unwrap();
         let end = slice.len();
 
         for tail_len in 0..=64usize {
@@ -731,14 +731,17 @@ fn test_fuzz_dns_and_guard_pages() {
             let _ = lookup_hosts(&slice[start..end], "localhost", &mut out);
         }
     }
+    #[cfg(miri)]
+    let _ = page_size;
 }
 
-fn main(_args: carbyne_sys::ProcessArgs) -> i32 {
-    test_lpm_ipv4_differential_oracle();
-    test_lpm_ipv6_and_dual_stack();
+fn main(args: carbyne_sys::ProcessArgs) -> i32 {
+    let page_size = args.page_size();
+    test_lpm_ipv4_differential_oracle(page_size);
+    test_lpm_ipv6_and_dual_stack(page_size);
     test_dns_wire_roundtrip_and_hostile();
     test_hosts_and_resolv_parsers();
-    test_fuzz_dns_and_guard_pages();
+    test_fuzz_dns_and_guard_pages(page_size);
     let _ = carbyne_sys::write_stdout_all(b"net_suite ok\n");
     0
 }

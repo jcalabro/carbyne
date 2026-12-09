@@ -1131,12 +1131,20 @@ fn main(args: ProcessArgs) -> i32 {
         }
     }
 
+    #[cfg(target_os = "linux")]
     let detected_cpus = carbyne_sys::sys::topology::get_thread_affinity()
         .map_or(4, |mask| (mask.count() as usize).clamp(1, MAX_WORKERS));
-    let num_workers = threads_override
-        .unwrap_or(detected_cpus)
-        .min(iters.max(1))
-        .clamp(1, MAX_WORKERS);
+    #[cfg(not(target_os = "linux"))]
+    let detected_cpus = 1usize;
+    let num_workers = if cfg!(target_os = "linux") {
+        threads_override
+            .unwrap_or(detected_cpus)
+            .min(iters.max(1))
+            .clamp(1, MAX_WORKERS)
+    } else {
+        let _ = threads_override;
+        1
+    };
 
     let Ok(mut map) = MemoryMap::new(48 * 1024 * 1024, &args) else {
         let _ = write_stderr_all(b"tls_fuzz: mmap failed\n");
@@ -1178,16 +1186,8 @@ fn main(args: ProcessArgs) -> i32 {
         });
     }
 
-    if num_workers <= 1 {
-        run_worker_chunk(
-            0,
-            0,
-            iters,
-            seed,
-            &fixtures,
-            &mut workspaces.as_mut_slice()[0],
-        );
-    } else {
+    #[cfg(target_os = "linux")]
+    if num_workers > 1 {
         let mut stacks: InlineVec<carbyne_runtime::thread::ThreadStack, MAX_WORKERS> =
             InlineVec::new();
         for _ in 1..num_workers {
@@ -1231,6 +1231,28 @@ fn main(args: ProcessArgs) -> i32 {
                 h.join().unwrap();
             }
         });
+    } else {
+        run_worker_chunk(
+            0,
+            0,
+            iters,
+            seed,
+            &fixtures,
+            &mut workspaces.as_mut_slice()[0],
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = page_size;
+        run_worker_chunk(
+            0,
+            0,
+            iters,
+            seed,
+            &fixtures,
+            &mut workspaces.as_mut_slice()[0],
+        );
     }
 
     let mut line = [0u8; 128];

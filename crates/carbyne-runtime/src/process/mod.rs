@@ -13,17 +13,25 @@ use core::fmt;
 
 use crate::ShardCtx;
 use crate::signal::Signal;
+#[cfg(not(target_os = "linux"))]
+use carbyne_alloc::AllocError;
+#[cfg(target_os = "linux")]
 use carbyne_alloc::{AllocError, Arena};
 use carbyne_bytes::ByteBuf;
 use carbyne_io::{DirCap, FileCap, IoBuf, POLLIN, RawIoHandle, SendAllError};
+#[cfg(target_os = "linux")]
 use carbyne_path::DirFd;
-use carbyne_sys::sys::clone::{ChildExitStatus, SigSet};
+#[cfg(target_os = "linux")]
+use carbyne_sys::sys::clone::ChildExitStatus;
+use carbyne_sys::sys::clone::SigSet;
 use carbyne_sys::{Errno, Fd, ProcessArgs};
 use carbyne_time::Deadline;
 
+#[cfg(target_os = "linux")]
 const AT_EMPTY_PATH: u32 = 0x1000;
 const VIRT_STATUS_SIGNALED_BIT: u32 = 1 << 29;
 
+#[cfg(target_os = "linux")]
 type ChildStdioTriplet = (Option<Fd>, Option<Fd>, Option<Fd>);
 
 /// Encodes an [`ExitStatus`] into a non-negative 31-bit virtual `PollAdd` CQE result for `SimEngine`.
@@ -347,6 +355,7 @@ impl From<Errno> for SpawnError {
 }
 
 /// Explicit zero-heap child process configuration (`carbyne::process::ProcessCommand`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
 pub struct ProcessCommand<'a> {
     executable: ExecutableSpec<'a>,
@@ -896,6 +905,8 @@ impl ChildProcess {
 
                 let _ = ctx.poll_ready(self.pidfd, POLLIN, deadline).await?;
             },
+            #[cfg(not(target_os = "linux"))]
+            RawIoHandle::OsFd(_) => Err(Errno::ENOSYS),
             RawIoHandle::Virtual { .. } => {
                 let packed = ctx.poll_ready(self.pidfd, POLLIN, deadline).await?;
                 let status = decode_virtual_exit_status(packed);
@@ -919,6 +930,7 @@ impl ChildProcess {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn stage_cstr_in<'s>(
     scratch: &mut Arena<'s>,
     raw: &[u8],
@@ -931,6 +943,7 @@ fn stage_cstr_in<'s>(
     core::ffi::CStr::from_bytes_with_nul(buf).map_err(|_| SpawnError::InteriorNul)
 }
 
+#[cfg(target_os = "linux")]
 fn stage_cstr_table_in<'s>(
     scratch: &mut Arena<'s>,
     items: &[&[u8]],

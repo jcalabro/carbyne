@@ -124,30 +124,42 @@ echo "GUEST_INFO kernel=$UNAME_R cpu=$CPU_MODEL"
 [ "$(/opt/carbyne/cli_suite)" = "cli_suite ok" ]
 [ "$(/opt/carbyne/net_suite)" = "net_suite ok" ]
 [ "$(/opt/carbyne/dns_suite)" = "dns_suite ok" ]
+[ "$(/opt/carbyne/dns_os_suite)" = "dns_os_suite ok" ]
 [ "$(/opt/carbyne/tls_suite)" = "tls_suite ok" ]
+[ "$(/opt/carbyne/tls_os_suite)" = "tls_os_suite ok" ]
 [ "$(/opt/carbyne/http_suite)" = "http_suite ok" ]
+[ "$(/opt/carbyne/http_os_suite)" = "http_os_suite ok" ]
 [ "$(/opt/carbyne/storage_suite)" = "storage_suite ok" ]
+[ "$(/opt/carbyne/storage_os_suite)" = "storage_os_suite ok" ]
 [ "$(/opt/carbyne/storage_dst_suite)" = "storage_dst_suite ok" ]
+[ "$(/opt/carbyne/storage_dst_os_suite)" = "storage_dst_os_suite ok" ]
 [ "$(/opt/carbyne/determinism_suite)" = "determinism_suite ok" ]
 [ "$(/opt/carbyne/domain_suite)" = "domain_suite ok" ]
 [ "$(/opt/carbyne/io_suite)" = "io_suite ok" ]
 [ "$(/opt/carbyne/rt_executor_suite)" = "rt_executor_suite ok" ]
 [ "$(/opt/carbyne/sim_suite)" = "sim_suite ok" ]
 [ "$(/opt/carbyne/sim_nemesis_gauntlet)" = "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]
+[ "$(/opt/carbyne/golden_digests --quick-vm)" = "golden_digests ok" ]
 [ "$(/opt/carbyne/rt_conformance_suite)" = "rt_conformance_suite ok (76/76 scenarios)" ]
+[ "$(/opt/carbyne/rt_conformance_os_suite)" = "rt_conformance_os_suite ok (76/76 scenarios)" ]
+[ "$(/opt/carbyne/smp_suite)" = "smp_suite ok" ]
+[ "$(/opt/carbyne/process_signal_cli_suite)" = "process_signal_cli_suite ok" ]
 CMDLINE="$(cat /proc/cmdline)"
 case " $CMDLINE " in
     *" carbyne_full_uring=1 "*)
         [ "$(/opt/carbyne/uring_torture_suite)" = "uring_torture_suite ok" ]
-        [ "$(/opt/carbyne/smp_suite)" = "smp_suite ok" ]
-        [ "$(/opt/carbyne/process_signal_cli_suite)" = "process_signal_cli_suite ok" ]
+        [ "$(/opt/carbyne/smp_linux_suite)" = "smp_linux_suite ok" ]
+        [ "$(/opt/carbyne/process_signal_cli_os_suite)" = "process_signal_cli_os_suite ok" ]
         [ "$(/opt/carbyne/e2e_flagship_suite)" = "e2e_flagship_suite ok" ]
+        [ "$(/opt/carbyne/e2e_flagship_os_suite)" = "e2e_flagship_os_suite ok" ]
         ;;
     *)
         [ "$(/opt/carbyne/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
-        [ "$(/opt/carbyne/smp_suite --quick-vm)" = "smp_suite ok" ]
-        [ "$(/opt/carbyne/process_signal_cli_suite --quick-vm)" = "process_signal_cli_suite ok" ]
+        [ "$(/opt/carbyne/smp_linux_suite --quick-vm)" = "smp_linux_suite ok" ]
+        OUT="$(/opt/carbyne/process_signal_cli_os_suite --quick-vm)"
+        [ "$OUT" = "process_signal_cli_os_suite ok" ]
         [ "$(/opt/carbyne/e2e_flagship_suite --quick-vm)" = "e2e_flagship_suite ok" ]
+        [ "$(/opt/carbyne/e2e_flagship_os_suite --quick-vm)" = "e2e_flagship_os_suite ok" ]
         ;;
 esac
 [ "$(/opt/carbyne/probe_debug)" = "entrypoint_abi_probe ok" ]
@@ -174,11 +186,11 @@ OUT="$(
 [ "$OUT" = "entrypoint_abi_probe ok" ]
 [ "$(setuidgid 1000:1000 /opt/carbyne/kernel_edge_runner)" = "kernel_edge_runner ok" ]
 [ "$(setuidgid 1000:1000 /opt/carbyne/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
-[ "$(setuidgid 1000:1000 /opt/carbyne/smp_suite --quick-vm)" = "smp_suite ok" ]
-OUT="$(setuidgid 1000:1000 /opt/carbyne/process_signal_cli_suite --quick-vm)"
-[ "$OUT" = "process_signal_cli_suite ok" ]
-OUT="$(setuidgid 1000:1000 /opt/carbyne/e2e_flagship_suite --quick-vm)"
-[ "$OUT" = "e2e_flagship_suite ok" ]
+[ "$(setuidgid 1000:1000 /opt/carbyne/smp_linux_suite --quick-vm)" = "smp_linux_suite ok" ]
+OUT="$(setuidgid 1000:1000 /opt/carbyne/process_signal_cli_os_suite --quick-vm)"
+[ "$OUT" = "process_signal_cli_os_suite ok" ]
+OUT="$(setuidgid 1000:1000 /opt/carbyne/e2e_flagship_os_suite --quick-vm)"
+[ "$OUT" = "e2e_flagship_os_suite ok" ]
 
 case " $CMDLINE " in
     *" carbyne_expect_la57=1 "*)
@@ -241,21 +253,31 @@ echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
 [[ "$(/opt/carbyne/cli_suite)" == "cli_suite ok" ]]
 [[ "$(/opt/carbyne/net_suite)" == "net_suite ok" ]]
 [[ "$(/opt/carbyne/dns_suite)" == "dns_suite ok" ]]
+[[ "$(/opt/carbyne/dns_os_suite)" == "dns_os_suite ok" ]]
 [[ "$(/opt/carbyne/tls_suite)" == "tls_suite ok" ]]
+[[ "$(/opt/carbyne/tls_os_suite)" == "tls_os_suite ok" ]]
 [[ "$(/opt/carbyne/http_suite)" == "http_suite ok" ]]
+[[ "$(/opt/carbyne/http_os_suite)" == "http_os_suite ok" ]]
 [[ "$(/opt/carbyne/storage_suite)" == "storage_suite ok" ]]
+[[ "$(/opt/carbyne/storage_os_suite)" == "storage_os_suite ok" ]]
 [[ "$(/opt/carbyne/storage_dst_suite)" == "storage_dst_suite ok" ]]
+[[ "$(/opt/carbyne/storage_dst_os_suite)" == "storage_dst_os_suite ok" ]]
 [[ "$(/opt/carbyne/determinism_suite)" == "determinism_suite ok" ]]
 [[ "$(/opt/carbyne/domain_suite)" == "domain_suite ok" ]]
 [[ "$(/opt/carbyne/io_suite)" == "io_suite ok" ]]
 [[ "$(/opt/carbyne/rt_executor_suite)" == "rt_executor_suite ok" ]]
 [[ "$(/opt/carbyne/sim_suite)" == "sim_suite ok" ]]
 [[ "$(/opt/carbyne/sim_nemesis_gauntlet)" == "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]]
+[[ "$(/opt/carbyne/golden_digests --quick-vm)" == "golden_digests ok" ]]
 [[ "$(/opt/carbyne/rt_conformance_suite)" == "rt_conformance_suite ok (76/76 scenarios)" ]]
+[[ "$(/opt/carbyne/rt_conformance_os_suite)" == "rt_conformance_os_suite ok (76/76 scenarios)" ]]
 [[ "$(/opt/carbyne/uring_torture_suite --quick-vm)" == "uring_torture_suite ok" ]]
-[[ "$(/opt/carbyne/smp_suite --quick-vm)" == "smp_suite ok" ]]
-[[ "$(/opt/carbyne/process_signal_cli_suite --quick-vm)" == "process_signal_cli_suite ok" ]]
+[[ "$(/opt/carbyne/smp_suite)" == "smp_suite ok" ]]
+[[ "$(/opt/carbyne/smp_linux_suite --quick-vm)" == "smp_linux_suite ok" ]]
+[[ "$(/opt/carbyne/process_signal_cli_suite)" == "process_signal_cli_suite ok" ]]
+[[ "$(/opt/carbyne/process_signal_cli_os_suite --quick-vm)" == "process_signal_cli_os_suite ok" ]]
 [[ "$(/opt/carbyne/e2e_flagship_suite --quick-vm)" == "e2e_flagship_suite ok" ]]
+[[ "$(/opt/carbyne/e2e_flagship_os_suite --quick-vm)" == "e2e_flagship_os_suite ok" ]]
 OUT="$(
     CARBYNE_EXPECT_ENV=gnu_glibc CARBYNE_PROBE_VAR=gnu_glibc CARBYNE_REQUIRE_ARG=gnu_arg \\
         /opt/carbyne/probe_release --expect-arg gnu_arg
@@ -303,21 +325,31 @@ echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 [ "$(/opt/carbyne/cli_suite)" = "cli_suite ok" ]
 [ "$(/opt/carbyne/net_suite)" = "net_suite ok" ]
 [ "$(/opt/carbyne/dns_suite)" = "dns_suite ok" ]
+[ "$(/opt/carbyne/dns_os_suite)" = "dns_os_suite ok" ]
 [ "$(/opt/carbyne/tls_suite)" = "tls_suite ok" ]
+[ "$(/opt/carbyne/tls_os_suite)" = "tls_os_suite ok" ]
 [ "$(/opt/carbyne/http_suite)" = "http_suite ok" ]
+[ "$(/opt/carbyne/http_os_suite)" = "http_os_suite ok" ]
 [ "$(/opt/carbyne/storage_suite)" = "storage_suite ok" ]
+[ "$(/opt/carbyne/storage_os_suite)" = "storage_os_suite ok" ]
 [ "$(/opt/carbyne/storage_dst_suite)" = "storage_dst_suite ok" ]
+[ "$(/opt/carbyne/storage_dst_os_suite)" = "storage_dst_os_suite ok" ]
 [ "$(/opt/carbyne/determinism_suite)" = "determinism_suite ok" ]
 [ "$(/opt/carbyne/domain_suite)" = "domain_suite ok" ]
 [ "$(/opt/carbyne/io_suite)" = "io_suite ok" ]
 [ "$(/opt/carbyne/rt_executor_suite)" = "rt_executor_suite ok" ]
 [ "$(/opt/carbyne/sim_suite)" = "sim_suite ok" ]
 [ "$(/opt/carbyne/sim_nemesis_gauntlet)" = "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]
+[ "$(/opt/carbyne/golden_digests --quick-vm)" = "golden_digests ok" ]
 [ "$(/opt/carbyne/rt_conformance_suite)" = "rt_conformance_suite ok (76/76 scenarios)" ]
+[ "$(/opt/carbyne/rt_conformance_os_suite)" = "rt_conformance_os_suite ok (76/76 scenarios)" ]
 [ "$(/opt/carbyne/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
-[ "$(/opt/carbyne/smp_suite --quick-vm)" = "smp_suite ok" ]
-[ "$(/opt/carbyne/process_signal_cli_suite --quick-vm)" = "process_signal_cli_suite ok" ]
+[ "$(/opt/carbyne/smp_suite)" = "smp_suite ok" ]
+[ "$(/opt/carbyne/smp_linux_suite --quick-vm)" = "smp_linux_suite ok" ]
+[ "$(/opt/carbyne/process_signal_cli_suite)" = "process_signal_cli_suite ok" ]
+[ "$(/opt/carbyne/process_signal_cli_os_suite --quick-vm)" = "process_signal_cli_os_suite ok" ]
 [ "$(/opt/carbyne/e2e_flagship_suite --quick-vm)" = "e2e_flagship_suite ok" ]
+[ "$(/opt/carbyne/e2e_flagship_os_suite --quick-vm)" = "e2e_flagship_os_suite ok" ]
 OUT="$(
     CARBYNE_EXPECT_ENV=arm_vm CARBYNE_PROBE_VAR=arm_vm CARBYNE_REQUIRE_ARG=arm_vm_arg \\
         /opt/carbyne/probe_release --expect-arg arm_vm_arg
@@ -891,21 +923,31 @@ def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -
         "cli_suite",
         "net_suite",
         "dns_suite",
+        "dns_os_suite",
         "tls_suite",
+        "tls_os_suite",
         "http_suite",
+        "http_os_suite",
         "storage_suite",
+        "storage_os_suite",
         "storage_dst_suite",
+        "storage_dst_os_suite",
         "determinism_suite",
         "domain_suite",
         "io_suite",
         "rt_executor_suite",
         "sim_suite",
         "sim_nemesis_gauntlet",
+        "golden_digests",
         "uring_torture_suite",
         "rt_conformance_suite",
+        "rt_conformance_os_suite",
         "smp_suite",
+        "smp_linux_suite",
         "process_signal_cli_suite",
+        "process_signal_cli_os_suite",
         "e2e_flagship_suite",
+        "e2e_flagship_os_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_x86, suite, context="x86_64 release"),
@@ -994,21 +1036,31 @@ def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) ->
         "cli_suite",
         "net_suite",
         "dns_suite",
+        "dns_os_suite",
         "tls_suite",
+        "tls_os_suite",
         "http_suite",
+        "http_os_suite",
         "storage_suite",
+        "storage_os_suite",
         "storage_dst_suite",
+        "storage_dst_os_suite",
         "determinism_suite",
         "domain_suite",
         "io_suite",
         "rt_executor_suite",
         "sim_suite",
         "sim_nemesis_gauntlet",
+        "golden_digests",
         "uring_torture_suite",
         "rt_conformance_suite",
+        "rt_conformance_os_suite",
         "smp_suite",
+        "smp_linux_suite",
         "process_signal_cli_suite",
+        "process_signal_cli_os_suite",
         "e2e_flagship_suite",
+        "e2e_flagship_os_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_x86, suite, context="x86_64 release"),
@@ -1062,21 +1114,31 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
         "cli_suite",
         "net_suite",
         "dns_suite",
+        "dns_os_suite",
         "tls_suite",
+        "tls_os_suite",
         "http_suite",
+        "http_os_suite",
         "storage_suite",
+        "storage_os_suite",
         "storage_dst_suite",
+        "storage_dst_os_suite",
         "determinism_suite",
         "domain_suite",
         "io_suite",
         "rt_executor_suite",
         "sim_suite",
         "sim_nemesis_gauntlet",
+        "golden_digests",
         "uring_torture_suite",
         "rt_conformance_suite",
+        "rt_conformance_os_suite",
         "smp_suite",
+        "smp_linux_suite",
         "process_signal_cli_suite",
+        "process_signal_cli_os_suite",
         "e2e_flagship_suite",
+        "e2e_flagship_os_suite",
     ):
         _copy_executable(
             require_binary(bins.rel_arm64, suite, context="aarch64 release"),
@@ -1247,44 +1309,54 @@ def _run_user_arm64_check(
             "uring_torture_suite ok",
         ),
         (
-            require_binary(bins.rel_arm64, "rt_conformance_suite", context="aarch64 release"),
-            "rt_conformance_suite ok (76/76 scenarios)",
+            require_binary(bins.rel_arm64, "rt_conformance_os_suite", context="aarch64 release"),
+            "rt_conformance_os_suite ok (76/76 scenarios)",
         ),
         (
-            require_binary(bins.rel_arm64, "smp_suite", context="aarch64 release"),
-            "smp_suite ok",
+            require_binary(bins.rel_arm64, "smp_linux_suite", context="aarch64 release"),
+            "smp_linux_suite ok",
         ),
         (
-            require_binary(bins.rel_arm64, "process_signal_cli_suite", context="aarch64 release"),
-            "process_signal_cli_suite ok",
+            require_binary(
+                bins.rel_arm64, "process_signal_cli_os_suite", context="aarch64 release"
+            ),
+            "process_signal_cli_os_suite ok",
         ),
         (
             require_binary(bins.rel_arm64, "e2e_flagship_suite", context="aarch64 release"),
             "e2e_flagship_suite ok",
         ),
         (
+            require_binary(bins.rel_arm64, "e2e_flagship_os_suite", context="aarch64 release"),
+            "e2e_flagship_os_suite ok",
+        ),
+        (
             require_binary(bins.rel_arm64, "io_suite", context="aarch64 release"),
             "io_suite ok",
         ),
         (
-            require_binary(bins.rel_arm64, "dns_suite", context="aarch64 release"),
-            "dns_suite ok",
+            require_binary(bins.rel_arm64, "dns_os_suite", context="aarch64 release"),
+            "dns_os_suite ok",
         ),
         (
-            require_binary(bins.rel_arm64, "tls_suite", context="aarch64 release"),
-            "tls_suite ok",
+            require_binary(bins.rel_arm64, "tls_os_suite", context="aarch64 release"),
+            "tls_os_suite ok",
         ),
         (
-            require_binary(bins.rel_arm64, "http_suite", context="aarch64 release"),
-            "http_suite ok",
+            require_binary(bins.rel_arm64, "http_os_suite", context="aarch64 release"),
+            "http_os_suite ok",
         ),
         (
-            require_binary(bins.rel_arm64, "storage_suite", context="aarch64 release"),
-            "storage_suite ok",
+            require_binary(bins.rel_arm64, "storage_os_suite", context="aarch64 release"),
+            "storage_os_suite ok",
         ),
         (
-            require_binary(bins.rel_arm64, "storage_dst_suite", context="aarch64 release"),
-            "storage_dst_suite ok",
+            require_binary(bins.rel_arm64, "storage_dst_os_suite", context="aarch64 release"),
+            "storage_dst_os_suite ok",
+        ),
+        (
+            require_binary(bins.rel_arm64, "golden_digests", context="aarch64 release"),
+            "golden_digests ok",
         ),
     )
 
@@ -1310,11 +1382,22 @@ def _run_user_arm64_check(
                 "debug_suite",
                 "cli_suite",
                 "net_suite",
+                "dns_suite",
+                "tls_suite",
+                "http_suite",
+                "storage_suite",
+                "storage_dst_suite",
                 "determinism_suite",
                 "domain_suite",
                 "rt_executor_suite",
+                "smp_suite",
+                "process_signal_cli_suite",
                 "sim_suite",
             )
+        ),
+        (
+            require_binary(bins.rel_arm64, "rt_conformance_suite", context="aarch64 release"),
+            "rt_conformance_suite ok (76/76 scenarios)",
         ),
         (
             require_binary(bins.rel_arm64, "sim_nemesis_gauntlet", context="aarch64 release"),

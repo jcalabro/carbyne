@@ -31,6 +31,7 @@ pub mod ipc;
 pub mod net;
 #[cfg(feature = "workloads")]
 pub mod net_swarm;
+mod platform;
 pub mod shrink;
 pub mod smp;
 pub mod storage;

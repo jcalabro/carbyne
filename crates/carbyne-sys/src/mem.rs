@@ -114,7 +114,7 @@ pub fn fill_uninit(dst: &mut [MaybeUninit<u8>], c: i32) -> &mut [u8] {
 /// constant-time mask derivations without spilling `v` to stack memory.
 #[must_use]
 #[inline]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, clippy::missing_const_for_fn)]
 pub fn value_barrier_u64(mut v: u64) -> u64 {
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
     // SAFETY: Empty inline assembly touches only the register holding `v`.
@@ -215,6 +215,7 @@ unsafe fn zeroize_raw(dst: *mut u8, len: usize) {
         }
 
         while i + 8 <= len {
+            #[allow(clippy::cast_ptr_alignment)]
             // SAFETY: `i + 8 <= len` and `dst.add(i)` is 8-byte aligned.
             let slot = unsafe { dst.add(i) }.cast::<u64>();
             // SAFETY: `slot` is valid and aligned for an 8-byte volatile write (never reads uninit bytes).
@@ -1127,7 +1128,7 @@ unsafe fn copy_nonoverlapping_x86(dst: *mut u8, src: *const u8, n: usize) {
 ///
 /// `src` and `dst` must be valid for reads/writes of `n` bytes respectively and must not overlap.
 #[doc(hidden)]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, clippy::missing_const_for_fn)]
 pub unsafe fn copy_nonoverlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     if n == 0 {
         return dst;
@@ -1178,8 +1179,8 @@ pub unsafe fn copy_nonoverlapping_bytes(dst: *mut u8, src: *const u8, n: usize) 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", miri)))]
     {
         let mut i = 0usize;
-        let s = src.cast::<core::mem::MaybeUninit<u8>>();
-        let d = dst.cast::<core::mem::MaybeUninit<u8>>();
+        let s = src.cast::<MaybeUninit<u8>>();
+        let d = dst.cast::<MaybeUninit<u8>>();
 
         while i < n {
             // SAFETY: `i < n` within `s`.
@@ -1193,6 +1194,7 @@ pub unsafe fn copy_nonoverlapping_bytes(dst: *mut u8, src: *const u8, n: usize) 
                 ptr::write(dp, val);
             }
 
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             // SAFETY: Prevents lowering to recursive `memcpy`.
             unsafe {
                 core::arch::asm!("", options(nomem, nostack, preserves_flags));
@@ -1426,8 +1428,8 @@ unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", miri)))]
     {
-        let s = src.cast::<core::mem::MaybeUninit<u8>>();
-        let d = dst.cast::<core::mem::MaybeUninit<u8>>();
+        let s = src.cast::<MaybeUninit<u8>>();
+        let d = dst.cast::<MaybeUninit<u8>>();
 
         if dst.addr() > src.addr() && dst.addr() - src.addr() < n {
             let mut i = n;
@@ -1444,6 +1446,7 @@ unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut
                     ptr::write(dp, val);
                 }
 
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 // SAFETY: Prevents lowering to recursive `memmove`.
                 unsafe {
                     core::arch::asm!("", options(nomem, nostack, preserves_flags));
@@ -1463,6 +1466,7 @@ unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut
                     ptr::write(dp, val);
                 }
 
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 // SAFETY: Prevents lowering to recursive `memmove`.
                 unsafe {
                     core::arch::asm!("", options(nomem, nostack, preserves_flags));
@@ -1750,6 +1754,7 @@ pub unsafe fn fill_bytes(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
                 ptr::write(dp, byte);
             }
 
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             // SAFETY: Prevents lowering to recursive `memset`.
             unsafe {
                 core::arch::asm!("", options(nomem, nostack, preserves_flags));
@@ -2065,7 +2070,7 @@ fn compare_ge16_portable(s1: &[u8], s2: &[u8]) -> i32 {
             return diff_u128(a, b);
         }
 
-        #[cfg(not(miri))]
+        #[cfg(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
         // SAFETY: Prevents lowering to recursive `memcmp`/`bcmp`.
         #[allow(unsafe_code)]
         unsafe {
@@ -2292,7 +2297,7 @@ unsafe fn c_string_len_aarch64(s: *const u8) -> usize {
 ///
 /// `s` must point to a valid NUL-terminated byte sequence within a single allocated object.
 #[doc(hidden)]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, clippy::missing_const_for_fn)]
 pub unsafe fn c_string_len(s: *const u8) -> usize {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     // SAFETY: Caller upholds valid NUL-terminated string `s`.
@@ -2323,7 +2328,7 @@ pub unsafe fn c_string_len(s: *const u8) -> usize {
                 return len;
             }
 
-            #[cfg(not(miri))]
+            #[cfg(all(not(miri), any(target_arch = "x86_64", target_arch = "aarch64")))]
             // SAFETY: Loop-idiom barrier prevents lowering into recursive `strlen`.
             unsafe {
                 core::arch::asm!("", options(nomem, nostack, preserves_flags));

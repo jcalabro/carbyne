@@ -195,7 +195,7 @@ pub fn keccak_f1600_x4_with_features(states: &mut [[u64; 25]; 4], features: CpuF
 /// Hardware `AVX2` 4-way parallel `Keccak-f[1600]` permutation (4 independent lanes in `__m256i`).
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -211,7 +211,7 @@ unsafe fn __carbyne_isa_avx2_keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
     };
 
     #[target_feature(enable = "avx2")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn rotl64(v: __m256i, n: u32) -> __m256i {
         let l = match n {
@@ -452,7 +452,7 @@ macro_rules! arm_sha3_keccak_24rounds {
 /// Hardware `ARMv8.2-SHA3` (`FEAT_SHA3`) single-state `Keccak-f[1600]` permutation.
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon,sha3")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code, clippy::indexing_slicing, clippy::too_many_lines)]
 unsafe fn __carbyne_isa_arm_sha3_keccak_f1600(state: &mut [u64; 25]) {
@@ -474,7 +474,7 @@ unsafe fn __carbyne_isa_arm_sha3_keccak_f1600(state: &mut [u64; 25]) {
 /// Hardware `ARMv8.2-SHA3` (`FEAT_SHA3`) 4-state `Keccak-f[1600]` permutation (two 2-way passes).
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon,sha3")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code, clippy::indexing_slicing, clippy::too_many_lines)]
 unsafe fn __carbyne_isa_arm_sha3_keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
@@ -503,7 +503,7 @@ unsafe fn __carbyne_isa_arm_sha3_keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
 /// `FEAT_SHA3` is absent on Armv8.0/8.1 cores).
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code, clippy::indexing_slicing, clippy::too_many_lines)]
 unsafe fn __carbyne_isa_arm_neon_keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
@@ -513,7 +513,7 @@ unsafe fn __carbyne_isa_arm_neon_keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
     };
 
     #[target_feature(enable = "neon")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn rol64<const N: i32, const R: i32>(v: uint64x2_t) -> uint64x2_t {
         vsliq_n_u64::<N>(vshrq_n_u64::<R>(v), v)

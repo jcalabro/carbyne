@@ -17,8 +17,9 @@ use x86_64 as arch;
 #[cfg(not(miri))]
 use arch::Arg;
 use core::ffi::CStr;
-use core::marker::PhantomData;
 use core::ptr::NonNull;
+
+use crate::process::CStrPtr;
 
 use super::{Errno, Fd, PageFaults};
 
@@ -1415,38 +1416,6 @@ pub(crate) fn reap_pid_blocking(pid: u32) {
     #[cfg(miri)]
     {
         let _ = pid;
-    }
-}
-
-/// ABI-compatible pointer to a NUL-terminated C string valid for `'a` (or `NULL` terminator).
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug)]
-pub struct CStrPtr<'a> {
-    ptr: *const u8,
-    _borrow: PhantomData<&'a CStr>,
-}
-
-impl<'a> CStrPtr<'a> {
-    /// NULL sentinel used to terminate `argv` and `envp` pointer tables.
-    pub const NULL: Self = Self {
-        ptr: core::ptr::null(),
-        _borrow: PhantomData,
-    };
-
-    /// Wraps a borrowed NUL-terminated [`CStr`] as a raw ABI pointer.
-    #[must_use]
-    #[inline]
-    pub const fn from_cstr(s: &'a CStr) -> Self {
-        Self {
-            ptr: s.as_ptr().cast::<u8>(),
-            _borrow: PhantomData,
-        }
-    }
-
-    #[must_use]
-    #[inline]
-    pub const fn is_null(self) -> bool {
-        self.ptr.is_null()
     }
 }
 

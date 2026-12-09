@@ -325,7 +325,7 @@ fn shift_128(v: u32) -> u32 {
 /// Hardware SSE4.2 CRC-32C kernel (3-way interleaved 4096-byte blocks + 8B/1B tail).
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code)]
 fn __carbyne_isa_sse42_crc32c(init: u32, data: &[u8]) -> u32 {
@@ -420,7 +420,7 @@ fn __carbyne_isa_sse42_crc32c(init: u32, data: &[u8]) -> u32 {
 /// Hardware `ARMv8` CRC32C kernel.
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "crc")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code)]
 fn __carbyne_isa_arm_crc32c(init: u32, data: &[u8]) -> u32 {

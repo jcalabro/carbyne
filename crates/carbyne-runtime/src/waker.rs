@@ -219,6 +219,7 @@ const fn pack_waker_word(reg_idx: u16, epoch: u32, slot_idx: u16, gen_odd_or_zer
 
 #[cfg(target_pointer_width = "32")]
 #[inline]
+#[allow(clippy::cast_possible_truncation)]
 const fn unpack_waker_word(word: usize) -> (usize, u32, usize, u16) {
     let reg_idx = word & 0x3F;
     let slot_idx = (word >> 6) & 0xFFF;

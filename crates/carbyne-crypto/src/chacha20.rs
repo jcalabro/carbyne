@@ -263,7 +263,7 @@ pub fn chacha20_xor_in_place_with_features(
 /// Hardware `AVX-512F` 16-block parallel `ChaCha20` XOR kernel (`1024` bytes per iteration).
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -285,7 +285,7 @@ unsafe fn __carbyne_isa_avx512_chacha20_xor16(
     };
 
     #[target_feature(enable = "avx512f")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn transpose4_in128(
         r0: __m512i,
@@ -422,7 +422,7 @@ unsafe fn __carbyne_isa_avx512_chacha20_xor16(
 /// Hardware `AVX2` 8-block parallel `ChaCha20` XOR kernel (`512` bytes per iteration).
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -444,28 +444,28 @@ unsafe fn __carbyne_isa_avx2_chacha20_xor8(
     };
 
     #[target_feature(enable = "avx2")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn rotl16(v: __m256i, shuf16: __m256i) -> __m256i {
         _mm256_shuffle_epi8(v, shuf16)
     }
 
     #[target_feature(enable = "avx2")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn rotl8(v: __m256i, shuf8: __m256i) -> __m256i {
         _mm256_shuffle_epi8(v, shuf8)
     }
 
     #[target_feature(enable = "avx2")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn rotl12(v: __m256i) -> __m256i {
         _mm256_or_si256(_mm256_slli_epi32::<12>(v), _mm256_srli_epi32::<20>(v))
     }
 
     #[target_feature(enable = "avx2")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn rotl7(v: __m256i) -> __m256i {
         _mm256_or_si256(_mm256_slli_epi32::<7>(v), _mm256_srli_epi32::<25>(v))
@@ -612,7 +612,7 @@ unsafe fn __carbyne_isa_avx2_chacha20_xor8(
 /// Hardware `ARMv8 NEON` 4-block parallel `ChaCha20` XOR kernel (`256` bytes per iteration).
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code, clippy::indexing_slicing, clippy::too_many_lines)]
 unsafe fn __carbyne_isa_neon_chacha20_xor4(
@@ -628,28 +628,28 @@ unsafe fn __carbyne_isa_neon_chacha20_xor4(
     };
 
     #[target_feature(enable = "neon")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn rotl16(v: uint32x4_t) -> uint32x4_t {
         vorrq_u32(vshlq_n_u32::<16>(v), vshrq_n_u32::<16>(v))
     }
 
     #[target_feature(enable = "neon")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn rotl12(v: uint32x4_t) -> uint32x4_t {
         vorrq_u32(vshlq_n_u32::<12>(v), vshrq_n_u32::<20>(v))
     }
 
     #[target_feature(enable = "neon")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn rotl8(v: uint32x4_t) -> uint32x4_t {
         vorrq_u32(vshlq_n_u32::<8>(v), vshrq_n_u32::<24>(v))
     }
 
     #[target_feature(enable = "neon")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn rotl7(v: uint32x4_t) -> uint32x4_t {
         vorrq_u32(vshlq_n_u32::<7>(v), vshrq_n_u32::<25>(v))

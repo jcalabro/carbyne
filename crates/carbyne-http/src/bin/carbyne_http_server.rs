@@ -19,904 +19,913 @@
 #![no_std]
 #![no_main]
 
-use core::ffi::CStr;
-use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+mod linux_only {
+    use core::ffi::CStr;
+    use core::mem::MaybeUninit;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use carbyne_alloc::MemoryMap;
-use carbyne_bytes::{ByteBuf, InlineStr};
-use carbyne_cli::{ArgParser, CliItem, FlagSpec, format_error, format_help, parse_u16, parse_utf8};
-use carbyne_collections::InlineVec;
-use carbyne_crypto::Ed25519SigningKey;
-use carbyne_encoding::base64;
-use carbyne_encoding::json::JsonWriter;
-use carbyne_http::{
-    HttpServer, HttpTransport, RadixRouter, Request, ResponseBuilder, RouteParams, ServerConfig,
-    StatusCode, WellKnownHeader, WsCloseCode, WsLimits, WsMessageKind,
-};
-use carbyne_io::{IoPoolConfig, bind_tcp_listener, tcp_peer_addr};
-use carbyne_net::{IpAddr, IpNet, IpPrefixTrie, Ipv4Addr, SocketAddr, SocketAddrV4};
-use carbyne_rand::{Rng, Seed};
-use carbyne_runtime::ops::{Counter, OpenMetricsWriter};
-use carbyne_runtime::signal::{Signal, SignalCap, SignalSet};
-use carbyne_runtime::{InlineSlabConfig, ShardedConfig, ShardedRuntime};
-use carbyne_sys::sys::{close_fd, getrandom_fill, openat2_raw, read_fd, write_all};
-use carbyne_sys::{Errno, ProcessArgs};
-use carbyne_time::{Clock, Duration, OsClock, UnixTimestamp};
-use carbyne_tls::{
-    ArenaTlsExt, CertBuilderParams, ServerConfig as TlsServerConfig, TlsIdentity, TlsSigningKey,
-    TlsStream, build_cert_der, parse_cert_chain_pem_in, parse_private_key_pem,
-};
-
-carbyne_sys::entry!(main);
-
-static SHUTDOWN: AtomicBool = AtomicBool::new(false);
-static HTTP_REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
-static CIDR_DENIED_TOTAL: AtomicU64 = AtomicU64::new(0);
-
-const AT_FDCWD: i32 = -100;
-const O_RDONLY: u64 = 0;
-const O_WRONLY_CREAT_TRUNC: u64 = 1 | 0o100 | 0o1000;
-
-const FLAG_PORT: u16 = 1;
-const FLAG_SHARDS: u16 = 2;
-const FLAG_TLS: u16 = 3;
-const FLAG_CA_OUT: u16 = 4;
-const FLAG_ALLOW_CIDR: u16 = 5;
-const FLAG_HELP: u16 = 6;
-const FLAG_CERT: u16 = 7;
-const FLAG_KEY: u16 = 8;
-const FLAG_WS: u16 = 9;
-
-const FLAGS: &[FlagSpec] = &[
-    FlagSpec::option(
-        FLAG_PORT,
-        Some(b'p'),
-        "port",
-        "PORT",
-        "TCP listen port (0 for ephemeral, default 8080)",
-    ),
-    FlagSpec::option(
-        FLAG_SHARDS,
-        Some(b's'),
-        "shards",
-        "N",
-        "Number of worker shards (default 4)",
-    ),
-    FlagSpec::switch(
-        FLAG_TLS,
-        None,
-        "tls",
-        "Enable PQ-first TLS 1.3 (X25519MLKEM768) + ALPN h2/http/1.1",
-    ),
-    FlagSpec::option(
-        FLAG_CERT,
-        None,
-        "cert",
-        "PEM",
-        "Load server certificate chain PEM (repeatable with matching --key)",
-    ),
-    FlagSpec::option(
-        FLAG_KEY,
-        None,
-        "key",
-        "PEM",
-        "Load PKCS#8/SEC1 private key PEM (repeatable: ML-DSA, Ed25519, ECDSA-P256/P384)",
-    ),
-    FlagSpec::option(
-        FLAG_CA_OUT,
-        None,
-        "ca-out",
-        "PATH",
-        "Write generated ephemeral root CA PEM to PATH (with --tls)",
-    ),
-    FlagSpec::switch(
-        FLAG_WS,
-        None,
-        "ws",
-        "Serve RFC 6455 WebSocket echo (ws://, or PQ wss:// with --tls)",
-    ),
-    FlagSpec::option(
-        FLAG_ALLOW_CIDR,
-        None,
-        "allow-cidr",
-        "CIDR",
-        "Restrict X-Forwarded-For/client IP via carbyne-net IpPrefixTrie",
-    ),
-    FlagSpec::switch(FLAG_HELP, Some(b'h'), "help", "Print usage and exit"),
-];
-
-#[derive(Clone, Copy)]
-enum Route {
-    Root,
-    Health,
-    Metrics,
-    Json,
-    User,
-    Echo,
-}
-
-fn build_router() -> RadixRouter<Route, 16> {
-    let mut r = RadixRouter::new();
-    let _ = r.get("/", Route::Root);
-    let _ = r.get("/health", Route::Health);
-    let _ = r.get("/metrics", Route::Metrics);
-    let _ = r.get("/json", Route::Json);
-    let _ = r.get("/users/:id", Route::User);
-    let _ = r.post("/echo", Route::Echo);
-    r
-}
-
-fn handle_route(
-    route: Route,
-    params: &RouteParams<'_>,
-    req: &Request<'_>,
-    res: &mut ResponseBuilder<'_>,
-) {
-    let total = HTTP_REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
-    match route {
-        Route::Root => res.text(StatusCode::OK, "hello from carbyne-http\n"),
-        Route::Health => res.json_bytes(StatusCode::OK, br#"{"status":"ok"}"#),
-        Route::Metrics => {
-            res.set_status(StatusCode::OK);
-            let _ = res.set_header_known(
-                WellKnownHeader::ContentType,
-                "text/plain; version=0.0.4; charset=utf-8",
-            );
-
-            let mut w = OpenMetricsWriter::new(res.body_buf());
-            let _ = w.write_counter("carbyne_http_requests_total", &[], Counter::new(total));
-            let _ = w.write_counter(
-                "carbyne_http_cidr_denied_total",
-                &[],
-                Counter::new(CIDR_DENIED_TOTAL.load(Ordering::Relaxed)),
-            );
-
-            let _ = w.finish();
-        }
-        Route::Json => {
-            res.set_status(StatusCode::OK);
-            let _ = res.set_header_known(WellKnownHeader::ContentType, "application/json");
-            let mut w = JsonWriter::new(res.body_buf());
-            let _ = w.begin_object();
-            let _ = w.key("server");
-            let _ = w.write_str("carbyne-http");
-            let _ = w.key("protocol");
-            let _ = w.write_str(req.version.as_str());
-            let _ = w.key("ok");
-            let _ = w.write_bool(true);
-            let _ = w.end_object();
-        }
-        Route::User => {
-            let id = params.get("id").unwrap_or("unknown");
-            res.set_status(StatusCode::OK);
-            let _ = res.set_header_known(WellKnownHeader::ContentType, "application/json");
-            let mut w = JsonWriter::new(res.body_buf());
-            let _ = w.begin_object();
-            let _ = w.key("id");
-            let _ = w.write_str(id);
-            let _ = w.end_object();
-        }
-        Route::Echo => {
-            res.set_status(StatusCode::OK);
-            let _ = res.set_header_known(WellKnownHeader::ContentType, "application/octet-stream");
-            let _ = res.write_body(req.body);
-        }
-    }
-}
-
-const MAX_CLI_IDENTITIES: usize = 8;
-
-struct CliOpts<'a> {
-    port: u16,
-    max_shards: u16,
-    tls: bool,
-    ws: bool,
-    cert_paths: InlineVec<&'a [u8], MAX_CLI_IDENTITIES>,
-    key_paths: InlineVec<&'a [u8], MAX_CLI_IDENTITIES>,
-    ca_out: Option<&'a [u8]>,
-    allow_cidr: Option<&'a str>,
-    show_help: bool,
-}
-
-fn parse_cli(args: ProcessArgs) -> Result<CliOpts<'static>, i32> {
-    let mut opts = CliOpts {
-        port: 8080,
-        max_shards: 4,
-        tls: false,
-        ws: false,
-        cert_paths: InlineVec::new(),
-        key_paths: InlineVec::new(),
-        ca_out: None,
-        allow_cidr: None,
-        show_help: false,
+    use carbyne_alloc::MemoryMap;
+    use carbyne_bytes::{ByteBuf, InlineStr};
+    use carbyne_cli::{
+        ArgParser, CliItem, FlagSpec, format_error, format_help, parse_u16, parse_utf8,
+    };
+    use carbyne_collections::InlineVec;
+    use carbyne_crypto::Ed25519SigningKey;
+    use carbyne_encoding::base64;
+    use carbyne_encoding::json::JsonWriter;
+    use carbyne_http::{
+        HttpServer, HttpTransport, RadixRouter, Request, ResponseBuilder, RouteParams,
+        ServerConfig, StatusCode, WellKnownHeader, WsCloseCode, WsLimits, WsMessageKind,
+    };
+    use carbyne_io::{IoPoolConfig, bind_tcp_listener, tcp_peer_addr};
+    use carbyne_net::{IpAddr, IpNet, IpPrefixTrie, Ipv4Addr, SocketAddr, SocketAddrV4};
+    use carbyne_rand::{Rng, Seed};
+    use carbyne_runtime::ops::{Counter, OpenMetricsWriter};
+    use carbyne_runtime::signal::{Signal, SignalCap, SignalSet};
+    use carbyne_runtime::{InlineSlabConfig, ShardedConfig, ShardedRuntime};
+    use carbyne_sys::sys::{close_fd, getrandom_fill, openat2_raw, read_fd, write_all};
+    use carbyne_sys::{Errno, ProcessArgs};
+    use carbyne_time::{Clock, Duration, OsClock, UnixTimestamp};
+    use carbyne_tls::{
+        ArenaTlsExt, CertBuilderParams, ServerConfig as TlsServerConfig, TlsIdentity,
+        TlsSigningKey, TlsStream, build_cert_der, parse_cert_chain_pem_in, parse_private_key_pem,
     };
 
-    let mut parser = ArgParser::from_process_args(args, FLAGS);
-    let mut pos_idx = 0u8;
-    while let Some(item) = parser.next_item() {
-        match item {
-            Ok(CliItem::Flag { id, value }) => match id {
-                FLAG_PORT => {
-                    let Some(v) = value.and_then(parse_u16) else {
-                        let _ = carbyne_sys::write_stderr_all(b"invalid --port value\n");
-                        return Err(2);
-                    };
+    static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+    static HTTP_REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
+    static CIDR_DENIED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-                    opts.port = v;
-                }
-                FLAG_SHARDS => {
-                    let Some(v) = value.and_then(parse_u16).filter(|&s| s >= 1) else {
-                        let _ = carbyne_sys::write_stderr_all(b"invalid --shards value\n");
-                        return Err(2);
-                    };
+    const AT_FDCWD: i32 = -100;
+    const O_RDONLY: u64 = 0;
+    const O_WRONLY_CREAT_TRUNC: u64 = 1 | 0o100 | 0o1000;
 
-                    opts.max_shards = v;
-                }
-                FLAG_TLS => opts.tls = true,
-                FLAG_WS => opts.ws = true,
-                FLAG_CERT => {
-                    let Some(v) = value else {
-                        return Err(2);
-                    };
+    const FLAG_PORT: u16 = 1;
+    const FLAG_SHARDS: u16 = 2;
+    const FLAG_TLS: u16 = 3;
+    const FLAG_CA_OUT: u16 = 4;
+    const FLAG_ALLOW_CIDR: u16 = 5;
+    const FLAG_HELP: u16 = 6;
+    const FLAG_CERT: u16 = 7;
+    const FLAG_KEY: u16 = 8;
+    const FLAG_WS: u16 = 9;
 
-                    if opts.cert_paths.try_push(v).is_err() {
-                        let _ = carbyne_sys::write_stderr_all(b"too many --cert flags\n");
-                        return Err(2);
-                    }
-                }
-                FLAG_KEY => {
-                    let Some(v) = value else {
-                        return Err(2);
-                    };
+    const FLAGS: &[FlagSpec] = &[
+        FlagSpec::option(
+            FLAG_PORT,
+            Some(b'p'),
+            "port",
+            "PORT",
+            "TCP listen port (0 for ephemeral, default 8080)",
+        ),
+        FlagSpec::option(
+            FLAG_SHARDS,
+            Some(b's'),
+            "shards",
+            "N",
+            "Number of worker shards (default 4)",
+        ),
+        FlagSpec::switch(
+            FLAG_TLS,
+            None,
+            "tls",
+            "Enable PQ-first TLS 1.3 (X25519MLKEM768) + ALPN h2/http/1.1",
+        ),
+        FlagSpec::option(
+            FLAG_CERT,
+            None,
+            "cert",
+            "PEM",
+            "Load server certificate chain PEM (repeatable with matching --key)",
+        ),
+        FlagSpec::option(
+            FLAG_KEY,
+            None,
+            "key",
+            "PEM",
+            "Load PKCS#8/SEC1 private key PEM (repeatable: ML-DSA, Ed25519, ECDSA-P256/P384)",
+        ),
+        FlagSpec::option(
+            FLAG_CA_OUT,
+            None,
+            "ca-out",
+            "PATH",
+            "Write generated ephemeral root CA PEM to PATH (with --tls)",
+        ),
+        FlagSpec::switch(
+            FLAG_WS,
+            None,
+            "ws",
+            "Serve RFC 6455 WebSocket echo (ws://, or PQ wss:// with --tls)",
+        ),
+        FlagSpec::option(
+            FLAG_ALLOW_CIDR,
+            None,
+            "allow-cidr",
+            "CIDR",
+            "Restrict X-Forwarded-For/client IP via carbyne-net IpPrefixTrie",
+        ),
+        FlagSpec::switch(FLAG_HELP, Some(b'h'), "help", "Print usage and exit"),
+    ];
 
-                    if opts.key_paths.try_push(v).is_err() {
-                        let _ = carbyne_sys::write_stderr_all(b"too many --key flags\n");
-                        return Err(2);
-                    }
-                }
-                FLAG_CA_OUT => opts.ca_out = value,
-                FLAG_ALLOW_CIDR => {
-                    let Some(s) = value.and_then(parse_utf8) else {
-                        let _ = carbyne_sys::write_stderr_all(b"invalid --allow-cidr UTF-8\n");
-                        return Err(2);
-                    };
+    #[derive(Clone, Copy)]
+    enum Route {
+        Root,
+        Health,
+        Metrics,
+        Json,
+        User,
+        Echo,
+    }
 
-                    opts.allow_cidr = Some(s);
-                }
-                FLAG_HELP => {
-                    opts.show_help = true;
-                    return Ok(opts);
-                }
-                _ => {}
-            },
-            Ok(CliItem::Positional(arg)) => {
-                if pos_idx == 0
-                    && let Some(p16) = parse_u16(arg)
-                {
-                    opts.port = p16;
-                    pos_idx = 1;
-                } else if pos_idx == 1
-                    && let Some(s16) = parse_u16(arg)
-                    && s16 >= 1
-                {
-                    opts.max_shards = s16;
-                    pos_idx = 2;
-                }
+    fn build_router() -> RadixRouter<Route, 16> {
+        let mut r = RadixRouter::new();
+        let _ = r.get("/", Route::Root);
+        let _ = r.get("/health", Route::Health);
+        let _ = r.get("/metrics", Route::Metrics);
+        let _ = r.get("/json", Route::Json);
+        let _ = r.get("/users/:id", Route::User);
+        let _ = r.post("/echo", Route::Echo);
+        r
+    }
+
+    fn handle_route(
+        route: Route,
+        params: &RouteParams<'_>,
+        req: &Request<'_>,
+        res: &mut ResponseBuilder<'_>,
+    ) {
+        let total = HTTP_REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+        match route {
+            Route::Root => res.text(StatusCode::OK, "hello from carbyne-http\n"),
+            Route::Health => res.json_bytes(StatusCode::OK, br#"{"status":"ok"}"#),
+            Route::Metrics => {
+                res.set_status(StatusCode::OK);
+                let _ = res.set_header_known(
+                    WellKnownHeader::ContentType,
+                    "text/plain; version=0.0.4; charset=utf-8",
+                );
+
+                let mut w = OpenMetricsWriter::new(res.body_buf());
+                let _ = w.write_counter("carbyne_http_requests_total", &[], Counter::new(total));
+                let _ = w.write_counter(
+                    "carbyne_http_cidr_denied_total",
+                    &[],
+                    Counter::new(CIDR_DENIED_TOTAL.load(Ordering::Relaxed)),
+                );
+
+                let _ = w.finish();
             }
-            Err(err) => {
-                let mut raw = [MaybeUninit::<u8>::uninit(); 256];
-                let mut bb = ByteBuf::from_uninit_slice(&mut raw);
-                let _ = format_error(err, &mut bb);
-                let _ = bb.put_u8(b'\n');
-                let _ = carbyne_sys::write_stderr_all(bb.as_bytes());
-                return Err(2);
+            Route::Json => {
+                res.set_status(StatusCode::OK);
+                let _ = res.set_header_known(WellKnownHeader::ContentType, "application/json");
+                let mut w = JsonWriter::new(res.body_buf());
+                let _ = w.begin_object();
+                let _ = w.key("server");
+                let _ = w.write_str("carbyne-http");
+                let _ = w.key("protocol");
+                let _ = w.write_str(req.version.as_str());
+                let _ = w.key("ok");
+                let _ = w.write_bool(true);
+                let _ = w.end_object();
+            }
+            Route::User => {
+                let id = params.get("id").unwrap_or("unknown");
+                res.set_status(StatusCode::OK);
+                let _ = res.set_header_known(WellKnownHeader::ContentType, "application/json");
+                let mut w = JsonWriter::new(res.body_buf());
+                let _ = w.begin_object();
+                let _ = w.key("id");
+                let _ = w.write_str(id);
+                let _ = w.end_object();
+            }
+            Route::Echo => {
+                res.set_status(StatusCode::OK);
+                let _ =
+                    res.set_header_known(WellKnownHeader::ContentType, "application/octet-stream");
+                let _ = res.write_body(req.body);
             }
         }
     }
 
-    Ok(opts)
-}
+    const MAX_CLI_IDENTITIES: usize = 8;
 
-fn read_file_bytes(path: &[u8], out: &mut [u8]) -> Result<usize, ()> {
-    let mut cbuf = [0u8; 512];
-    if path.len() >= cbuf.len() {
-        return Err(());
+    struct CliOpts<'a> {
+        port: u16,
+        max_shards: u16,
+        tls: bool,
+        ws: bool,
+        cert_paths: InlineVec<&'a [u8], MAX_CLI_IDENTITIES>,
+        key_paths: InlineVec<&'a [u8], MAX_CLI_IDENTITIES>,
+        ca_out: Option<&'a [u8]>,
+        allow_cidr: Option<&'a str>,
+        show_help: bool,
     }
 
-    if let Some(dst) = cbuf.get_mut(..path.len()) {
-        dst.copy_from_slice(path);
-    }
-
-    let cstr = CStr::from_bytes_until_nul(&cbuf).map_err(|_| ())?;
-    let fd = openat2_raw(AT_FDCWD, cstr, O_RDONLY, 0, 0).map_err(|_| ())?;
-    let mut total = 0usize;
-
-    while total < out.len() {
-        let Some(dst) = out.get_mut(total..) else {
-            break;
+    fn parse_cli(args: ProcessArgs) -> Result<CliOpts<'static>, i32> {
+        let mut opts = CliOpts {
+            port: 8080,
+            max_shards: 4,
+            tls: false,
+            ws: false,
+            cert_paths: InlineVec::new(),
+            key_paths: InlineVec::new(),
+            ca_out: None,
+            allow_cidr: None,
+            show_help: false,
         };
 
-        match read_fd(fd, dst) {
-            Ok(0) => {
-                let _ = close_fd(fd);
-                return Ok(total);
-            }
-            Ok(n) => total += n,
-            Err(_) => {
-                let _ = close_fd(fd);
-                return Err(());
+        let mut parser = ArgParser::from_process_args(args, FLAGS);
+        let mut pos_idx = 0u8;
+        while let Some(item) = parser.next_item() {
+            match item {
+                Ok(CliItem::Flag { id, value }) => match id {
+                    FLAG_PORT => {
+                        let Some(v) = value.and_then(parse_u16) else {
+                            let _ = carbyne_sys::write_stderr_all(b"invalid --port value\n");
+                            return Err(2);
+                        };
+
+                        opts.port = v;
+                    }
+                    FLAG_SHARDS => {
+                        let Some(v) = value.and_then(parse_u16).filter(|&s| s >= 1) else {
+                            let _ = carbyne_sys::write_stderr_all(b"invalid --shards value\n");
+                            return Err(2);
+                        };
+
+                        opts.max_shards = v;
+                    }
+                    FLAG_TLS => opts.tls = true,
+                    FLAG_WS => opts.ws = true,
+                    FLAG_CERT => {
+                        let Some(v) = value else {
+                            return Err(2);
+                        };
+
+                        if opts.cert_paths.try_push(v).is_err() {
+                            let _ = carbyne_sys::write_stderr_all(b"too many --cert flags\n");
+                            return Err(2);
+                        }
+                    }
+                    FLAG_KEY => {
+                        let Some(v) = value else {
+                            return Err(2);
+                        };
+
+                        if opts.key_paths.try_push(v).is_err() {
+                            let _ = carbyne_sys::write_stderr_all(b"too many --key flags\n");
+                            return Err(2);
+                        }
+                    }
+                    FLAG_CA_OUT => opts.ca_out = value,
+                    FLAG_ALLOW_CIDR => {
+                        let Some(s) = value.and_then(parse_utf8) else {
+                            let _ = carbyne_sys::write_stderr_all(b"invalid --allow-cidr UTF-8\n");
+                            return Err(2);
+                        };
+
+                        opts.allow_cidr = Some(s);
+                    }
+                    FLAG_HELP => {
+                        opts.show_help = true;
+                        return Ok(opts);
+                    }
+                    _ => {}
+                },
+                Ok(CliItem::Positional(arg)) => {
+                    if pos_idx == 0
+                        && let Some(p16) = parse_u16(arg)
+                    {
+                        opts.port = p16;
+                        pos_idx = 1;
+                    } else if pos_idx == 1
+                        && let Some(s16) = parse_u16(arg)
+                        && s16 >= 1
+                    {
+                        opts.max_shards = s16;
+                        pos_idx = 2;
+                    }
+                }
+                Err(err) => {
+                    let mut raw = [MaybeUninit::<u8>::uninit(); 256];
+                    let mut bb = ByteBuf::from_uninit_slice(&mut raw);
+                    let _ = format_error(err, &mut bb);
+                    let _ = bb.put_u8(b'\n');
+                    let _ = carbyne_sys::write_stderr_all(bb.as_bytes());
+                    return Err(2);
+                }
             }
         }
+
+        Ok(opts)
     }
 
-    // Reject truncated files larger than `out.len()`.
-    let mut extra = [0u8; 1];
-    let eof = matches!(read_fd(fd, &mut extra), Ok(0));
-    let _ = close_fd(fd);
-    if eof { Ok(total) } else { Err(()) }
-}
-
-fn write_pem_cert(path: &[u8], der: &[u8]) -> Result<(), ()> {
-    let mut pem_raw = [MaybeUninit::<u8>::uninit(); 4096];
-    let mut pem = ByteBuf::from_uninit_slice(&mut pem_raw);
-    let _ = pem
-        .put_slice(b"-----BEGIN CERTIFICATE-----\n")
-        .map_err(|_| ())?;
-    let mut b64_raw = [MaybeUninit::<u8>::uninit(); 4096];
-    let mut b64 = ByteBuf::from_uninit_slice(&mut b64_raw);
-    let _ = base64::STANDARD.encode(der, &mut b64).map_err(|_| ())?;
-
-    for chunk in b64.as_bytes().chunks(64) {
-        let _ = pem.put_slice(chunk).map_err(|_| ())?;
-        pem.put_u8(b'\n').map_err(|_| ())?;
-    }
-
-    let _ = pem
-        .put_slice(b"-----END CERTIFICATE-----\n")
-        .map_err(|_| ())?;
-
-    let mut cbuf = [0u8; 512];
-    if path.len() >= cbuf.len() {
-        return Err(());
-    }
-
-    if let Some(dst) = cbuf.get_mut(..path.len()) {
-        dst.copy_from_slice(path);
-    }
-
-    let cstr = CStr::from_bytes_until_nul(&cbuf).map_err(|_| ())?;
-    let fd = openat2_raw(AT_FDCWD, cstr, O_WRONLY_CREAT_TRUNC, 0o644, 0).map_err(|_| ())?;
-    let res = write_all(fd, pem.as_bytes()).map_err(|_| ());
-    let _ = close_fd(fd);
-    res
-}
-
-#[derive(Clone, Copy)]
-struct EphemeralCerts {
-    root_der: [u8; 2048],
-    root_len: usize,
-    leaf_der: [u8; 2048],
-    leaf_len: usize,
-    leaf_seed: [u8; 32],
-}
-
-struct WsMsgBuf {
-    raw: [MaybeUninit<u8>; 65_536],
-}
-
-impl WsMsgBuf {
-    #[allow(clippy::large_stack_arrays)]
-    const fn new() -> Self {
-        Self {
-            raw: [const { MaybeUninit::uninit() }; 65_536],
+    fn read_file_bytes(path: &[u8], out: &mut [u8]) -> Result<usize, ()> {
+        let mut cbuf = [0u8; 512];
+        if path.len() >= cbuf.len() {
+            return Err(());
         }
-    }
-}
 
-fn os_seed(fallback: u64) -> Seed {
-    let mut bytes = [0u8; 32];
-    if getrandom_fill(&mut bytes).is_ok() {
-        Seed::from_bytes(bytes)
-    } else {
-        Seed::from_u64(fallback)
-    }
-}
+        if let Some(dst) = cbuf.get_mut(..path.len()) {
+            dst.copy_from_slice(path);
+        }
 
-fn os_seed_u64(fallback: u64) -> u64 {
-    let mut bytes = [0u8; 8];
-    if getrandom_fill(&mut bytes).is_ok() {
-        u64::from_ne_bytes(bytes)
-    } else {
-        fallback
-    }
-}
+        let cstr = CStr::from_bytes_until_nul(&cbuf).map_err(|_| ())?;
+        let fd = openat2_raw(AT_FDCWD, cstr, O_RDONLY, 0, 0).map_err(|_| ())?;
+        let mut total = 0usize;
 
-fn generate_ephemeral_certs(now: UnixTimestamp) -> Result<EphemeralCerts, ()> {
-    let mut krng = Rng::from_seed(os_seed(0x7150_4854_5450_2026));
-    let root_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
-    let mut leaf_seed = [0u8; 32];
-    krng.fill_bytes(&mut leaf_seed);
-    let leaf_k = TlsSigningKey::Ed25519(Ed25519SigningKey::from_bytes(&leaf_seed));
-
-    let nb = UnixTimestamp::from_secs(now.secs().saturating_sub(3600));
-    let na = UnixTimestamp::from_secs(now.secs().saturating_add(86_400 * 30));
-
-    let mut root_raw = [MaybeUninit::<u8>::uninit(); 2048];
-    let mut root_bb = ByteBuf::from_uninit_slice(&mut root_raw);
-    let root_len = build_cert_der(
-        &CertBuilderParams {
-            serial: 1,
-            subject_cn: "carbyne-http-ephemeral-ca",
-            issuer_cn: "carbyne-http-ephemeral-ca",
-            not_before: nb,
-            not_after: na,
-            is_ca: true,
-            path_len: Some(0),
-            server_auth: false,
-            client_auth: false,
-            san_dns: &[],
-            san_ips: &[],
-        },
-        &root_k,
-        &root_k,
-        &mut krng,
-        &mut root_bb,
-    )
-    .map_err(|_| ())?;
-
-    let mut leaf_raw = [MaybeUninit::<u8>::uninit(); 2048];
-    let mut leaf_bb = ByteBuf::from_uninit_slice(&mut leaf_raw);
-    let leaf_len = build_cert_der(
-        &CertBuilderParams {
-            serial: 2,
-            subject_cn: "localhost",
-            issuer_cn: "carbyne-http-ephemeral-ca",
-            not_before: nb,
-            not_after: na,
-            is_ca: false,
-            path_len: None,
-            server_auth: true,
-            client_auth: false,
-            san_dns: &["localhost"],
-            san_ips: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-        },
-        &leaf_k,
-        &root_k,
-        &mut krng,
-        &mut leaf_bb,
-    )
-    .map_err(|_| ())?;
-
-    let mut root_der = [0u8; 2048];
-    let mut leaf_der = [0u8; 2048];
-    if let (Some(rd), Some(rs)) = (
-        root_der.get_mut(..root_len),
-        root_bb.as_bytes().get(..root_len),
-    ) {
-        rd.copy_from_slice(rs);
-    } else {
-        return Err(());
-    }
-
-    if let (Some(ld), Some(ls)) = (
-        leaf_der.get_mut(..leaf_len),
-        leaf_bb.as_bytes().get(..leaf_len),
-    ) {
-        ld.copy_from_slice(ls);
-    } else {
-        return Err(());
-    }
-
-    Ok(EphemeralCerts {
-        root_der,
-        root_len,
-        leaf_der,
-        leaf_len,
-        leaf_seed,
-    })
-}
-
-fn check_cidr_allow(trie: &IpPrefixTrie<'_, bool>, req: &Request<'_>) -> bool {
-    // Fail-closed conjunction: the real TCP socket peer MUST be allowed AND every
-    // comma-separated IP in any `X-Forwarded-For` header (if present) MUST parse and be allowed.
-    let Some(peer) = req.peer_addr() else {
-        return false;
-    };
-
-    if !trie.contains_ip(peer.ip()) {
-        return false;
-    }
-
-    for hdr in req.headers.as_slice() {
-        if hdr.name.eq_ignore_case("x-forwarded-for") {
-            let Some(val) = hdr.value.as_str() else {
-                return false;
+        while total < out.len() {
+            let Some(dst) = out.get_mut(total..) else {
+                break;
             };
 
-            for part in val.split(',') {
-                let Ok(ip) = IpAddr::parse_str(part.trim()) else {
+            match read_fd(fd, dst) {
+                Ok(0) => {
+                    let _ = close_fd(fd);
+                    return Ok(total);
+                }
+                Ok(n) => total += n,
+                Err(_) => {
+                    let _ = close_fd(fd);
+                    return Err(());
+                }
+            }
+        }
+
+        // Reject truncated files larger than `out.len()`.
+        let mut extra = [0u8; 1];
+        let eof = matches!(read_fd(fd, &mut extra), Ok(0));
+        let _ = close_fd(fd);
+        if eof { Ok(total) } else { Err(()) }
+    }
+
+    fn write_pem_cert(path: &[u8], der: &[u8]) -> Result<(), ()> {
+        let mut pem_raw = [MaybeUninit::<u8>::uninit(); 4096];
+        let mut pem = ByteBuf::from_uninit_slice(&mut pem_raw);
+        let _ = pem
+            .put_slice(b"-----BEGIN CERTIFICATE-----\n")
+            .map_err(|_| ())?;
+        let mut b64_raw = [MaybeUninit::<u8>::uninit(); 4096];
+        let mut b64 = ByteBuf::from_uninit_slice(&mut b64_raw);
+        let _ = base64::STANDARD.encode(der, &mut b64).map_err(|_| ())?;
+
+        for chunk in b64.as_bytes().chunks(64) {
+            let _ = pem.put_slice(chunk).map_err(|_| ())?;
+            pem.put_u8(b'\n').map_err(|_| ())?;
+        }
+
+        let _ = pem
+            .put_slice(b"-----END CERTIFICATE-----\n")
+            .map_err(|_| ())?;
+
+        let mut cbuf = [0u8; 512];
+        if path.len() >= cbuf.len() {
+            return Err(());
+        }
+
+        if let Some(dst) = cbuf.get_mut(..path.len()) {
+            dst.copy_from_slice(path);
+        }
+
+        let cstr = CStr::from_bytes_until_nul(&cbuf).map_err(|_| ())?;
+        let fd = openat2_raw(AT_FDCWD, cstr, O_WRONLY_CREAT_TRUNC, 0o644, 0).map_err(|_| ())?;
+        let res = write_all(fd, pem.as_bytes()).map_err(|_| ());
+        let _ = close_fd(fd);
+        res
+    }
+
+    #[derive(Clone, Copy)]
+    struct EphemeralCerts {
+        root_der: [u8; 2048],
+        root_len: usize,
+        leaf_der: [u8; 2048],
+        leaf_len: usize,
+        leaf_seed: [u8; 32],
+    }
+
+    struct WsMsgBuf {
+        raw: [MaybeUninit<u8>; 65_536],
+    }
+
+    impl WsMsgBuf {
+        #[allow(clippy::large_stack_arrays)]
+        const fn new() -> Self {
+            Self {
+                raw: [const { MaybeUninit::uninit() }; 65_536],
+            }
+        }
+    }
+
+    fn os_seed(fallback: u64) -> Seed {
+        let mut bytes = [0u8; 32];
+        if getrandom_fill(&mut bytes).is_ok() {
+            Seed::from_bytes(bytes)
+        } else {
+            Seed::from_u64(fallback)
+        }
+    }
+
+    fn os_seed_u64(fallback: u64) -> u64 {
+        let mut bytes = [0u8; 8];
+        if getrandom_fill(&mut bytes).is_ok() {
+            u64::from_ne_bytes(bytes)
+        } else {
+            fallback
+        }
+    }
+
+    fn generate_ephemeral_certs(now: UnixTimestamp) -> Result<EphemeralCerts, ()> {
+        let mut krng = Rng::from_seed(os_seed(0x7150_4854_5450_2026));
+        let root_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
+        let mut leaf_seed = [0u8; 32];
+        krng.fill_bytes(&mut leaf_seed);
+        let leaf_k = TlsSigningKey::Ed25519(Ed25519SigningKey::from_bytes(&leaf_seed));
+
+        let nb = UnixTimestamp::from_secs(now.secs().saturating_sub(3600));
+        let na = UnixTimestamp::from_secs(now.secs().saturating_add(86_400 * 30));
+
+        let mut root_raw = [MaybeUninit::<u8>::uninit(); 2048];
+        let mut root_bb = ByteBuf::from_uninit_slice(&mut root_raw);
+        let root_len = build_cert_der(
+            &CertBuilderParams {
+                serial: 1,
+                subject_cn: "carbyne-http-ephemeral-ca",
+                issuer_cn: "carbyne-http-ephemeral-ca",
+                not_before: nb,
+                not_after: na,
+                is_ca: true,
+                path_len: Some(0),
+                server_auth: false,
+                client_auth: false,
+                san_dns: &[],
+                san_ips: &[],
+            },
+            &root_k,
+            &root_k,
+            &mut krng,
+            &mut root_bb,
+        )
+        .map_err(|_| ())?;
+
+        let mut leaf_raw = [MaybeUninit::<u8>::uninit(); 2048];
+        let mut leaf_bb = ByteBuf::from_uninit_slice(&mut leaf_raw);
+        let leaf_len = build_cert_der(
+            &CertBuilderParams {
+                serial: 2,
+                subject_cn: "localhost",
+                issuer_cn: "carbyne-http-ephemeral-ca",
+                not_before: nb,
+                not_after: na,
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["localhost"],
+                san_ips: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            },
+            &leaf_k,
+            &root_k,
+            &mut krng,
+            &mut leaf_bb,
+        )
+        .map_err(|_| ())?;
+
+        let mut root_der = [0u8; 2048];
+        let mut leaf_der = [0u8; 2048];
+        if let (Some(rd), Some(rs)) = (
+            root_der.get_mut(..root_len),
+            root_bb.as_bytes().get(..root_len),
+        ) {
+            rd.copy_from_slice(rs);
+        } else {
+            return Err(());
+        }
+
+        if let (Some(ld), Some(ls)) = (
+            leaf_der.get_mut(..leaf_len),
+            leaf_bb.as_bytes().get(..leaf_len),
+        ) {
+            ld.copy_from_slice(ls);
+        } else {
+            return Err(());
+        }
+
+        Ok(EphemeralCerts {
+            root_der,
+            root_len,
+            leaf_der,
+            leaf_len,
+            leaf_seed,
+        })
+    }
+
+    fn check_cidr_allow(trie: &IpPrefixTrie<'_, bool>, req: &Request<'_>) -> bool {
+        // Fail-closed conjunction: the real TCP socket peer MUST be allowed AND every
+        // comma-separated IP in any `X-Forwarded-For` header (if present) MUST parse and be allowed.
+        let Some(peer) = req.peer_addr() else {
+            return false;
+        };
+
+        if !trie.contains_ip(peer.ip()) {
+            return false;
+        }
+
+        for hdr in req.headers.as_slice() {
+            if hdr.name.eq_ignore_case("x-forwarded-for") {
+                let Some(val) = hdr.value.as_str() else {
                     return false;
                 };
 
-                if !trie.contains_ip(ip) {
-                    return false;
+                for part in val.split(',') {
+                    let Ok(ip) = IpAddr::parse_str(part.trim()) else {
+                        return false;
+                    };
+
+                    if !trie.contains_ip(ip) {
+                        return false;
+                    }
                 }
             }
         }
+
+        true
     }
 
-    true
-}
-
-#[allow(clippy::too_many_lines)]
-fn main(args: ProcessArgs) -> i32 {
-    let opts = match parse_cli(args) {
-        Ok(o) => o,
-        Err(code) => return code,
-    };
-
-    if opts.show_help {
-        let mut hraw = [MaybeUninit::<u8>::uninit(); 1536];
-        let mut hbb = ByteBuf::from_uninit_slice(&mut hraw);
-        let _ = format_help(
-            b"carbyne_http_server",
-            "Multi-shard HTTP/1.1, HTTP/2, WebSocket, and PQ-first TLS 1.3 server",
-            "[--port PORT] [--shards N] [--tls] [--cert PEM --key PEM] [--ca-out PATH] [--ws] [--allow-cidr CIDR]",
-            FLAGS,
-            &mut hbb,
-        );
-
-        let _ = carbyne_sys::write_stdout_all(hbb.as_bytes());
-        return 0;
-    }
-
-    let clock = OsClock::from_args(args);
-    let cert_paths = opts.cert_paths;
-    let key_paths = opts.key_paths;
-
-    if cert_paths.len() != key_paths.len() {
-        let _ =
-            carbyne_sys::write_stderr_all(b"--cert and --key must be provided in matching pairs\n");
-        return 2;
-    }
-
-    // Validate external PEM files up front if provided (64 KiB covers PQ ML-DSA-87 chains).
-    if !cert_paths.is_empty() {
-        let Ok(mut tmp_map) = MemoryMap::new(512 * 1024, &args) else {
-            return 1;
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn run(args: ProcessArgs) -> i32 {
+        let opts = match parse_cli(args) {
+            Ok(o) => o,
+            Err(code) => return code,
         };
 
-        for (&cp, &kp) in cert_paths
-            .as_slice()
-            .iter()
-            .zip(key_paths.as_slice().iter())
-        {
-            let mut tmp_arena = tmp_map.arena();
-            let Ok(cbuf) = tmp_arena.alloc_copied(65_536, 0u8) else {
-                return 1;
-            };
+        if opts.show_help {
+            let mut hraw = [MaybeUninit::<u8>::uninit(); 1536];
+            let mut hbb = ByteBuf::from_uninit_slice(&mut hraw);
+            let _ = format_help(
+                b"carbyne_http_server",
+                "Multi-shard HTTP/1.1, HTTP/2, WebSocket, and PQ-first TLS 1.3 server",
+                "[--port PORT] [--shards N] [--tls] [--cert PEM --key PEM] [--ca-out PATH] [--ws] [--allow-cidr CIDR]",
+                FLAGS,
+                &mut hbb,
+            );
 
-            let Ok(kbuf) = tmp_arena.alloc_copied(65_536, 0u8) else {
-                return 1;
-            };
-
-            let Ok(clen) = read_file_bytes(cp, cbuf) else {
-                let _ = carbyne_sys::write_stderr_all(b"failed to read --cert PEM file\n");
-                return 2;
-            };
-
-            let Ok(klen) = read_file_bytes(kp, kbuf) else {
-                let _ = carbyne_sys::write_stderr_all(b"failed to read --key PEM file\n");
-                return 2;
-            };
-
-            let key_ok = parse_private_key_pem(kbuf.get(..klen).unwrap_or(&[])).is_ok();
-            carbyne_crypto::zeroize_bytes(kbuf);
-            if !key_ok {
-                let _ = carbyne_sys::write_stderr_all(b"invalid --key PKCS#8/SEC1 PEM\n");
-                return 2;
-            }
-
-            if parse_cert_chain_pem_in(&mut tmp_arena, cbuf.get(..clen).unwrap_or(&[])).is_err() {
-                let _ = carbyne_sys::write_stderr_all(b"invalid --cert PEM chain\n");
-                return 2;
-            }
-        }
-    }
-
-    let ephemeral_certs = if opts.tls && cert_paths.is_empty() {
-        let Ok(certs) = generate_ephemeral_certs(clock.unix_now()) else {
-            let _ = carbyne_sys::write_stderr_all(b"failed to generate ephemeral TLS certs\n");
-            return 1;
-        };
-
-        if let Some(ca_path) = opts.ca_out
-            && let Some(der) = certs.root_der.get(..certs.root_len)
-            && write_pem_cert(ca_path, der).is_err()
-        {
-            let _ = carbyne_sys::write_stderr_all(b"failed to write --ca-out PEM\n");
-            return 1;
+            let _ = carbyne_sys::write_stdout_all(hbb.as_bytes());
+            return 0;
         }
 
-        Some(certs)
-    } else {
-        None
-    };
+        let clock = OsClock::from_args(args);
+        let cert_paths = opts.cert_paths;
+        let key_paths = opts.key_paths;
 
-    // Validate optional `--allow-cidr` up front before spawning shards.
-    let parsed_cidr: Option<IpNet> = if let Some(s) = opts.allow_cidr {
-        if let Ok(net) = IpNet::parse_str(s) {
-            Some(net)
-        } else {
-            let _ = carbyne_sys::write_stderr_all(b"invalid --allow-cidr value\n");
+        if cert_paths.len() != key_paths.len() {
+            let _ = carbyne_sys::write_stderr_all(
+                b"--cert and --key must be provided in matching pairs\n",
+            );
             return 2;
         }
-    } else {
-        None
-    };
 
-    let mut cfg = ShardedConfig::for_args(&args, Seed::from_u64(0x4854_5450_2026));
-    cfg.max_shards = Some(opts.max_shards);
-    // 32 MiB per shard covers pre-allocated HTTP/2 + TLS/WebSocket sessions and 32 KiB DMA buffers.
-    cfg.shard_arena_bytes = 32 * 1024 * 1024;
-    cfg.io_pool = Some(IoPoolConfig::page_4k(256, 32 * 1024));
-    cfg.reactor.uring.sq_entries = 512;
-    cfg.reactor.shard.max_inflight_io = 512;
-    cfg.reactor.shard.max_tasks = 256;
-    cfg.reactor.shard.inline_slabs = InlineSlabConfig::new(64, 160, 160);
-
-    let Ok(mut out_map) = MemoryMap::new(64 * 1024, &args) else {
-        let _ = carbyne_sys::write_stderr_all(b"failed to map output arena\n");
-        return 1;
-    };
-
-    let mut out_arena = out_map.arena();
-    let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, opts.port));
-    let use_tls = opts.tls || !cert_paths.is_empty();
-    let ws_mode = opts.ws;
-
-    let res = ShardedRuntime::run::<u64, u64, _>(&mut out_arena, clock, cfg, move |shard| {
-        let Some(io_pool) = shard.io_pool() else {
-            return Err(Errno::ENOMEM);
-        };
-
-        let (listener, bound) = bind_tcp_listener(bind_addr, 2048, true)?;
-        if shard.shard_id().as_u16() == 0 {
-            let mut msg_raw = [const { MaybeUninit::<u8>::uninit() }; 112];
-            let mut msg = ByteBuf::from_uninit_slice(&mut msg_raw);
-            let scheme: &[u8] = match (ws_mode, use_tls) {
-                (true, true) => b"carbyne_http_server listening on wss://127.0.0.1:",
-                (true, false) => b"carbyne_http_server listening on ws://127.0.0.1:",
-                (false, true) => b"carbyne_http_server listening on https://127.0.0.1:",
-                (false, false) => b"carbyne_http_server listening on http://127.0.0.1:",
+        // Validate external PEM files up front if provided (64 KiB covers PQ ML-DSA-87 chains).
+        if !cert_paths.is_empty() {
+            let Ok(mut tmp_map) = MemoryMap::new(512 * 1024, &args) else {
+                return 1;
             };
 
-            let _ = msg.put_slice(scheme);
-            let mut p_str = InlineStr::<8>::new();
-            let _ = core::fmt::Write::write_fmt(&mut p_str, format_args!("{}", bound.port()));
-            let _ = msg.put_slice(p_str.as_bytes());
-            let _ = msg.put_slice(b"\n");
-            let _ = carbyne_sys::write_stdout_all(msg.as_bytes());
+            for (&cp, &kp) in cert_paths
+                .as_slice()
+                .iter()
+                .zip(key_paths.as_slice().iter())
+            {
+                let mut tmp_arena = tmp_map.arena();
+                let Ok(cbuf) = tmp_arena.alloc_copied(65_536, 0u8) else {
+                    return 1;
+                };
+
+                let Ok(kbuf) = tmp_arena.alloc_copied(65_536, 0u8) else {
+                    return 1;
+                };
+
+                let Ok(clen) = read_file_bytes(cp, cbuf) else {
+                    let _ = carbyne_sys::write_stderr_all(b"failed to read --cert PEM file\n");
+                    return 2;
+                };
+
+                let Ok(klen) = read_file_bytes(kp, kbuf) else {
+                    let _ = carbyne_sys::write_stderr_all(b"failed to read --key PEM file\n");
+                    return 2;
+                };
+
+                let key_ok = parse_private_key_pem(kbuf.get(..klen).unwrap_or(&[])).is_ok();
+                carbyne_crypto::zeroize_bytes(kbuf);
+                if !key_ok {
+                    let _ = carbyne_sys::write_stderr_all(b"invalid --key PKCS#8/SEC1 PEM\n");
+                    return 2;
+                }
+
+                if parse_cert_chain_pem_in(&mut tmp_arena, cbuf.get(..clen).unwrap_or(&[])).is_err()
+                {
+                    let _ = carbyne_sys::write_stderr_all(b"invalid --cert PEM chain\n");
+                    return 2;
+                }
+            }
         }
 
-        let server_val = if use_tls && !ws_mode {
-            HttpServer::new_tls_in(shard.arena_mut(), io_pool, ServerConfig::STANDARD, 64, 64)
-                .map_err(|_| Errno::ENOMEM)?
-        } else {
-            HttpServer::new_in(shard.arena_mut(), io_pool, ServerConfig::STANDARD, 128)
-                .map_err(|_| Errno::ENOMEM)?
-        };
+        let ephemeral_certs = if opts.tls && cert_paths.is_empty() {
+            let Ok(certs) = generate_ephemeral_certs(clock.unix_now()) else {
+                let _ = carbyne_sys::write_stderr_all(b"failed to generate ephemeral TLS certs\n");
+                return 1;
+            };
 
-        let server: &_ = shard
-            .arena_mut()
-            .alloc_val(server_val)
-            .map_err(|_| Errno::ENOMEM)?;
-        let router: &_ = shard
-            .arena_mut()
-            .alloc_val(build_router())
-            .map_err(|_| Errno::ENOMEM)?;
-        let clock_ref: &_ = shard
-            .arena_mut()
-            .alloc_val(clock)
-            .map_err(|_| Errno::ENOMEM)?;
+            if let Some(ca_path) = opts.ca_out
+                && let Some(der) = certs.root_der.get(..certs.root_len)
+                && write_pem_cert(ca_path, der).is_err()
+            {
+                let _ = carbyne_sys::write_stderr_all(b"failed to write --ca-out PEM\n");
+                return 1;
+            }
 
-        // Optional shard-local LPM allowlist trie (`carbyne-net::IpPrefixTrie`).
-        let allow_trie: Option<&_> = if let Some(net) = parsed_cidr {
-            let mut t = IpPrefixTrie::<bool>::new_in(shard.arena_mut(), 64, 64)
-                .map_err(|_| Errno::ENOMEM)?;
-            let _ = t.insert(net, true);
-            Some(shard.arena_mut().alloc_val(t).map_err(|_| Errno::ENOMEM)?)
+            Some(certs)
         } else {
             None
         };
 
-        // Build optional shard-local `TlsServerConfig` from either `--cert`/`--key` PEMs or ephemeral certs.
-        let tls_cfg_opt: Option<&_> = if use_tls {
-            let alpn: &[&str] = if ws_mode {
-                &["http/1.1"]
+        // Validate optional `--allow-cidr` up front before spawning shards.
+        let parsed_cidr: Option<IpNet> = if let Some(s) = opts.allow_cidr {
+            if let Ok(net) = IpNet::parse_str(s) {
+                Some(net)
             } else {
-                &["h2", "http/1.1"]
+                let _ = carbyne_sys::write_stderr_all(b"invalid --allow-cidr value\n");
+                return 2;
+            }
+        } else {
+            None
+        };
+
+        let mut cfg = ShardedConfig::for_args(&args, Seed::from_u64(0x4854_5450_2026));
+        cfg.max_shards = Some(opts.max_shards);
+        // 32 MiB per shard covers pre-allocated HTTP/2 + TLS/WebSocket sessions and 32 KiB DMA buffers.
+        cfg.shard_arena_bytes = 32 * 1024 * 1024;
+        cfg.io_pool = Some(IoPoolConfig::page_4k(256, 32 * 1024));
+        cfg.reactor.uring.sq_entries = 512;
+        cfg.reactor.shard.max_inflight_io = 512;
+        cfg.reactor.shard.max_tasks = 256;
+        cfg.reactor.shard.inline_slabs = InlineSlabConfig::new(64, 160, 160);
+
+        let Ok(mut out_map) = MemoryMap::new(64 * 1024, &args) else {
+            let _ = carbyne_sys::write_stderr_all(b"failed to map output arena\n");
+            return 1;
+        };
+
+        let mut out_arena = out_map.arena();
+        let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, opts.port));
+        let use_tls = opts.tls || !cert_paths.is_empty();
+        let ws_mode = opts.ws;
+
+        let res = ShardedRuntime::run::<u64, u64, _>(&mut out_arena, clock, cfg, move |shard| {
+            let Some(io_pool) = shard.io_pool() else {
+                return Err(Errno::ENOMEM);
             };
 
-            let tls_cfg_val = if !cert_paths.is_empty() {
-                let mut comp_scratch = shard
-                    .arena_mut()
-                    .carve_scratch(
-                        TlsIdentity::PRECOMPRESS_SCRATCH_BYTES,
-                        carbyne_alloc::Align::CACHE_LINE,
-                    )
-                    .map_err(|_| Errno::ENOMEM)?;
-                let mut loaded_ids: InlineVec<&TlsIdentity<'_>, MAX_CLI_IDENTITIES> =
-                    InlineVec::new();
-                for (&cp, &kp) in cert_paths
-                    .as_slice()
-                    .iter()
-                    .zip(key_paths.as_slice().iter())
-                {
-                    let cbuf = shard
-                        .arena_mut()
-                        .alloc_copied(65_536, 0u8)
-                        .map_err(|_| Errno::ENOMEM)?;
-                    let kbuf = shard
-                        .arena_mut()
-                        .alloc_copied(65_536, 0u8)
-                        .map_err(|_| Errno::ENOMEM)?;
-                    let clen = read_file_bytes(cp, cbuf).map_err(|()| Errno::EIO)?;
-                    let klen = read_file_bytes(kp, kbuf).map_err(|()| Errno::EIO)?;
-                    let chain =
-                        parse_cert_chain_pem_in(shard.arena_mut(), cbuf.get(..clen).unwrap_or(&[]))
-                            .map_err(|_| Errno::EIO)?;
-                    let parsed_key = parse_private_key_pem(kbuf.get(..klen).unwrap_or(&[]));
-                    carbyne_crypto::zeroize_bytes(kbuf);
-                    let sk = parsed_key.map_err(|_| Errno::EIO)?;
-                    let sk_ref: &_ = shard.arena_mut().alloc_val(sk).map_err(|_| Errno::ENOMEM)?;
-                    let id_val = TlsIdentity::new(chain, sk_ref)
-                        .and_then(|id| {
-                            id.with_precompressed_using_scratch(
-                                shard.arena_mut(),
-                                &mut comp_scratch,
-                            )
-                        })
-                        .map_err(|_| Errno::EIO)?;
-                    let id_ref: &_ = shard
-                        .arena_mut()
-                        .alloc_val(id_val)
-                        .map_err(|_| Errno::ENOMEM)?;
-                    let _ = loaded_ids.try_push(id_ref);
-                }
+            let (listener, bound) = bind_tcp_listener(bind_addr, 2048, true)?;
+            if shard.shard_id().as_u16() == 0 {
+                let mut msg_raw = [const { MaybeUninit::<u8>::uninit() }; 112];
+                let mut msg = ByteBuf::from_uninit_slice(&mut msg_raw);
+                let scheme: &[u8] = match (ws_mode, use_tls) {
+                    (true, true) => b"carbyne_http_server listening on wss://127.0.0.1:",
+                    (true, false) => b"carbyne_http_server listening on ws://127.0.0.1:",
+                    (false, true) => b"carbyne_http_server listening on https://127.0.0.1:",
+                    (false, false) => b"carbyne_http_server listening on http://127.0.0.1:",
+                };
 
-                let Some(&first_id) = loaded_ids.as_slice().first() else {
+                let _ = msg.put_slice(scheme);
+                let mut p_str = InlineStr::<8>::new();
+                let _ = core::fmt::Write::write_fmt(&mut p_str, format_args!("{}", bound.port()));
+                let _ = msg.put_slice(p_str.as_bytes());
+                let _ = msg.put_slice(b"\n");
+                let _ = carbyne_sys::write_stdout_all(msg.as_bytes());
+            }
+
+            let server_val = if use_tls && !ws_mode {
+                HttpServer::new_tls_in(shard.arena_mut(), io_pool, ServerConfig::STANDARD, 64, 64)
+                    .map_err(|_| Errno::ENOMEM)?
+            } else {
+                HttpServer::new_in(shard.arena_mut(), io_pool, ServerConfig::STANDARD, 128)
+                    .map_err(|_| Errno::ENOMEM)?
+            };
+
+            let server: &_ = shard
+                .arena_mut()
+                .alloc_val(server_val)
+                .map_err(|_| Errno::ENOMEM)?;
+            let router: &_ = shard
+                .arena_mut()
+                .alloc_val(build_router())
+                .map_err(|_| Errno::ENOMEM)?;
+            let clock_ref: &_ = shard
+                .arena_mut()
+                .alloc_val(clock)
+                .map_err(|_| Errno::ENOMEM)?;
+
+            // Optional shard-local LPM allowlist trie (`carbyne-net::IpPrefixTrie`).
+            let allow_trie: Option<&_> = if let Some(net) = parsed_cidr {
+                let mut t = IpPrefixTrie::<bool>::new_in(shard.arena_mut(), 64, 64)
+                    .map_err(|_| Errno::ENOMEM)?;
+                let _ = t.insert(net, true);
+                Some(shard.arena_mut().alloc_val(t).map_err(|_| Errno::ENOMEM)?)
+            } else {
+                None
+            };
+
+            // Build optional shard-local `TlsServerConfig` from either `--cert`/`--key` PEMs or ephemeral certs.
+            let tls_cfg_opt: Option<&_> = if use_tls {
+                let alpn: &[&str] = if ws_mode {
+                    &["http/1.1"]
+                } else {
+                    &["h2", "http/1.1"]
+                };
+
+                let tls_cfg_val = if !cert_paths.is_empty() {
+                    let mut comp_scratch = shard
+                        .arena_mut()
+                        .carve_scratch(
+                            TlsIdentity::PRECOMPRESS_SCRATCH_BYTES,
+                            carbyne_alloc::Align::CACHE_LINE,
+                        )
+                        .map_err(|_| Errno::ENOMEM)?;
+                    let mut loaded_ids: InlineVec<&TlsIdentity<'_>, MAX_CLI_IDENTITIES> =
+                        InlineVec::new();
+                    for (&cp, &kp) in cert_paths
+                        .as_slice()
+                        .iter()
+                        .zip(key_paths.as_slice().iter())
+                    {
+                        let cbuf = shard
+                            .arena_mut()
+                            .alloc_copied(65_536, 0u8)
+                            .map_err(|_| Errno::ENOMEM)?;
+                        let kbuf = shard
+                            .arena_mut()
+                            .alloc_copied(65_536, 0u8)
+                            .map_err(|_| Errno::ENOMEM)?;
+                        let clen = read_file_bytes(cp, cbuf).map_err(|()| Errno::EIO)?;
+                        let klen = read_file_bytes(kp, kbuf).map_err(|()| Errno::EIO)?;
+                        let chain = parse_cert_chain_pem_in(
+                            shard.arena_mut(),
+                            cbuf.get(..clen).unwrap_or(&[]),
+                        )
+                        .map_err(|_| Errno::EIO)?;
+                        let parsed_key = parse_private_key_pem(kbuf.get(..klen).unwrap_or(&[]));
+                        carbyne_crypto::zeroize_bytes(kbuf);
+                        let sk = parsed_key.map_err(|_| Errno::EIO)?;
+                        let sk_ref: &_ =
+                            shard.arena_mut().alloc_val(sk).map_err(|_| Errno::ENOMEM)?;
+                        let id_val = TlsIdentity::new(chain, sk_ref)
+                            .and_then(|id| {
+                                id.with_precompressed_using_scratch(
+                                    shard.arena_mut(),
+                                    &mut comp_scratch,
+                                )
+                            })
+                            .map_err(|_| Errno::EIO)?;
+                        let id_ref: &_ = shard
+                            .arena_mut()
+                            .alloc_val(id_val)
+                            .map_err(|_| Errno::ENOMEM)?;
+                        let _ = loaded_ids.try_push(id_ref);
+                    }
+
+                    let Some(&first_id) = loaded_ids.as_slice().first() else {
+                        return Err(Errno::EINVAL);
+                    };
+
+                    let ids_slice = shard
+                        .arena_mut()
+                        .alloc_copied(loaded_ids.len(), first_id)
+                        .map_err(|_| Errno::ENOMEM)?;
+                    ids_slice.copy_from_slice(loaded_ids.as_slice());
+                    TlsServerConfig::new(first_id)
+                        .with_identities(ids_slice)
+                        .with_alpn(alpn)
+                } else if let Some(certs) = ephemeral_certs {
+                    let leaf_slice = shard
+                        .arena_mut()
+                        .alloc_copied(certs.leaf_len, 0u8)
+                        .map_err(|_| Errno::ENOMEM)?;
+                    if let Some(src) = certs.leaf_der.get(..certs.leaf_len) {
+                        leaf_slice.copy_from_slice(src);
+                    }
+
+                    let leaf_key_ref: &_ = shard
+                        .arena_mut()
+                        .alloc_val(TlsSigningKey::Ed25519(Ed25519SigningKey::from_bytes(
+                            &certs.leaf_seed,
+                        )))
+                        .map_err(|_| Errno::ENOMEM)?;
+                    let srv_id_val = TlsIdentity::new(&[leaf_slice], leaf_key_ref)
+                        .and_then(|id| id.with_precompressed_in(shard.arena_mut()))
+                        .map_err(|_| Errno::EIO)?;
+                    let srv_id: &_ = shard
+                        .arena_mut()
+                        .alloc_val(srv_id_val)
+                        .map_err(|_| Errno::ENOMEM)?;
+                    TlsServerConfig::new(srv_id).with_alpn(alpn)
+                } else {
                     return Err(Errno::EINVAL);
                 };
 
-                let ids_slice = shard
-                    .arena_mut()
-                    .alloc_copied(loaded_ids.len(), first_id)
-                    .map_err(|_| Errno::ENOMEM)?;
-                ids_slice.copy_from_slice(loaded_ids.as_slice());
-                TlsServerConfig::new(first_id)
-                    .with_identities(ids_slice)
-                    .with_alpn(alpn)
-            } else if let Some(certs) = ephemeral_certs {
-                let leaf_slice = shard
-                    .arena_mut()
-                    .alloc_copied(certs.leaf_len, 0u8)
-                    .map_err(|_| Errno::ENOMEM)?;
-                if let Some(src) = certs.leaf_der.get(..certs.leaf_len) {
-                    leaf_slice.copy_from_slice(src);
-                }
-
-                let leaf_key_ref: &_ = shard
-                    .arena_mut()
-                    .alloc_val(TlsSigningKey::Ed25519(Ed25519SigningKey::from_bytes(
-                        &certs.leaf_seed,
-                    )))
-                    .map_err(|_| Errno::ENOMEM)?;
-                let srv_id_val = TlsIdentity::new(&[leaf_slice], leaf_key_ref)
-                    .and_then(|id| id.with_precompressed_in(shard.arena_mut()))
-                    .map_err(|_| Errno::EIO)?;
-                let srv_id: &_ = shard
-                    .arena_mut()
-                    .alloc_val(srv_id_val)
-                    .map_err(|_| Errno::ENOMEM)?;
-                TlsServerConfig::new(srv_id).with_alpn(alpn)
+                Some(
+                    shard
+                        .arena_mut()
+                        .alloc_val(tls_cfg_val)
+                        .map_err(|_| Errno::ENOMEM)?,
+                )
             } else {
-                return Err(Errno::EINVAL);
+                None
             };
 
-            Some(
-                shard
+            let ctx = shard.reactor().ctx();
+
+            // Watch SIGINT / SIGTERM on shard 0 via signalfd for graceful drain across all shards.
+            let mut term_set = SignalSet::empty();
+            let _ = term_set.insert(Signal::SIGINT);
+            let _ = term_set.insert(Signal::SIGTERM);
+
+            if shard.shard_id().as_u16() == 0
+                && let Ok((sig_cap, _)) = SignalCap::open_masked(term_set)
+            {
+                let _ = shard.spawn(async move {
+                    if let Some(buf) = io_pool.acquire_one() {
+                        let (res, _buf) = sig_cap.recv_one(ctx, buf, None).await;
+                        if res.is_ok() {
+                            SHUTDOWN.store(true, Ordering::Release);
+                        }
+                    }
+                });
+            }
+
+            let base_rng_seed = os_seed_u64(0x544C_535F_2026);
+            if ws_mode {
+                let ws_tls_pools: &_ = shard
                     .arena_mut()
-                    .alloc_val(tls_cfg_val)
-                    .map_err(|_| Errno::ENOMEM)?,
-            )
-        } else {
-            None
-        };
+                    .carve_tls_pools(32, 16, 16)
+                    .and_then(|p| shard.arena_mut().alloc_val(p))
+                    .map_err(|_| Errno::ENOMEM)?;
+                let ws_msg_pool: &_ = shard
+                    .arena_mut()
+                    .carve_pool::<WsMsgBuf>(32)
+                    .and_then(|p| shard.arena_mut().alloc_val(p))
+                    .map_err(|_| Errno::ENOMEM)?;
+                let seed = base_rng_seed ^ u64::from(shard.shard_id().as_u16());
 
-        let ctx = shard.reactor().ctx();
+                let _ = shard.spawn(async move {
+                    let mut accept_idx = 0u64;
+                    loop {
+                        if SHUTDOWN.load(Ordering::Relaxed) {
+                            break;
+                        }
 
-        // Watch SIGINT / SIGTERM on shard 0 via signalfd for graceful drain across all shards.
-        let mut term_set = SignalSet::empty();
-        let _ = term_set.insert(Signal::SIGINT);
-        let _ = term_set.insert(Signal::SIGTERM);
-
-        if shard.shard_id().as_u16() == 0
-            && let Ok((sig_cap, _)) = SignalCap::open_masked(term_set)
-        {
-            let _ = shard.spawn(async move {
-                if let Some(buf) = io_pool.acquire_one() {
-                    let (res, _buf) = sig_cap.recv_one(ctx, buf, None).await;
-                    if res.is_ok() {
-                        SHUTDOWN.store(true, Ordering::Release);
-                    }
-                }
-            });
-        }
-
-        let base_rng_seed = os_seed_u64(0x544C_535F_2026);
-        if ws_mode {
-            let ws_tls_pools: &_ = shard
-                .arena_mut()
-                .carve_tls_pools(32, 16, 16)
-                .and_then(|p| shard.arena_mut().alloc_val(p))
-                .map_err(|_| Errno::ENOMEM)?;
-            let ws_msg_pool: &_ = shard
-                .arena_mut()
-                .carve_pool::<WsMsgBuf>(32)
-                .and_then(|p| shard.arena_mut().alloc_val(p))
-                .map_err(|_| Errno::ENOMEM)?;
-            let seed = base_rng_seed ^ u64::from(shard.shard_id().as_u16());
-
-            let _ = shard.spawn(async move {
-                let mut accept_idx = 0u64;
-                loop {
-                    if SHUTDOWN.load(Ordering::Relaxed) {
-                        break;
-                    }
-
-                    let accept_dl = ctx.deadline_in(Duration::from_millis_saturating(50));
-                    let Ok(conn) = ctx.accept(&listener, Some(accept_dl)).await else {
-                        continue;
-                    };
-
-                    if let Some(trie) = allow_trie
-                        && !tcp_peer_addr(&conn).is_some_and(|p| trie.contains_ip(p.ip()))
-                    {
-                        let _ = CIDR_DENIED_TOTAL.fetch_add(1, Ordering::Relaxed);
-                        let _ = ctx.close_raw(conn.into_raw(), None).await;
-                        continue;
-                    }
-
-                    accept_idx = accept_idx.wrapping_add(1);
-                    let conn_seed =
-                        seed.wrapping_add(accept_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                    let raw_handle = conn.raw_handle();
-
-                    let spawned = ctx.spawn(async move {
-                        let mut rng = Rng::from_seed(Seed::from_u64(conn_seed));
-                        let Some(mut msg_backing) = ws_msg_pool.acquire_one_with(WsMsgBuf::new)
-                        else {
-                            let _ = ctx.close_raw(conn.into_raw(), None).await;
-                            return;
+                        let accept_dl = ctx.deadline_in(Duration::from_millis_saturating(50));
+                        let Ok(conn) = ctx.accept(&listener, Some(accept_dl)).await else {
+                            continue;
                         };
 
-                        let mut msg_buf = ByteBuf::from_uninit_slice(&mut msg_backing.raw);
-                        let io_dl = ctx.deadline_in(Duration::from_secs_saturating(10));
-                        let mut tls_lease = if tls_cfg_opt.is_some() {
-                            let Some(l) = ws_tls_pools.acquire_session() else {
+                        if let Some(trie) = allow_trie
+                            && !tcp_peer_addr(&conn).is_some_and(|p| trie.contains_ip(p.ip()))
+                        {
+                            let _ = CIDR_DENIED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                            let _ = ctx.close_raw(conn.into_raw(), None).await;
+                            continue;
+                        }
+
+                        accept_idx = accept_idx.wrapping_add(1);
+                        let conn_seed =
+                            seed.wrapping_add(accept_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                        let raw_handle = conn.raw_handle();
+
+                        let spawned = ctx.spawn(async move {
+                            let mut rng = Rng::from_seed(Seed::from_u64(conn_seed));
+                            let Some(mut msg_backing) = ws_msg_pool.acquire_one_with(WsMsgBuf::new)
+                            else {
                                 let _ = ctx.close_raw(conn.into_raw(), None).await;
                                 return;
                             };
 
-                            Some(l)
-                        } else {
-                            None
-                        };
+                            let mut msg_buf = ByteBuf::from_uninit_slice(&mut msg_backing.raw);
+                            let io_dl = ctx.deadline_in(Duration::from_secs_saturating(10));
+                            let mut tls_lease = if tls_cfg_opt.is_some() {
+                                let Some(l) = ws_tls_pools.acquire_session() else {
+                                    let _ = ctx.close_raw(conn.into_raw(), None).await;
+                                    return;
+                                };
 
-                        let transport =
-                            if let (Some(tcfg), Some(lease)) = (tls_cfg_opt, tls_lease.as_mut()) {
+                                Some(l)
+                            } else {
+                                None
+                            };
+
+                            let transport = if let (Some(tcfg), Some(lease)) =
+                                (tls_cfg_opt, tls_lease.as_mut())
+                            {
                                 match TlsStream::accept_pooled(
                                     ctx,
                                     io_pool,
@@ -937,126 +946,142 @@ fn main(args: ProcessArgs) -> i32 {
                                 HttpTransport::Plain(conn)
                             };
 
-                        let Ok((_path, mut ws)) = server
-                            .accept_websocket(ctx, transport, None, WsLimits::STANDARD)
-                            .await
-                        else {
-                            return;
-                        };
-
-                        loop {
-                            msg_buf.clear();
-                            let dl = ctx.deadline_in(Duration::from_secs_saturating(10));
-                            match ws
-                                .recv_message(ctx, io_pool, &mut msg_buf, &mut rng, Some(dl))
+                            let Ok((_path, mut ws)) = server
+                                .accept_websocket(ctx, transport, None, WsLimits::STANDARD)
                                 .await
-                            {
-                                Ok((WsMessageKind::Text, n)) => {
-                                    if let Ok(s) = core::str::from_utf8(
-                                        msg_buf.as_bytes().get(..n).unwrap_or(&[]),
-                                    ) {
-                                        let _ =
-                                            ws.send_text(ctx, io_pool, s, &mut rng, Some(dl)).await;
-                                    }
-                                }
-                                Ok((WsMessageKind::Binary, n)) => {
-                                    let _ = ws
-                                        .send_binary(
-                                            ctx,
-                                            io_pool,
+                            else {
+                                return;
+                            };
+
+                            loop {
+                                msg_buf.clear();
+                                let dl = ctx.deadline_in(Duration::from_secs_saturating(10));
+                                match ws
+                                    .recv_message(ctx, io_pool, &mut msg_buf, &mut rng, Some(dl))
+                                    .await
+                                {
+                                    Ok((WsMessageKind::Text, n)) => {
+                                        if let Ok(s) = core::str::from_utf8(
                                             msg_buf.as_bytes().get(..n).unwrap_or(&[]),
-                                            &mut rng,
-                                            Some(dl),
-                                        )
-                                        .await;
+                                        ) {
+                                            let _ = ws
+                                                .send_text(ctx, io_pool, s, &mut rng, Some(dl))
+                                                .await;
+                                        }
+                                    }
+                                    Ok((WsMessageKind::Binary, n)) => {
+                                        let _ = ws
+                                            .send_binary(
+                                                ctx,
+                                                io_pool,
+                                                msg_buf.as_bytes().get(..n).unwrap_or(&[]),
+                                                &mut rng,
+                                                Some(dl),
+                                            )
+                                            .await;
+                                    }
+                                    Ok((WsMessageKind::Close(_), _)) => {
+                                        let _ = ws
+                                            .send_close(
+                                                ctx,
+                                                io_pool,
+                                                WsCloseCode::Normal,
+                                                "",
+                                                &mut rng,
+                                                Some(dl),
+                                            )
+                                            .await;
+                                        break;
+                                    }
+                                    Ok((WsMessageKind::Ping | WsMessageKind::Pong, _)) => {}
+                                    Err(_) => break,
                                 }
-                                Ok((WsMessageKind::Close(_), _)) => {
-                                    let _ = ws
-                                        .send_close(
-                                            ctx,
-                                            io_pool,
-                                            WsCloseCode::Normal,
-                                            "",
-                                            &mut rng,
-                                            Some(dl),
-                                        )
-                                        .await;
-                                    break;
-                                }
-                                Ok((WsMessageKind::Ping | WsMessageKind::Pong, _)) => {}
-                                Err(_) => break,
                             }
+
+                            ws.close(ctx, io_pool, Some(io_dl)).await;
+                        });
+
+                        if spawned.is_err() {
+                            let _ = ctx.close_raw(raw_handle, None).await;
                         }
-
-                        ws.close(ctx, io_pool, Some(io_dl)).await;
-                    });
-
-                    if spawned.is_err() {
-                        let _ = ctx.close_raw(raw_handle, None).await;
                     }
-                }
 
-                let _ = ctx.close_raw(listener.into_raw(), None).await;
-            });
-        } else if let Some(tls_cfg) = tls_cfg_opt {
-            let seed = base_rng_seed ^ u64::from(shard.shard_id().as_u16());
-            let _ = shard.spawn(async move {
-                server
-                    .serve_tls_listener(
-                        ctx,
-                        &listener,
-                        tls_cfg,
-                        clock_ref,
-                        seed,
-                        Some(&SHUTDOWN),
-                        None,
-                        move |req, res| {
-                            if let Some(trie) = allow_trie
-                                && !check_cidr_allow(trie, req)
-                            {
-                                let _ = CIDR_DENIED_TOTAL.fetch_add(1, Ordering::Relaxed);
-                                res.empty(StatusCode::FORBIDDEN);
-                                return;
-                            }
+                    let _ = ctx.close_raw(listener.into_raw(), None).await;
+                });
+            } else if let Some(tls_cfg) = tls_cfg_opt {
+                let seed = base_rng_seed ^ u64::from(shard.shard_id().as_u16());
+                let _ = shard.spawn(async move {
+                    server
+                        .serve_tls_listener(
+                            ctx,
+                            &listener,
+                            tls_cfg,
+                            clock_ref,
+                            seed,
+                            Some(&SHUTDOWN),
+                            None,
+                            move |req, res| {
+                                if let Some(trie) = allow_trie
+                                    && !check_cidr_allow(trie, req)
+                                {
+                                    let _ = CIDR_DENIED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                                    res.empty(StatusCode::FORBIDDEN);
+                                    return;
+                                }
 
-                            router.dispatch(req, res, handle_route);
-                        },
-                    )
-                    .await;
-            });
+                                router.dispatch(req, res, handle_route);
+                            },
+                        )
+                        .await;
+                });
+            } else {
+                let _ = shard.spawn(async move {
+                    server
+                        .serve_listener(
+                            ctx,
+                            &listener,
+                            clock_ref,
+                            Some(&SHUTDOWN),
+                            None,
+                            move |req, res| {
+                                if let Some(trie) = allow_trie
+                                    && !check_cidr_allow(trie, req)
+                                {
+                                    let _ = CIDR_DENIED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                                    res.empty(StatusCode::FORBIDDEN);
+                                    return;
+                                }
+
+                                router.dispatch(req, res, handle_route);
+                            },
+                        )
+                        .await;
+                });
+            }
+
+            let _ = shard.run_until_done()?;
+            Ok(0)
+        });
+
+        if res.is_ok() {
+            0
         } else {
-            let _ = shard.spawn(async move {
-                server
-                    .serve_listener(
-                        ctx,
-                        &listener,
-                        clock_ref,
-                        Some(&SHUTDOWN),
-                        None,
-                        move |req, res| {
-                            if let Some(trie) = allow_trie
-                                && !check_cidr_allow(trie, req)
-                            {
-                                let _ = CIDR_DENIED_TOTAL.fetch_add(1, Ordering::Relaxed);
-                                res.empty(StatusCode::FORBIDDEN);
-                                return;
-                            }
-
-                            router.dispatch(req, res, handle_route);
-                        },
-                    )
-                    .await;
-            });
+            let _ = carbyne_sys::write_stderr_all(b"carbyne_http_server failed\n");
+            1
         }
-
-        let _ = shard.run_until_done()?;
-        Ok(0)
-    });
-
-    if res.is_ok() {
-        0
-    } else {
-        let _ = carbyne_sys::write_stderr_all(b"carbyne_http_server failed\n");
-        1
     }
 }
+
+#[cfg(target_os = "linux")]
+fn main(args: carbyne_sys::ProcessArgs) -> i32 {
+    linux_only::run(args)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main(_args: carbyne_sys::ProcessArgs) -> i32 {
+    let _ = carbyne_cli::parse_u16;
+    let _ = carbyne_sys::write_stderr_all(b"carbyne_http_server requires linux io_uring\n");
+    1
+}
+
+carbyne_sys::entry!(main);

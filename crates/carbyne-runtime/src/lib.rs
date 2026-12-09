@@ -61,9 +61,9 @@ use carbyne_time::{Deadline, Duration, Instant, TimerToken, TimerWheel, TimerWhe
 pub use carbyne_ops as ops;
 #[cfg(target_os = "linux")]
 pub use carbyne_sys::sys::topology::{
-    CoreInfo, CpuSet, ReusePortSteer, SINGLE_SHARD_TOPOLOGY, TopologyConfig, TopologyMap,
-    attach_reuseport_cbpf, parse_cpu_list,
+    CpuSet, ReusePortSteer, attach_reuseport_cbpf, parse_cpu_list,
 };
+pub use carbyne_sys::topology::{CoreInfo, SINGLE_SHARD_TOPOLOGY, TopologyConfig, TopologyMap};
 pub use debug::{
     __CARBYNE_DEBUG_ROOT, DEBUG_ROOT_MAGIC, DEBUG_ROOT_VERSION, DebugRoot, Log2Hist,
     MAX_DEBUG_SHARDS, ShardDebugHeader, TaskExecState, TaskHeader, WaitKind, WaitReason,
@@ -342,7 +342,6 @@ pub(crate) struct ShardState<'a> {
     buggify_prob_ppm: Cell<u32>,
     buggify_hook: Cell<Option<&'a dyn BuggifyHook>>,
 
-    #[cfg(target_os = "linux")]
     topology: Cell<&'a TopologyMap>,
 
     debug_slot: Cell<Option<usize>>,
@@ -557,6 +556,7 @@ impl fmt::Debug for ShardCtx<'_> {
 }
 
 impl<'a> ShardCtx<'a> {
+    #[cfg(target_os = "linux")]
     #[inline]
     pub(crate) const fn raw_state_ptr(self) -> *const () {
         ptr::from_ref(self.state).cast::<()>()
@@ -567,6 +567,7 @@ impl<'a> ShardCtx<'a> {
     /// # Safety
     ///
     /// `raw` must point to a live `ShardState<'a>` on the current shard thread.
+    #[cfg(target_os = "linux")]
     #[inline]
     #[allow(unsafe_code)]
     pub(crate) const unsafe fn from_raw_state_ptr(raw: *const ()) -> Self {
@@ -591,7 +592,6 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Hardware or simulated [`TopologyMap`] (`ctx.topology().shard_for_hash(h)`) for this node.
-    #[cfg(target_os = "linux")]
     #[must_use]
     #[inline]
     pub const fn topology(self) -> &'a TopologyMap {
@@ -3210,7 +3210,6 @@ impl<'a> ShardExecutor<'a> {
             cpu_clock_fn: cfg.cpu_clock_fn,
             buggify_prob_ppm: Cell::new(0),
             buggify_hook: Cell::new(None),
-            #[cfg(target_os = "linux")]
             topology: Cell::new(&SINGLE_SHARD_TOPOLOGY),
             debug_slot: Cell::new(reg_slot),
             slabs,
@@ -3253,7 +3252,6 @@ impl<'a> ShardExecutor<'a> {
     }
 
     /// Binds the node's [`TopologyMap`] so `ctx.topology().shard_for_hash(...)` routes across all shards.
-    #[cfg(target_os = "linux")]
     #[inline]
     pub fn set_topology(&self, topology: &'a TopologyMap) {
         self.state.topology.set(topology);

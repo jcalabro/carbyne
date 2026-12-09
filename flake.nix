@@ -39,14 +39,20 @@
             UV_OFFLINE = "1";
           };
           isLinux = pkgs.stdenv.hostPlatform.isLinux;
+          isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
+          darwinBuildInputs = pkgs.lib.optionals isDarwin [
+            pkgs.apple-sdk_15
+            (pkgs.darwinMinVersionHook "15.4")
+          ];
           pkgsX86 = nixpkgs.legacyPackages.x86_64-linux;
           pkgsArm64 = nixpkgs.legacyPackages.aarch64-linux;
           gnuClosure = if isLinux then pkgs.closureInfo {
             rootPaths = [ pkgs.bashInteractive pkgs.coreutils ];
           } else null;
+          mkDefaultShell = if isDarwin then pkgs.mkShell else pkgs.mkShellNoCC;
         in
         {
-          default = pkgs.mkShellNoCC ({
+          default = mkDefaultShell ({
             packages = [
               rustToolchain
               python
@@ -55,8 +61,10 @@
               pkgs.ty
               pkgs.just
               pkgs.lld
+            ] ++ pkgs.lib.optionals isLinux [
               pkgs.mold-unwrapped
             ];
+            buildInputs = darwinBuildInputs;
 
             RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
           } // pythonEnv);
@@ -68,8 +76,10 @@
               pkgs.uv
               pkgs.just
               pkgs.lld
+            ] ++ pkgs.lib.optionals isLinux [
               pkgs.mold-unwrapped
             ];
+            buildInputs = darwinBuildInputs;
           } // pythonEnv);
         } // pkgs.lib.optionalAttrs isLinux {
           crypto = pkgs.mkShell ({
@@ -88,6 +98,7 @@
             ];
 
             RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
+            CARBYNE_CRYPTO_SHELL = "1";
             CARBYNE_OPENSSL_INCLUDE_DIR = "${pkgs.openssl.dev}/include";
             CARBYNE_OPENSSL_LIB_DIR = "${pkgs.openssl.out}/lib";
             CARBYNE_ARM64_VALGRIND_DIR = "${pkgsArm64.valgrind}";

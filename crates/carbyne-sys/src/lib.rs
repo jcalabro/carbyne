@@ -14,10 +14,13 @@
 
 mod args;
 pub mod cpu;
+mod imp;
 pub mod invariant;
 #[doc(hidden)]
 pub mod mem;
+pub mod process;
 pub mod sys;
+pub mod topology;
 
 use core::fmt;
 
@@ -103,6 +106,30 @@ pub use sys::__carbyne_start;
 #[allow(unused_imports)]
 pub use sys::__carbyne_miri_start;
 
+/// Expands to the object-format link section name for runtime-dispatched ISA kernels.
+///
+/// - Apple Mach-O targets (`macos`, `ios`): `"__TEXT,__carbyne_isa"`
+/// - ELF / COFF / other targets: `".carbyne_isa"`
+#[cfg(target_vendor = "apple")]
+#[macro_export]
+macro_rules! isa_section {
+    () => {
+        "__TEXT,__carbyne_isa"
+    };
+}
+
+/// Expands to the object-format link section name for runtime-dispatched ISA kernels.
+///
+/// - Apple Mach-O targets (`macos`, `ios`): `"__TEXT,__carbyne_isa"`
+/// - ELF / COFF / other targets: `".carbyne_isa"`
+#[cfg(not(target_vendor = "apple"))]
+#[macro_export]
+macro_rules! isa_section {
+    () => {
+        ".carbyne_isa"
+    };
+}
+
 /// Registers `$main: fn(carbyne_sys::ProcessArgs) -> i32` as the program entry point.
 #[macro_export]
 macro_rules! entry {
@@ -139,5 +166,12 @@ macro_rules! entry {
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     let _ = write_stderr_all(b"panic\n");
-    exit(1)
+    #[cfg(target_vendor = "apple")]
+    {
+        imp::darwin::abort()
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        exit(1)
+    }
 }

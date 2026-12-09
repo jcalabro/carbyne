@@ -30,9 +30,15 @@ jobs:
           - name: x86_64-linux
             runner: ubuntu-24.04
             check_all_systems: true
+            check_cross: true
           - name: aarch64-linux
             runner: ubuntu-24.04-arm
             check_all_systems: false
+            check_cross: false
+          - name: aarch64-darwin
+            runner: macos-15
+            check_all_systems: false
+            check_cross: false
 
     steps:
       - name: Checkout
@@ -45,7 +51,7 @@ jobs:
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
-            sandbox = true
+            ${{ runner.os == 'Linux' && 'sandbox = true' || '' }}
 
       - name: Check flake
         run: |
@@ -55,8 +61,12 @@ jobs:
             nix flake check --no-write-lock-file
           fi
 
-      - name: Run checks and ELF invariants
+      - name: Run checks and binary invariants
         run: nix develop --no-write-lock-file --command just check
+
+      - name: Run 7-target cross-check
+        if: matrix.check_cross
+        run: nix develop --no-write-lock-file --command just check-cross
 
   crypto:
     name: Crypto (5-gate audit)

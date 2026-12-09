@@ -366,6 +366,124 @@ impl ProcessArgs {
         }
     }
 
+    /// Constructs `ProcessArgs` from Darwin's C `main(argc, argv, envp, apple)` startup state.
+    ///
+    /// # Safety
+    ///
+    /// `argv` and `envp` must be null or valid NULL-terminated pointer arrays of NUL-terminated
+    /// byte strings valid and immutable for `'static`. If `exec_path` is `Some(p)`, `p` must be
+    /// non-null and point to a NUL-terminated byte string valid and immutable for `'static`.
+    #[cfg(all(target_vendor = "apple", not(test), not(miri), not(feature = "hosted")))]
+    #[must_use]
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn from_darwin_main(
+        arg_count: i32,
+        argv: *const *const u8,
+        envp: *const *const u8,
+        page_size: usize,
+        random: Option<&'static [u8; 16]>,
+        exec_path: Option<*const u8>,
+    ) -> Self {
+        use core::cell::UnsafeCell;
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        struct SyncAux(UnsafeCell<[RawAuxEntry; 3]>);
+        // SAFETY: Written at most once during process startup before any shared borrow is created.
+        unsafe impl Sync for SyncAux {}
+
+        static AUX_INIT: AtomicBool = AtomicBool::new(false);
+        static STARTUP_AUX: SyncAux = SyncAux(UnsafeCell::new([
+            RawAuxEntry {
+                kind: 0,
+                value: ptr::null(),
+            },
+            RawAuxEntry {
+                kind: 0,
+                value: ptr::null(),
+            },
+            RawAuxEntry {
+                kind: 0,
+                value: ptr::null(),
+            },
+        ]));
+
+        let argv_slice: &'static [StackCStr<'static>] = if argv.is_null() {
+            &[]
+        } else {
+            let claimed = usize::try_from(arg_count).unwrap_or(0);
+            // SAFETY: `dyld` passes a NULL-terminated `argv` array valid for `'static`.
+            let scanned = unsafe { scan_null_terminated(argv) };
+            let count = scanned.min(claimed);
+            // SAFETY: `StackCStr<'static>` is `#[repr(transparent)]` over `*const u8`.
+            unsafe { slice::from_raw_parts(argv.cast::<StackCStr<'static>>(), count) }
+        };
+
+        let envp_slice: &'static [StackCStr<'static>] = if envp.is_null() {
+            &[]
+        } else {
+            // SAFETY: `dyld` passes a NULL-terminated `envp` array valid for `'static`.
+            let count = unsafe { scan_null_terminated(envp) };
+            // SAFETY: `StackCStr<'static>` is `#[repr(transparent)]` over `*const u8`.
+            unsafe { slice::from_raw_parts(envp.cast::<StackCStr<'static>>(), count) }
+        };
+
+        let auxv_slice: &'static [RawAuxEntry] = if AUX_INIT.swap(true, Ordering::SeqCst) {
+            &[]
+        } else {
+            let mut entries = [RawAuxEntry {
+                kind: 0,
+                value: ptr::null(),
+            }; 3];
+            let mut len = 0usize;
+
+            if let Some(slot) = entries.get_mut(len) {
+                *slot = RawAuxEntry {
+                    kind: AuxKey::PAGESZ.as_raw(),
+                    value: ptr::without_provenance(page_size),
+                };
+                len += 1;
+            }
+
+            if let Some(rnd) = random
+                && let Some(slot) = entries.get_mut(len)
+            {
+                *slot = RawAuxEntry {
+                    kind: AuxKey::RANDOM.as_raw(),
+                    value: rnd.as_ptr(),
+                };
+                len += 1;
+            }
+
+            if let Some(exec_ptr) = exec_path
+                && !exec_ptr.is_null()
+                && let Some(slot) = entries.get_mut(len)
+            {
+                *slot = RawAuxEntry {
+                    kind: AuxKey::EXECFN.as_raw(),
+                    value: exec_ptr,
+                };
+                len += 1;
+            }
+
+            let dst = STARTUP_AUX.0.get();
+            // SAFETY: Guarded by `AUX_INIT`; written once prior to constructing any `&'static` slice.
+            unsafe {
+                ptr::write(dst, entries);
+            }
+
+            // SAFETY: `STARTUP_AUX` is immutable for the rest of the process lifetime; `len <= 3`.
+            unsafe { slice::from_raw_parts(dst.cast::<RawAuxEntry>(), len) }
+        };
+
+        Self {
+            inner: StackArgs {
+                argv: argv_slice,
+                envp: envp_slice,
+                auxv: auxv_slice,
+            },
+        }
+    }
+
     #[must_use]
     pub const fn argc(self) -> usize {
         self.inner.argc()

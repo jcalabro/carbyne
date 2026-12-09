@@ -74,6 +74,9 @@ def _read_sysfs_int(path: Path) -> int:
 
 
 def detect_preferred_pcore() -> int | None:
+    if sys.platform != "linux":
+        return None
+
     try:
         allowed = sorted(os.sched_getaffinity(0))
     except AttributeError, OSError:
@@ -372,7 +375,7 @@ def _run_direct(exe: Path, bench_args: list[str], pinned_cpu: str | None) -> int
         cpus = set()
 
     def _preexec() -> None:
-        if cpus:
+        if sys.platform == "linux" and cpus:
             os.sched_setaffinity(0, cpus)
 
     proc = subprocess.run(

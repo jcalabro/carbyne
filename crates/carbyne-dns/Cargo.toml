@@ -37,6 +37,10 @@ carbyne-sim = { path = "../carbyne-sim" }
 name = "dns_suite"
 harness = false
 
+[[test]]
+name = "dns_os_suite"
+harness = false
+
 [[bench]]
 name = "dns_bench"
 harness = false

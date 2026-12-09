@@ -412,7 +412,7 @@ fn encrypt_4blocks_portable<const NR_PLUS_1: usize>(
 /// Hardware `x86_64` AES-NI single-block encryption (`NR = 10` for AES-128, `14` for AES-256).
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "aes")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code, clippy::cast_ptr_alignment)]
 unsafe fn __carbyne_isa_aesni_encrypt_block<const NR_PLUS_1: usize>(
@@ -463,7 +463,7 @@ const AVX512_VAES_VPCLMUL: CpuFeatures = AVX512_VAES.union(CpuFeatures::X86_VPCL
 /// permanently resident in the 32-entry AVX-512 register file with zero stack spills.
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,vaes")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -486,7 +486,7 @@ unsafe fn __carbyne_isa_avx512_vaes_ctr32_xor<const NR_PLUS_1: usize>(
     };
 
     #[target_feature(enable = "avx512f")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn bcast_rk<const N: usize>(rks: &[[u8; 16]; N], idx: usize) -> __m512i {
         // SAFETY: caller passes `idx % N < N`.
@@ -495,7 +495,7 @@ unsafe fn __carbyne_isa_avx512_vaes_ctr32_xor<const NR_PLUS_1: usize>(
     }
 
     #[target_feature(enable = "avx512f")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn xor_mem512(base: *mut u8, off: usize, ks: __m512i) {
         // SAFETY: caller guarantees `off + 64` is within `base`'s writable chunk.
@@ -743,7 +743,7 @@ unsafe fn __carbyne_isa_avx512_vaes_ctr32_xor<const NR_PLUS_1: usize>(
 /// `VPCLMULQDQ` GHASH without a second memory pass.
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,vaes,vpclmulqdq")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -783,7 +783,7 @@ unsafe fn __carbyne_isa_avx512_vaes_vpclmul_gcm_crypt<
     }
 
     #[target_feature(enable = "avx512f")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn bcast_rk<const N: usize>(rks: &[[u8; 16]; N], idx: usize) -> __m512i {
         // SAFETY: `idx % N < N`.
@@ -792,7 +792,7 @@ unsafe fn __carbyne_isa_avx512_vaes_vpclmul_gcm_crypt<
     }
 
     #[target_feature(enable = "avx512f,vaes")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn finish_store512<const DEC: bool>(
         base: *mut u8,
@@ -812,7 +812,7 @@ unsafe fn __carbyne_isa_avx512_vaes_vpclmul_gcm_crypt<
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn pack_h4(hp: &[[u64; 2]; 8], base_high: usize) -> __m512i {
         _mm512_set_epi64(
@@ -828,14 +828,14 @@ unsafe fn __carbyne_isa_avx512_vaes_vpclmul_gcm_crypt<
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn derive_m512(p: __m512i, low64_mask: __m512i) -> __m512i {
         _mm512_and_si512(_mm512_xor_si512(p, _mm512_bsrli_epi128::<8>(p)), low64_mask)
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn mul_h8_512(p: __m512i, h8_512: __m512i, m8_512: __m512i, poly512: __m512i) -> __m512i {
         let lo = _mm512_clmulepi64_epi128::<0x00>(p, h8_512);
@@ -852,7 +852,7 @@ unsafe fn __carbyne_isa_avx512_vaes_vpclmul_gcm_crypt<
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn ghash_step_16(
         y: __m128i,
@@ -1243,7 +1243,7 @@ unsafe fn __carbyne_isa_avx512_vaes_vpclmul_gcm_crypt<
 /// remain 100% resident in the 16-register VEX YMM file with zero stack spills.
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "vaes,avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -1404,7 +1404,7 @@ unsafe fn __carbyne_isa_vaes_ctr32_xor<const NR_PLUS_1: usize>(
 /// forwarding stalls) and loads one round key per round so all 8 state registers remain unspilled.
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "aes")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -1426,7 +1426,7 @@ unsafe fn __carbyne_isa_aesni_ctr32_xor<const NR_PLUS_1: usize>(
     };
 
     #[target_feature(enable = "aes")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn bswap_ctr_sse2(v: __m128i) -> __m128i {
         let swapped16 = _mm_or_si128(_mm_slli_epi16::<8>(v), _mm_srli_epi16::<8>(v));
@@ -1565,7 +1565,7 @@ unsafe fn __carbyne_isa_aesni_ctr32_xor<const NR_PLUS_1: usize>(
 /// Hardware `aarch64` `ARMv8` AES single-block encryption.
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "aes")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code, clippy::indexing_slicing)]
 unsafe fn __carbyne_isa_arm_aes_encrypt_block<const NR_PLUS_1: usize>(
@@ -1604,7 +1604,7 @@ unsafe fn __carbyne_isa_arm_aes_encrypt_block<const NR_PLUS_1: usize>(
 /// `aese`+`aesmc` and final `eor`+`eor` pairs adjacent for `ARMv8` macro-op fusion.
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "aes")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code, clippy::indexing_slicing)]
 unsafe fn __carbyne_isa_arm_aes_ctr32_xor<const NR_PLUS_1: usize>(

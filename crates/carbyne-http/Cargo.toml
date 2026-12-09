@@ -53,6 +53,10 @@ bench = false
 name = "http_suite"
 harness = false
 
+[[test]]
+name = "http_os_suite"
+harness = false
+
 [[bench]]
 name = "http_bench"
 harness = false

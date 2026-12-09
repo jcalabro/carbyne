@@ -848,7 +848,6 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                 }
             };
 
-            #[cfg(target_os = "linux")]
             let res = SwarmRunner::run_campaign_parallel_with_progress(
                 camp_cfg,
                 opts.threads,
@@ -856,9 +855,6 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
                 dispatch_seed,
                 reporter,
             );
-
-            #[cfg(not(target_os = "linux"))]
-            let res = SwarmRunner::run_campaign_with_progress(camp_cfg, dispatch_seed, reporter);
             let elapsed_ns = clock.now().saturating_duration_since(t0).as_nanos().max(1);
 
             match res {

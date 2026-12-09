@@ -136,7 +136,7 @@ const AVX512_VPCLMUL: CpuFeatures = CpuFeatures::X86_AVX512F
 /// Hardware `x86_64` AVX-512 + VPCLMULQDQ 16-way (`256`-byte, `4 x __m512i`) aggregated GHASH kernel.
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -160,7 +160,7 @@ unsafe fn __carbyne_isa_avx512_vpclmul_ghash_blocks(
     };
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn pack_h4(hp: &[[u64; 2]; 8], base_high: usize) -> __m512i {
         // Lane 0 (low 128b) = H^(base_high), ..., Lane 3 (high 128b) = H^(base_high - 3).
@@ -177,14 +177,14 @@ unsafe fn __carbyne_isa_avx512_vpclmul_ghash_blocks(
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn derive_m512(p: __m512i, low64_mask: __m512i) -> __m512i {
         _mm512_and_si512(_mm512_xor_si512(p, _mm512_bsrli_epi128::<8>(p)), low64_mask)
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn mul_h8_512(p: __m512i, h8_512: __m512i, m8_512: __m512i, poly512: __m512i) -> __m512i {
         let lo = _mm512_clmulepi64_epi128::<0x00>(p, h8_512);
@@ -201,7 +201,7 @@ unsafe fn __carbyne_isa_avx512_vpclmul_ghash_blocks(
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn hxor_512_to_128(v: __m512i) -> __m128i {
         let v256 = _mm256_xor_si256(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64::<1>(v));
@@ -348,7 +348,7 @@ unsafe fn __carbyne_isa_avx512_vpclmul_ghash_blocks(
 /// Hardware `x86_64` VPCLMULQDQ + AVX2 8-way (`128`-byte, 256-bit YMM) aggregated GHASH kernel.
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "vpclmulqdq,avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -520,7 +520,7 @@ unsafe fn __carbyne_isa_vpclmul_ghash_blocks(
 /// Hardware `x86_64` PCLMULQDQ + SSSE3 8-way aggregated GHASH kernel using pre-reflected `H` powers.
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "pclmulqdq,ssse3")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -540,7 +540,7 @@ unsafe fn __carbyne_isa_pclmul_ghash_blocks(
 
     /// Deferred-XOR Karatsuba accumulation: adds `(lo, mid_raw, hi)` without intermediate `^ lo ^ hi`.
     #[target_feature(enable = "pclmulqdq,ssse3")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn karatsuba_acc(
         x: __m128i,
@@ -561,7 +561,7 @@ unsafe fn __carbyne_isa_pclmul_ghash_blocks(
 
     /// Gueron's fast reflected Montgomery reduction modulo `x^128 + x^127 + x^126 + x^121 + 1`.
     #[target_feature(enable = "pclmulqdq,ssse3")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn reduce_reflected(lo: __m128i, mid_raw: __m128i, hi: __m128i, poly: __m128i) -> __m128i {
         let mid = _mm_xor_si128(mid_raw, _mm_xor_si128(lo, hi));
@@ -656,7 +656,7 @@ unsafe fn __carbyne_isa_pclmul_ghash_blocks(
 /// Hardware `aarch64` `ARMv8 PMULL` 8-way aggregated GHASH kernel using `vmull_p64`.
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "aes")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -673,7 +673,7 @@ unsafe fn __carbyne_isa_arm_pmull_ghash_blocks(
     const POLY_HI: u64 = 0xC200_0000_0000_0000;
 
     #[target_feature(enable = "aes")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
     fn reduce_pmull(lo: u128, mid_raw: u128, hi: u128) -> (u64, u64) {

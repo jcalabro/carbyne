@@ -783,16 +783,10 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
 }
 
 fn test_batch_buf_pipeline_and_foreign_zombie(map: &mut MemoryMap) -> Result<(), i32> {
-    check(size_of::<IoBuf<'static>>() == 2 * size_of::<usize>(), 150)?;
-    check(
-        size_of::<Option<IoBuf<'static>>>() == 2 * size_of::<usize>(),
-        151,
-    )?;
+    check(size_of::<IoBuf<'static>>() == 16, 150)?;
+    check(size_of::<Option<IoBuf<'static>>>() == 16, 151)?;
 
-    check(
-        size_of::<ForeignIoBuf<'static>>() == 2 * size_of::<usize>(),
-        152,
-    )?;
+    check(size_of::<ForeignIoBuf<'static>>() == 16, 152)?;
 
     let mut arena = map.arena();
     let pool = arena

@@ -16,11 +16,11 @@ use carbyne_dns::{DnsError, DnsIo, PreopenedTcpPool, ResolverConfig};
 use carbyne_io::ShardId;
 use carbyne_net::{DnsMessage, DnsName, DnsRecordType, IpAddr, Ipv4Addr, encode_dns_query};
 #[cfg(not(miri))]
-use carbyne_net::{Ipv6Addr, ResolvConfig, SocketAddr, SocketAddrV4};
+use carbyne_net::{Ipv6Addr, ResolvConfig};
 #[cfg(not(miri))]
 use carbyne_rand::{Rng, Seed};
 #[cfg(not(miri))]
-use carbyne_sim::{LinkState, SimConfig, SimEngine, SimNet, SwarmProfile, map_sim_memory};
+use carbyne_sim::{LinkState, SimConfig, SimEngine, SwarmProfile, map_sim_memory};
 use carbyne_sys::ProcessArgs;
 use carbyne_time::{Duration, Instant};
 
@@ -30,8 +30,8 @@ fn check(cond: bool, code: i32) {
     }
 }
 
-fn map_mem(size: usize) -> MemoryMap {
-    let mut cfg = MapConfig::for_page_size(4096);
+fn map_mem(size: usize, page_size: usize) -> MemoryMap {
+    let mut cfg = MapConfig::for_page_size(page_size);
     cfg.guard = GuardPolicy::None;
     cfg.huge_pages = HugePagePolicy::None;
     cfg.prefault = PrefaultPolicy::Lazy;
@@ -43,8 +43,8 @@ fn map_mem(size: usize) -> MemoryMap {
     m
 }
 
-fn test_dns_cache_ttl_and_eviction() {
-    let mut map = map_mem(128 * 1024);
+fn test_dns_cache_ttl_and_eviction(page_size: usize) {
+    let mut map = map_mem(128 * 1024, page_size);
     let mut arena = map.arena();
     let mut cache = arena.carve_dns_cache(4, 0x1122_3344, 0x5566_7788).unwrap();
 
@@ -529,136 +529,13 @@ fn test_dns_sim_swarm_and_determinism() {
     }
 }
 
-#[cfg(not(miri))]
-fn test_dns_real_linux_uring_e2e(args: &ProcessArgs, allow_enosys: bool) {
-    use carbyne_io::{IoPool, IoPoolConfig, bind_tcp_listener, bind_udp_socket};
-    use carbyne_runtime::{RuntimeError, ShardConfig, UringReactor, UringReactorConfig};
-    use carbyne_time::OsClock;
-
-    let Ok(mut map) = MemoryMap::with_config(
-        2 * 1024 * 1024,
-        MapConfig {
-            guard: GuardPolicy::None,
-            huge_pages: HugePagePolicy::None,
-            ..MapConfig::for_page_size(4096)
-        },
-    ) else {
-        carbyne_sys::exit(60);
-    };
-
-    let mut arena = map.arena();
-    let pool_val = IoPool::new_in(&mut arena, IoPoolConfig::page_4k(16, 4096)).unwrap();
-    let pool: &IoPool<'_> = arena.alloc_val(pool_val).unwrap();
-    let mut shard_cfg = ShardConfig::new(ShardId::new(0), Seed::from_u64(0xE2E_0001));
-    shard_cfg.max_tasks = 16;
-    shard_cfg.max_timers = 16;
-    shard_cfg.max_inflight_io = 32;
-    let rcfg_u = UringReactorConfig::new(shard_cfg);
-
-    let mut reactor = match UringReactor::new_in(&mut arena, OsClock::from_args(*args), rcfg_u) {
-        Ok(r) => r,
-        Err(RuntimeError::UnsupportedKernel) if allow_enosys => return,
-        Err(_) => carbyne_sys::exit(61),
-    };
-
-    let loop_any = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-    let Ok((srv_udp, srv_addr)) = bind_udp_socket(loop_any, false) else {
-        carbyne_sys::exit(62);
-    };
-
-    let Ok((srv_tcp, tcp_addr)) = bind_tcp_listener(
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, srv_addr.port())),
-        8,
-        false,
-    ) else {
-        let _ = srv_udp;
-        return;
-    };
-
-    check(tcp_addr.port() == srv_addr.port(), 63);
-    let Ok((cli_udp, _)) = bind_udp_socket(loop_any, false) else {
-        carbyne_sys::exit(64);
-    };
-
-    let mut zone = StaticDnsZone::<8>::new();
-    zone.add_a(
-        DnsName::parse("e2e.carbyne.local").unwrap(),
-        60,
-        Ipv4Addr::new(127, 0, 0, 42),
-    )
-    .unwrap();
-    zone.set_force_udp_truncate(true); // Forces real Linux UDP -> TCP fallback!
-    let zone_ref: &_ = arena.alloc_val(zone).unwrap();
-    let done: &_ = arena.alloc_val(Cell::new(false)).unwrap();
-    let ok_flag: &_ = arena.alloc_val(Cell::new(false)).unwrap();
-
-    let mut resolv = ResolvConfig::new();
-    let _ = resolv.nameservers.try_push(srv_addr);
-    let mut rcfg = ResolverConfig::from_resolv(resolv);
-    rcfg.per_attempt_timeout = Duration::from_secs_saturating(2);
-    let mut rng = Rng::from_seed(Seed::from_u64(0xE2E_D15));
-    let resolver_val = arena.carve_dns_resolver(rcfg, b"", 8, &mut rng).unwrap();
-    let resolver: &_ = arena.alloc_val(resolver_val).unwrap();
-
-    let ctx = reactor.ctx();
-    let _ = ctx.spawn(async move {
-        let dl = ctx.deadline_in(Duration::from_secs_saturating(2));
-        let _ = zone_ref.serve_udp_once(ctx, &srv_udp, pool, Some(dl)).await;
-        let _ = ctx.close_raw(srv_udp.into_raw(), None).await;
-    });
-
-    let _ = ctx.spawn(async move {
-        let dl = ctx.deadline_in(Duration::from_secs_saturating(2));
-        if let Ok(conn) = ctx.accept(&srv_tcp, Some(dl)).await {
-            let _ = zone_ref.serve_tcp_once(ctx, &conn, pool, Some(dl)).await;
-            let _ = ctx.close_raw(conn.into_raw(), None).await;
-        }
-
-        let _ = ctx.close_raw(srv_tcp.into_raw(), None).await;
-    });
-
-    let _ = ctx.spawn(async move {
-        let io = DnsIo::new(ctx, &cli_udp, &carbyne_dns::OsSocketFactory, pool);
-        let mut out: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
-        let res = resolver
-            .resolve_a(&io, &mut rng, "e2e.carbyne.local", &mut out)
-            .await;
-
-        if res == Ok(1)
-            && out.as_slice() == [IpAddr::V4(Ipv4Addr::new(127, 0, 0, 42))]
-            && resolver.stats().tcp_fallbacks == 1
-        {
-            ok_flag.set(true);
-        }
-
-        done.set(true);
-        let _ = ctx.close_raw(cli_udp.into_raw(), None).await;
-    });
-
-    for _ in 0..500 {
-        if done.get() {
-            break;
-        }
-
-        let _ = reactor.tick(true);
-    }
-
-    check(ok_flag.get(), 65);
-    let _ = SimNet::node_ip(0);
-    let mut raw = [MaybeUninit::<u8>::uninit(); 16];
-    let _ = ByteBuf::from_uninit_slice(&mut raw);
-}
-
 fn main(args: ProcessArgs) -> i32 {
-    let allow_enosys = args.args().any(|a| a == b"--allow-enosys");
-    test_dns_cache_ttl_and_eviction();
+    test_dns_cache_ttl_and_eviction(args.page_size());
     #[cfg(not(miri))]
     {
         test_dns_sim_swarm_and_determinism();
-        test_dns_real_linux_uring_e2e(&args, allow_enosys);
     }
 
-    let _ = allow_enosys;
     let _ = carbyne_sys::write_stdout_all(b"dns_suite ok\n");
     0
 }

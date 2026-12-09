@@ -23,13 +23,23 @@ probe_in_nix_store() {
     [[ "$probe_path" == /nix/store/* ]]
 }
 
-if [[ "${UV_PYTHON:-}" == /nix/store/* ]] && probe_in_nix_store; then
+fast_path_ready() {
+    [[ "${UV_PYTHON:-}" == /nix/store/* ]] || return 1
+    probe_in_nix_store || return 1
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        [[ "${MACOSX_DEPLOYMENT_TARGET:-}" == "15.4" ]] || return 1
+        [[ "${SDKROOT:-}" == /nix/store/* ]] || return 1
+    fi
+    return 0
+}
+
+if fast_path_ready; then
     if [[ "$SHELL_NAME" == "qemu" ]]; then
         if [[ -n "${KERNEL_X86_6_1:-}" ]]; then
             exec "$@"
         fi
     elif [[ "$SHELL_NAME" == "crypto" ]]; then
-        if [[ -n "${CARBYNE_OPENSSL_INCLUDE_DIR:-}" ]] && [[ -n "${CARBYNE_ARM64_VALGRIND_DIR:-}" ]]; then
+        if [[ -n "${CARBYNE_CRYPTO_SHELL:-}" ]]; then
             exec "$@"
         fi
     elif [[ "$SHELL_NAME" == "interop" ]]; then
@@ -49,11 +59,19 @@ ENV_FILE="$CACHE_DIR/${SHELL_NAME}.env"
 HASH_FILE="$CACHE_DIR/${SHELL_NAME}.hash"
 PROFILE_LINK="$CACHE_DIR/${SHELL_NAME}-profile"
 
-INPUT_HASH="$(sha256sum \
+hash_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$@"
+    else
+        shasum -a 256 "$@"
+    fi
+}
+
+INPUT_HASH="$(hash_sha256 \
     "$ROOT_DIR/flake.nix" \
     "$ROOT_DIR/flake.lock" \
     "$ROOT_DIR/rust-toolchain.toml" \
-    | sha256sum | awk '{print $1}')"
+    | hash_sha256 | awk '{print $1}')"
 
 refresh_cache() {
     local nix_bin
@@ -108,6 +126,15 @@ if cache_is_stale; then
         refresh_cache
     fi
     release_lock
+fi
+
+# `nix print-dev-env` emits Bash 4+ syntax (e.g. `;&` in `substituteStream`), which fails
+# under macOS's `/bin/bash` 3.2. Re-exec through the devShell's pinned Nix bash when needed.
+if (( BASH_VERSINFO[0] < 4 )); then
+    NIX_BASH="$(awk -F"'" '/^BASH=/{print $2; exit}' "$ENV_FILE")"
+    if [[ -n "$NIX_BASH" && -x "$NIX_BASH" ]]; then
+        exec "$NIX_BASH" "$0" "$SHELL_NAME" "$PROBE_BIN" "$@"
+    fi
 fi
 
 # Clear outer toolchain vars before loading the isolated Nix devShell environment.

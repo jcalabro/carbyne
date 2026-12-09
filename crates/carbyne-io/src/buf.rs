@@ -730,7 +730,7 @@ pub(super) struct RawIoLease<'pool> {
 }
 
 const _: () = {
-    assert!(size_of::<RawIoLease<'static>>() == 2 * size_of::<usize>());
+    assert!(size_of::<RawIoLease<'static>>() == 16);
 };
 
 impl<'pool> RawIoLease<'pool> {
@@ -804,8 +804,8 @@ pub struct IoBuf<'pool> {
 }
 
 const _: () = {
-    assert!(size_of::<IoBuf<'static>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Option<IoBuf<'static>>>() == 2 * size_of::<usize>());
+    assert!(size_of::<IoBuf<'static>>() == 16);
+    assert!(size_of::<Option<IoBuf<'static>>>() == 16);
 };
 
 impl fmt::Debug for IoBuf<'_> {
@@ -1329,8 +1329,8 @@ pub struct ForeignIoBuf<'pool> {
 }
 
 const _: () = {
-    assert!(size_of::<ForeignIoBuf<'static>>() == 2 * size_of::<usize>());
-    assert!(size_of::<Option<ForeignIoBuf<'static>>>() == 2 * size_of::<usize>());
+    assert!(size_of::<ForeignIoBuf<'static>>() == 16);
+    assert!(size_of::<Option<ForeignIoBuf<'static>>>() == 16);
 };
 
 // SAFETY: `ForeignIoBuf` uniquely owns `[slot_ptr..slot_ptr + capacity]` and never accesses non-atomic

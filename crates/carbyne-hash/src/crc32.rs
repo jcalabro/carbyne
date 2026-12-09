@@ -199,7 +199,7 @@ pub const fn crc32_combine(mut crc1: u32, crc2: u32, mut len2: usize) -> u32 {
 /// Hardware `ARMv8` IEEE CRC32 kernel.
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "crc")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code)]
 fn __carbyne_isa_arm_crc32(init: u32, data: &[u8]) -> u32 {

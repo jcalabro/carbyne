@@ -1397,6 +1397,7 @@ fn test_zipf_continuity_and_extremes() -> Result<(), i32> {
 
 /// Builds a synthetic 8-byte-aligned ELF64 vDSO image in `buf` for both positive (`DT_HASH`
 /// and `DT_GNU_HASH`-only) and adversarial negative/fuzz tests (including under Miri!).
+#[cfg(target_os = "linux")]
 fn build_synthetic_vdso_elf(use_gnu_hash_only: bool) -> ([u64; 128], usize) {
     #[cfg(target_arch = "x86_64")]
     const EM_ARCH: u16 = 62;
@@ -1511,15 +1512,24 @@ fn build_synthetic_vdso_elf(use_gnu_hash_only: bool) -> ([u64; 128], usize) {
     (words, FN_OFF)
 }
 
+#[cfg(target_os = "linux")]
 fn words_as_bytes(words: &[u64; 128], out: &mut [u8; 1024]) {
     for (chunk, &w) in out.as_chunks_mut::<8>().0.iter_mut().zip(words.iter()) {
         *chunk = w.to_le_bytes();
     }
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C, align(8))]
 struct AlignedElfBuf([u8; 1024]);
 
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::unnecessary_wraps)]
+const fn test_vdso_elf_parser_and_fuzz() -> Result<(), i32> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn test_vdso_elf_parser_and_fuzz() -> Result<(), i32> {
     // 1. Valid SysV `DT_HASH` ELF64 vDSO resolves to exact `FN_OFF`.
     let (sysv_words, want_off) = build_synthetic_vdso_elf(false);

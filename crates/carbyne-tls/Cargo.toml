@@ -43,6 +43,10 @@ carbyne-sim = { path = "../carbyne-sim" }
 name = "tls_suite"
 harness = false
 
+[[test]]
+name = "tls_os_suite"
+harness = false
+
 [[bench]]
 name = "tls_bench"
 harness = false

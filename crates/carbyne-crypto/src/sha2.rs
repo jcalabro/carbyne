@@ -427,7 +427,7 @@ fn compress_sha256_scalar(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
 /// Hardware `x86_64` SHA-NI + SSE4.1 SHA-256 block compression kernel.
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "sha,sse4.1")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -444,7 +444,7 @@ unsafe fn __carbyne_isa_sha_ni_sha256_blocks(state: &mut [u32; 8], blocks: &[[u8
     };
 
     #[target_feature(enable = "sse4.1")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn k4(i: usize) -> __m128i {
         _mm_set_epi32(
@@ -592,7 +592,7 @@ unsafe fn __carbyne_isa_sha_ni_sha256_blocks(state: &mut [u32; 8], blocks: &[[u8
 /// Hardware `aarch64` `ARMv8` SHA2 SHA-256 block compression kernel.
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "sha2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code, clippy::indexing_slicing)]
 unsafe fn __carbyne_isa_arm_sha256_blocks(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
@@ -989,7 +989,7 @@ fn compress_sha512_portable(state: &mut [u64; 8], blocks: &[[u8; 128]]) {
 /// schedule interleaved with rounds, BMI2 `rorx` non-destructive rotates, and BMI1 `andn` `Ch`).
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,bmi1,bmi2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,

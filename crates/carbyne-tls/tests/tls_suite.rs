@@ -1763,7 +1763,7 @@ fn test_adversarial_security(arena: &mut Arena<'_>) {
 // 5. Seeded Fuzz + PROT_NONE Guard-Page Boundary Test
 // =============================================================================
 
-fn test_fuzz_and_guard_pages(arena: &mut Arena<'_>) {
+fn test_fuzz_and_guard_pages(arena: &mut Arena<'_>, page_size: usize) {
     let mut rng = rng_u64(0xF022_7151_3377);
     let k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut rng));
     let mut cert_der = [0u8; 8192];
@@ -1853,33 +1853,35 @@ fn test_fuzz_and_guard_pages(arena: &mut Arena<'_>) {
         AlertLevel::Warning,
     );
 
-    #[cfg(all(not(miri), target_os = "linux"))]
+    #[cfg(not(miri))]
     {
         let mut map = MemoryMap::with_config(
-            4096,
+            page_size,
             MapConfig {
                 guard: GuardPolicy::Pages(1),
                 huge_pages: HugePagePolicy::None,
-                ..MapConfig::for_page_size(4096)
+                ..MapConfig::for_page_size(page_size)
             },
         )
         .expect("guard map");
         let mut guard_arena = map.arena();
-        let page = guard_arena.alloc_zeroed::<u8>(4096).expect("page");
+        let page = guard_arena.alloc_zeroed::<u8>(page_size).expect("page");
 
         for tail_len in [0usize, 1, 2, 4, 5, 16, 64, 255] {
-            let start = 4096 - tail_len;
-            rng.fill_bytes(&mut page[start..4096]);
-            let slice = &page[start..4096];
+            let start = page_size - tail_len;
+            rng.fill_bytes(&mut page[start..page_size]);
+            let slice = &page[start..page_size];
             let _ = parse_cert_der(slice);
             srv.reset_server(srv_hs, &scfg);
             let _ = srv.feed_server(srv_hs, slice, &scfg, now_ts(), &mut rng);
         }
     }
+    #[cfg(miri)]
+    let _ = page_size;
 }
 
 // =============================================================================
-// 6. SimEngine Swarm DST Fault Gauntlet & Real Linux io_uring E2E
+// 6. SimEngine Swarm DST Fault Gauntlet
 // =============================================================================
 
 #[cfg(not(miri))]
@@ -1887,18 +1889,15 @@ mod async_tests {
     use core::cell::Cell;
 
     use super::{
-        ArenaTlsExt, CertBuilderParams, CipherSuite, ClientConfig, GuardPolicy, HugePagePolicy,
-        IpAddr, Ipv4Addr, KeyExchangePolicy, MapConfig, MemoryMap, MlDsa65SigningKey, NOT_AFTER,
-        NOT_BEFORE, NamedGroup, ProcessArgs, Seed, ServerConfig, ServerName, TlsIdentity,
-        TlsSigningKey, TrustStore, UnixTimestamp, build_cert_into, invariant, invariant_eq, now_ts,
-        rng_u64,
+        ArenaTlsExt, CertBuilderParams, CipherSuite, ClientConfig, KeyExchangePolicy,
+        MlDsa65SigningKey, NOT_AFTER, NOT_BEFORE, NamedGroup, Seed, ServerConfig, ServerName,
+        TlsIdentity, TlsSigningKey, TrustStore, UnixTimestamp, build_cert_into, invariant,
+        invariant_eq, now_ts, rng_u64,
     };
-    use carbyne_io::{IoPool, IoPoolConfig, StreamBuf, bind_tcp_listener, open_tcp_socket};
-    use carbyne_net::{SocketAddr, SocketAddrV4};
-    use carbyne_runtime::{RuntimeError, ShardConfig, UringReactor, UringReactorConfig};
+    use carbyne_io::StreamBuf;
     use carbyne_sim::{LinkState, SimConfig, SimEngine, SwarmProfile};
     use carbyne_sys::ShardId;
-    use carbyne_time::{Duration, OsClock};
+    use carbyne_time::Duration;
     use carbyne_tls::TlsStream;
 
     fn run_sim_tls_once(
@@ -2219,180 +2218,6 @@ mod async_tests {
                 run_sim_tls_once(seed, KeyExchangePolicy::PqFirst, 200_000, 0, 50_000, false);
             invariant!(tamper_res.is_err());
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn test_linux_uring_e2e(args: &ProcessArgs, allow_enosys: bool) {
-        let mut map = MemoryMap::with_config(
-            4 * 1024 * 1024,
-            MapConfig {
-                guard: GuardPolicy::None,
-                huge_pages: HugePagePolicy::None,
-                ..MapConfig::for_page_size(4096)
-            },
-        )
-        .expect("uring map");
-        let mut arena = map.arena();
-        let pool_val = IoPool::new_in(&mut arena, IoPoolConfig::page_4k(16, 4096)).expect("pool");
-        let pool: &IoPool<'_> = arena.alloc_val(pool_val).expect("pool ref");
-        let mut shard_cfg = ShardConfig::new(ShardId::new(0), Seed::from_u64(0xE2E_7150));
-        shard_cfg.max_tasks = 16;
-        shard_cfg.max_timers = 16;
-        shard_cfg.max_inflight_io = 32;
-        let rcfg_u = UringReactorConfig::new(shard_cfg);
-
-        let mut reactor = match UringReactor::new_in(&mut arena, OsClock::from_args(*args), rcfg_u)
-        {
-            Ok(r) => r,
-            Err(RuntimeError::UnsupportedKernel) if allow_enosys => return,
-            Err(_) => carbyne_sys::exit(201),
-        };
-
-        let mut rng = rng_u64(0xE2E0_7150);
-        let root_k = TlsSigningKey::MlDsa65(MlDsa65SigningKey::generate(&mut rng).0);
-        let leaf_k = TlsSigningKey::MlDsa65(MlDsa65SigningKey::generate(&mut rng).0);
-        let mut root_der = [0u8; 8192];
-        let mut leaf_der = [0u8; 8192];
-
-        let rlen = build_cert_into(
-            &CertBuilderParams {
-                serial: 1,
-                subject_cn: "uring-root",
-                issuer_cn: "uring-root",
-                not_before: UnixTimestamp::from_secs(NOT_BEFORE),
-                not_after: UnixTimestamp::from_secs(NOT_AFTER),
-                is_ca: true,
-                path_len: Some(0),
-                server_auth: false,
-                client_auth: false,
-                san_dns: &[],
-                san_ips: &[],
-            },
-            &root_k,
-            &root_k,
-            &mut rng,
-            &mut root_der,
-        );
-
-        let llen = build_cert_into(
-            &CertBuilderParams {
-                serial: 2,
-                subject_cn: "uring-leaf",
-                issuer_cn: "uring-root",
-                not_before: UnixTimestamp::from_secs(NOT_BEFORE),
-                not_after: UnixTimestamp::from_secs(NOT_AFTER),
-                is_ca: false,
-                path_len: None,
-                server_auth: true,
-                client_auth: false,
-                san_dns: &["localhost"],
-                san_ips: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-            },
-            &leaf_k,
-            &root_k,
-            &mut rng,
-            &mut leaf_der,
-        );
-
-        let (listener, listen_addr) = bind_tcp_listener(
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
-            16,
-            false,
-        )
-        .expect("bind");
-        let cli_sock = open_tcp_socket(carbyne_net::IpVersion::V4).expect("cli sock");
-
-        let (cli_tls, cli_hs, cli_rx) = arena.carve_tls_workspace().expect("cli tls");
-        let (srv_tls, srv_hs, srv_rx) = arena.carve_tls_workspace().expect("srv tls");
-        let root_slice = arena.alloc_copied(rlen, 0u8).expect("rs");
-        root_slice.copy_from_slice(&root_der[..rlen]);
-        let leaf_slice = arena.alloc_copied(llen, 0u8).expect("ls");
-        leaf_slice.copy_from_slice(&leaf_der[..llen]);
-        let leaf_k_ref: &_ = arena.alloc_val(leaf_k).expect("lk");
-        let srv_id: &_ = arena
-            .alloc_val(TlsIdentity::new(&[leaf_slice], leaf_k_ref).expect("srv_id"))
-            .expect("sid");
-        let scfg: &_ = arena
-            .alloc_val(ServerConfig::new(srv_id).with_alpn(&["h2"]))
-            .expect("scfg");
-        let mut trust_val = TrustStore::new();
-        trust_val.add_der(root_slice).expect("trust");
-        let trust: &_ = arena.alloc_val(trust_val).expect("t");
-        let ccfg: &_ = arena
-            .alloc_val(ClientConfig::new(trust).with_alpn(&["h2"]))
-            .expect("ccfg");
-        let ok_flag: &_ = arena.alloc_val(Cell::new(false)).expect("ok");
-
-        let ctx = reactor.ctx();
-        let _ = ctx.spawn(async move {
-            let mut srng = rng_u64(0xE2E1);
-            let conn = ctx.accept(&listener, None).await.expect("accept");
-            let mut tls = TlsStream::accept(
-                ctx,
-                pool,
-                conn,
-                srv_tls,
-                srv_hs,
-                srv_rx,
-                scfg,
-                now_ts(),
-                &mut srng,
-                None,
-            )
-            .await
-            .expect("tls accept");
-            let mut buf = [0u8; 64];
-            let n = tls
-                .read_some(ctx, pool, &mut buf, None)
-                .await
-                .expect("read");
-            tls.write_all(ctx, pool, &buf[..n], None)
-                .await
-                .expect("write");
-            tls.shutdown(ctx, pool, None).await.expect("shutdown");
-            let (conn, _) = tls.into_inner();
-            let _ = ctx.close_raw(conn.into_raw(), None).await;
-            let _ = ctx.close_raw(listener.into_raw(), None).await;
-        });
-
-        let _ = ctx.spawn(async move {
-            let mut crng = rng_u64(0xE2E2);
-            ctx.connect(&cli_sock, listen_addr, None)
-                .await
-                .expect("connect");
-            let sni = ServerName::parse("localhost").expect("sni");
-            let mut tls = TlsStream::connect(
-                ctx,
-                pool,
-                cli_sock,
-                cli_tls,
-                cli_hs,
-                cli_rx,
-                ccfg,
-                &sni,
-                now_ts(),
-                &mut crng,
-                None,
-            )
-            .await
-            .expect("tls connect");
-            let info = tls.handshake_info().expect("info");
-            invariant_eq!(info.named_group, NamedGroup::X25519MlKem768);
-            invariant_eq!(info.cipher_suite, CipherSuite::TlsAes256GcmSha384);
-            tls.write_all(ctx, pool, b"io_uring pq tls 1.3!", None)
-                .await
-                .expect("w");
-            let mut buf = [0u8; 64];
-            let n = tls.read_some(ctx, pool, &mut buf, None).await.expect("r");
-            invariant_eq!(&buf[..n], b"io_uring pq tls 1.3!");
-            tls.shutdown(ctx, pool, None).await.expect("sd");
-            let (conn, _) = tls.into_inner();
-            let _ = ctx.close_raw(conn.into_raw(), None).await;
-            ok_flag.set(true);
-        });
-
-        let _ = reactor.run_until_done();
-        invariant!(ok_flag.get());
     }
 
     pub(super) fn test_truncation_attack_and_aead_limits() {
@@ -3764,7 +3589,7 @@ fn test_psk_resumption_and_stek_rotation(arena: &mut Arena<'_>, sub_part: u8) {
 
 #[cfg(not(miri))]
 #[allow(clippy::too_many_lines)]
-fn test_custom_crypto_provider_and_signer() {
+fn test_custom_crypto_provider_and_signer(page_size: usize) {
     use carbyne_crypto::mldsa::MlDsa65SigningKey;
     use carbyne_crypto::{
         CryptoProvider, KexGroup, NativeCrypto, NativeEphemeralKx, NativeVerifyingKey,
@@ -3888,7 +3713,7 @@ fn test_custom_crypto_provider_and_signer() {
         MapConfig {
             guard: GuardPolicy::None,
             huge_pages: HugePagePolicy::None,
-            ..MapConfig::for_page_size(4096)
+            ..MapConfig::for_page_size(page_size)
         },
     )
     .expect("2 MiB map");
@@ -4064,7 +3889,7 @@ fn test_custom_crypto_provider_and_signer() {
 
 #[cfg(not(miri))]
 #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
-fn test_c10k_arena_memory_density() {
+fn test_c10k_arena_memory_density(page_size: usize) {
     use carbyne_tls::ConnectedRecord;
 
     invariant!(size_of::<TlsConn>() <= 1024);
@@ -4074,7 +3899,7 @@ fn test_c10k_arena_memory_density() {
         MapConfig {
             guard: GuardPolicy::None,
             huge_pages: HugePagePolicy::None,
-            ..MapConfig::for_page_size(4096)
+            ..MapConfig::for_page_size(page_size)
         },
     )
     .expect("16 MiB map");
@@ -4743,7 +4568,7 @@ fn alloc_cert_in<'a>(
     dst
 }
 
-fn test_webpki_dag_path_building_and_indexed_trust_store(sub_part: u8) {
+fn test_webpki_dag_path_building_and_indexed_trust_store(sub_part: u8, page_size: usize) {
     use carbyne_crypto::asn1::{tag, write_der_oid, write_der_tlv};
 
     let mut map = MemoryMap::with_config(
@@ -4751,7 +4576,7 @@ fn test_webpki_dag_path_building_and_indexed_trust_store(sub_part: u8) {
         MapConfig {
             guard: GuardPolicy::None,
             huge_pages: HugePagePolicy::None,
-            ..MapConfig::for_page_size(4096)
+            ..MapConfig::for_page_size(page_size)
         },
     )
     .expect("dag map");
@@ -5377,13 +5202,13 @@ fn test_webpki_dag_path_building_and_indexed_trust_store(sub_part: u8) {
     }
 }
 
-fn test_ocsp_stapling_and_crl_revocation(sub_part: u8) {
+fn test_ocsp_stapling_and_crl_revocation(sub_part: u8, page_size: usize) {
     let mut map = MemoryMap::with_config(
         2 * 1024 * 1024,
         MapConfig {
             guard: GuardPolicy::None,
             huge_pages: HugePagePolicy::None,
-            ..MapConfig::for_page_size(4096)
+            ..MapConfig::for_page_size(page_size)
         },
     )
     .expect("ocsp map");
@@ -5985,7 +5810,7 @@ fn test_ocsp_stapling_and_crl_revocation(sub_part: u8) {
 }
 
 #[allow(clippy::cast_possible_truncation)]
-fn test_rfc8879_compressed_certificates_and_zip_bombs() {
+fn test_rfc8879_compressed_certificates_and_zip_bombs(page_size: usize) {
     use carbyne_alloc::Align;
     use carbyne_compress::Level;
     use carbyne_compress::deflate::zlib_compress_in;
@@ -5996,7 +5821,7 @@ fn test_rfc8879_compressed_certificates_and_zip_bombs() {
         MapConfig {
             guard: GuardPolicy::None,
             huge_pages: HugePagePolicy::None,
-            ..MapConfig::for_page_size(4096)
+            ..MapConfig::for_page_size(page_size)
         },
     )
     .expect("comp map");
@@ -6502,13 +6327,13 @@ fn test_rfc8879_compressed_certificates_and_zip_bombs() {
     );
 }
 
-fn test_task7_fuzzer_regressions() {
+fn test_task7_fuzzer_regressions(page_size: usize) {
     let mut map = MemoryMap::with_config(
         2 * 1024 * 1024,
         MapConfig {
             guard: GuardPolicy::None,
             huge_pages: HugePagePolicy::None,
-            ..MapConfig::for_page_size(4096)
+            ..MapConfig::for_page_size(page_size)
         },
     )
     .expect("reg map");
@@ -6690,11 +6515,10 @@ fn test_task7_fuzzer_regressions() {
 }
 
 fn main(args: ProcessArgs) -> i32 {
-    let mut allow_enosys = false;
+    let page_size = args.page_size();
     let mut miri_part: u8 = 0;
     for arg in args.args() {
         match arg {
-            b"--allow-enosys" => allow_enosys = true,
             b"--miri-part=1" => miri_part = 1,
             b"--miri-part=2" => miri_part = 2,
             b"--miri-part=3" => miri_part = 3,
@@ -6726,7 +6550,7 @@ fn main(args: ProcessArgs) -> i32 {
         MapConfig {
             guard: GuardPolicy::None,
             huge_pages: HugePagePolicy::None,
-            ..MapConfig::for_page_size(4096)
+            ..MapConfig::for_page_size(page_size)
         },
     )
     .expect("map");
@@ -6747,8 +6571,8 @@ fn main(args: ProcessArgs) -> i32 {
     }
 
     if miri_part == 0 || miri_part == 3 {
-        test_fuzz_and_guard_pages(&mut arena);
-        test_task7_fuzzer_regressions();
+        test_fuzz_and_guard_pages(&mut arena, page_size);
+        test_task7_fuzzer_regressions(page_size);
     }
 
     if miri_part == 0 {
@@ -6762,40 +6586,34 @@ fn main(args: ProcessArgs) -> i32 {
     }
 
     if miri_part == 0 {
-        test_webpki_dag_path_building_and_indexed_trust_store(0);
+        test_webpki_dag_path_building_and_indexed_trust_store(0, page_size);
     } else if (8..=10).contains(&miri_part) {
-        test_webpki_dag_path_building_and_indexed_trust_store(miri_part - 7);
+        test_webpki_dag_path_building_and_indexed_trust_store(miri_part - 7, page_size);
     }
 
     if miri_part == 0 || miri_part == 11 {
         #[cfg(not(miri))]
-        test_rfc8879_compressed_certificates_and_zip_bombs();
+        test_rfc8879_compressed_certificates_and_zip_bombs(page_size);
         #[cfg(miri)]
         let _ = test_rfc8879_compressed_certificates_and_zip_bombs;
         test_adversarial_security(&mut arena);
     }
 
     if miri_part == 0 {
-        test_ocsp_stapling_and_crl_revocation(0);
+        test_ocsp_stapling_and_crl_revocation(0, page_size);
     } else if (12..=16).contains(&miri_part) {
-        test_ocsp_stapling_and_crl_revocation(miri_part - 11);
+        test_ocsp_stapling_and_crl_revocation(miri_part - 11, page_size);
     }
 
     #[cfg(not(miri))]
     if miri_part == 0 {
-        test_custom_crypto_provider_and_signer();
-        test_c10k_arena_memory_density();
+        test_custom_crypto_provider_and_signer(page_size);
+        test_c10k_arena_memory_density(page_size);
         async_tests::test_sim_swarm_dst();
         async_tests::test_truncation_attack_and_aead_limits();
         async_tests::test_handshake_pool_backpressure_sim();
         async_tests::test_sim_psk_resumption_and_stek_rotation();
-
-        #[cfg(target_os = "linux")]
-        async_tests::test_linux_uring_e2e(&args, allow_enosys);
     }
-
-    #[cfg(not(all(not(miri), target_os = "linux")))]
-    let _ = allow_enosys;
 
     let _ = write_stdout_all(b"tls_suite ok\n");
     0

@@ -54,11 +54,14 @@ STACKED_SUITES: Final[tuple[str, ...]] = (
     "uring_torture_suite",
     "rt_conformance_suite",
     "smp_suite",
+    "smp_linux_suite",
     "process_signal_cli_suite",
     "e2e_flagship_suite",
     "storage_dst_suite",
+    "golden_digests",
 )
 
+MIRI_TARGET: Final[str] = "x86_64-unknown-linux-gnu"
 SB_FLAGS: Final[str] = "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"
 TB_FLAGS: Final[str] = f"{SB_FLAGS} -Zmiri-tree-borrows"
 UNSET_ENV: Final[tuple[str, ...]] = ("RUST_SRC_PATH",)
@@ -113,11 +116,11 @@ UNSAFE_DUAL_SPECS: Final[tuple[JobSpec, ...]] = (
     JobSpec("rt_executor_suite", 44, 4, ("--miri-part=6",), "[part 6/8]"),
     JobSpec("rt_executor_suite", 72, 14, ("--miri-part=7",), "[part 7/8]"),
     JobSpec("rt_executor_suite", 58, 6, ("--miri-part=8",), "[part 8/8]"),
-    JobSpec("smp_suite", 1, 1, ("--miri-part=1",), "[part 1/3]"),
-    JobSpec("smp_suite", 74, 35, ("--miri-part=2",), "[part 2/3]"),
-    JobSpec("smp_suite", 60, 5, ("--miri-part=3",), "[part 3/3]"),
+    JobSpec("smp_linux_suite", 1, 1, ("--miri-part=1",), "[part 1/3]"),
+    JobSpec("smp_linux_suite", 74, 35, ("--miri-part=2",), "[part 2/3]"),
+    JobSpec("smp_linux_suite", 60, 5, ("--miri-part=3",), "[part 3/3]"),
     JobSpec(
-        "smp_suite",
+        "smp_linux_suite",
         10,
         3,
         ("--miri-weak-mem",),
@@ -125,7 +128,7 @@ UNSAFE_DUAL_SPECS: Final[tuple[JobSpec, ...]] = (
         "-Zmiri-many-seeds=0..2",
     ),
     JobSpec(
-        "smp_suite",
+        "smp_linux_suite",
         9,
         3,
         ("--miri-weak-mem",),
@@ -191,6 +194,12 @@ PURE_SAFE_SPECS: Final[tuple[JobSpec, ...]] = (
     JobSpec("dns_suite", 2, 1),
     JobSpec("storage_suite", 5, 3),
     JobSpec("storage_dst_suite", 18, 8),
+    JobSpec("smp_suite", 1, 1),
+    JobSpec("golden_digests", 20, 14, ("--miri-part=1",), "[part 1/5]"),
+    JobSpec("golden_digests", 40, 29, ("--miri-part=2",), "[part 2/5]"),
+    JobSpec("golden_digests", 10, 6, ("--miri-part=3",), "[part 3/5]"),
+    JobSpec("golden_digests", 110, 85, ("--miri-part=4",), "[part 4/5]"),
+    JobSpec("golden_digests", 130, 110, ("--miri-part=5",), "[part 5/5]"),
 )
 
 SB_ONLY_SPECS: Final[tuple[JobSpec, ...]] = (JobSpec("minimal_entry", 1, 1),)
@@ -413,7 +422,7 @@ def main() -> int:
 
     env = _base_miri_env()
     sysroot = run_cmd(
-        [cargo, "miri", "setup", "--print-sysroot"],
+        [cargo, "miri", "setup", "--target", MIRI_TARGET, "--print-sysroot"],
         env=env,
         unset_env=UNSET_ENV,
     ).stdout.strip()
@@ -427,7 +436,15 @@ def main() -> int:
     build_env = dict(env)
     build_env["MIRIFLAGS"] = SB_FLAGS
 
-    build_cmd = [cargo, "miri", "test", "--no-run", "--message-format=json"]
+    build_cmd = [
+        cargo,
+        "miri",
+        "test",
+        "--target",
+        MIRI_TARGET,
+        "--no-run",
+        "--message-format=json",
+    ]
     if packages:
         for pkg in packages:
             build_cmd.extend(["-p", pkg])
@@ -437,7 +454,7 @@ def main() -> int:
         build_cmd.extend(["--workspace", "--tests"])
 
     build_out = run_cmd(build_cmd, env=build_env, unset_env=UNSET_ENV).stdout
-    binaries = parse_cargo_binaries(build_out)
+    binaries = parse_cargo_binaries(build_out, target_triple=MIRI_TARGET)
     selected_suites = (
         tuple(s for s in STACKED_SUITES if s in binaries) if packages else STACKED_SUITES
     )

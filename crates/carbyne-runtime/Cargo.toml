@@ -48,6 +48,10 @@ harness = false
 name = "smp_suite"
 harness = false
 
+[[test]]
+name = "smp_linux_suite"
+harness = false
+
 [[bench]]
 name = "domain_bench"
 harness = false

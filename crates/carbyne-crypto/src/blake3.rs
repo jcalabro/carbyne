@@ -235,7 +235,7 @@ fn compress_chunk_scalar(
 /// Hardware `AVX-512F` 16-way parallel BLAKE3 chunk compression kernel (hashes 16 full 1024-byte chunks).
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -259,7 +259,7 @@ unsafe fn __carbyne_isa_avx512_blake3_hash16(
     };
 
     #[target_feature(enable = "avx512f")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn load512(chunk: &[u8; CHUNK_LEN], off: usize) -> __m512i {
         let ptr = chunk[off..off + 64].as_ptr().cast::<__m512i>();
@@ -268,7 +268,7 @@ unsafe fn __carbyne_isa_avx512_blake3_hash16(
     }
 
     #[target_feature(enable = "avx512f")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn transpose4_in128(
         r0: __m512i,
@@ -290,7 +290,7 @@ unsafe fn __carbyne_isa_avx512_blake3_hash16(
     }
 
     #[target_feature(enable = "avx512f")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn load_transpose16(chunks: &[[u8; CHUNK_LEN]; 16], off: usize, m: &mut [__m512i; 16]) {
         let (u0, u1, u2, u3) = transpose4_in128(
@@ -457,7 +457,7 @@ unsafe fn __carbyne_isa_avx512_blake3_hash16(
 /// Hardware `AVX2` 8-way parallel BLAKE3 chunk compression kernel (hashes 8 full 1024-byte chunks).
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -482,7 +482,7 @@ unsafe fn __carbyne_isa_avx2_blake3_hash8(
     };
 
     #[target_feature(enable = "avx2")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn load256(chunk: &[u8; CHUNK_LEN], off: usize) -> __m256i {
         let ptr = chunk[off..off + 32].as_ptr().cast::<__m256i>();
@@ -492,7 +492,7 @@ unsafe fn __carbyne_isa_avx2_blake3_hash8(
 
     /// Loads 8 × 32-byte slices (one per chunk) at `off` and performs an in-register 8×8 u32 transpose.
     #[target_feature(enable = "avx2")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn load_transpose8(chunks: &[[u8; CHUNK_LEN]; 8], off: usize, dst: &mut [__m256i]) {
         let r0 = load256(&chunks[0], off);
@@ -533,28 +533,28 @@ unsafe fn __carbyne_isa_avx2_blake3_hash8(
     }
 
     #[target_feature(enable = "avx2")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn rotr16(v: __m256i, shuf16: __m256i) -> __m256i {
         _mm256_shuffle_epi8(v, shuf16)
     }
 
     #[target_feature(enable = "avx2")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn rotr8(v: __m256i, shuf8: __m256i) -> __m256i {
         _mm256_shuffle_epi8(v, shuf8)
     }
 
     #[target_feature(enable = "avx2")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn rotr12(v: __m256i) -> __m256i {
         _mm256_or_si256(_mm256_srli_epi32::<12>(v), _mm256_slli_epi32::<20>(v))
     }
 
     #[target_feature(enable = "avx2")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn rotr7(v: __m256i) -> __m256i {
         _mm256_or_si256(_mm256_srli_epi32::<7>(v), _mm256_slli_epi32::<25>(v))
@@ -685,7 +685,7 @@ unsafe fn __carbyne_isa_avx2_blake3_hash8(
 /// Hardware `ARMv8 NEON` 4-way parallel BLAKE3 chunk compression kernel.
 #[cfg(all(not(miri), target_arch = "aarch64"))]
 #[target_feature(enable = "neon")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(
     unsafe_code,
@@ -708,28 +708,28 @@ unsafe fn __carbyne_isa_neon_blake3_hash4(
     };
 
     #[target_feature(enable = "neon")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn rotr16(v: uint32x4_t) -> uint32x4_t {
         vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(v)))
     }
 
     #[target_feature(enable = "neon")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn rotr12(v: uint32x4_t) -> uint32x4_t {
         vsliq_n_u32::<20>(vshrq_n_u32::<12>(v), v)
     }
 
     #[target_feature(enable = "neon")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn rotr8(v: uint32x4_t) -> uint32x4_t {
         vsliq_n_u32::<24>(vshrq_n_u32::<8>(v), v)
     }
 
     #[target_feature(enable = "neon")]
-    #[unsafe(link_section = ".carbyne_isa")]
+    #[unsafe(link_section = carbyne_sys::isa_section!())]
     #[inline]
     fn rotr7(v: uint32x4_t) -> uint32x4_t {
         vsliq_n_u32::<25>(vshrq_n_u32::<7>(v), v)

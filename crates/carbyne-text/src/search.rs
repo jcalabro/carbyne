@@ -123,7 +123,7 @@ fn load_m128i(chunk: &[u8; 16]) -> core::arch::x86_64::__m128i {
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code, clippy::cast_ptr_alignment)]
 fn __carbyne_isa_avx2_load_m256i(chunk: &[u8; 32]) -> core::arch::x86_64::__m256i {
@@ -218,7 +218,7 @@ fn memchr3_sse2(haystack: &[u8], n1: u8, n2: u8, n3: u8) -> Option<usize> {
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code, clippy::cast_possible_wrap)]
 fn __carbyne_isa_avx2_memchr(haystack: &[u8], n1: u8) -> Option<usize> {
@@ -240,7 +240,7 @@ fn __carbyne_isa_avx2_memchr(haystack: &[u8], n1: u8) -> Option<usize> {
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code, clippy::cast_possible_wrap)]
 fn __carbyne_isa_avx2_memchr2(haystack: &[u8], n1: u8, n2: u8) -> Option<usize> {
@@ -267,7 +267,7 @@ fn __carbyne_isa_avx2_memchr2(haystack: &[u8], n1: u8, n2: u8) -> Option<usize> 
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code, clippy::cast_possible_wrap)]
 fn __carbyne_isa_avx2_memchr3(haystack: &[u8], n1: u8, n2: u8, n3: u8) -> Option<usize> {

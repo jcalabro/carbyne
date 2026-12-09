@@ -240,7 +240,7 @@ fn store_acc_m128i(acc: &mut [u64; 2], v: core::arch::x86_64::__m128i) {
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code, clippy::cast_ptr_alignment)]
 fn __carbyne_isa_avx2_load_m256i(bytes: &[u8; 32]) -> core::arch::x86_64::__m256i {
@@ -250,7 +250,7 @@ fn __carbyne_isa_avx2_load_m256i(bytes: &[u8; 32]) -> core::arch::x86_64::__m256
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code, clippy::cast_ptr_alignment)]
 fn __carbyne_isa_avx2_load_acc_m256i(acc: &[u64; 4]) -> core::arch::x86_64::__m256i {
@@ -260,7 +260,7 @@ fn __carbyne_isa_avx2_load_acc_m256i(acc: &[u64; 4]) -> core::arch::x86_64::__m2
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code, clippy::cast_ptr_alignment)]
 fn __carbyne_isa_avx2_store_acc_m256i(acc: &mut [u64; 4], v: core::arch::x86_64::__m256i) {
@@ -331,7 +331,7 @@ fn scramble_acc_sse2(acc: &mut [u64; 8], secret: &[u8]) {
 
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline]
 #[allow(unsafe_code)]
 fn __carbyne_isa_avx2_accumulate_stripe(
@@ -369,7 +369,7 @@ fn __carbyne_isa_avx2_accumulate_stripe(
 /// AVX2-accelerated stripe loop in `.carbyne_isa`.
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code)]
 fn __carbyne_isa_avx2_xxh3_accumulate_loop(
@@ -405,7 +405,7 @@ fn __carbyne_isa_avx2_xxh3_accumulate_loop(
 /// AVX2-accelerated `scramble_acc` in `.carbyne_isa`.
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code)]
 fn __carbyne_isa_avx2_xxh3_scramble_acc(acc: &mut [u64; 8], secret: &[u8]) {
@@ -609,7 +609,7 @@ fn scramble_acc(acc: &mut [u64; 8], secret: &[u8], features: CpuFeatures) {
 /// Keeps all 8 `u64` accumulators live in `ymm` registers across every stripe and scramble.
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[unsafe(link_section = ".carbyne_isa")]
+#[unsafe(link_section = carbyne_sys::isa_section!())]
 #[inline(never)]
 #[allow(unsafe_code)]
 fn __carbyne_isa_avx2_xxh3_hash_long_loop(
