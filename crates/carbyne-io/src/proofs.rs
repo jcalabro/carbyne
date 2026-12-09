@@ -4,6 +4,8 @@ use core::mem::MaybeUninit;
 use core::ops::Bound;
 use core::sync::atomic::AtomicU64;
 
+use carbyne_sys::ShardId;
+
 use crate::{IoBuf, IoPool};
 
 // Far below the real 512-byte minimum, which only `IoPool::new_in` enforces. The length
@@ -11,7 +13,7 @@ use crate::{IoBuf, IoPool};
 const BUF: usize = 8;
 
 #[repr(align(512))]
-struct Slab([u8; 2 * BUF]);
+struct Slab<const N: usize>([u8; N]);
 
 // Kani cannot translate the assembly behind these two carbyne-sys routines, so the
 // harnesses swap in byte loops. A `memcpy` or `memset` of symbolic length stalls the solver.
@@ -40,7 +42,8 @@ fn fill_model(dst: &mut [MaybeUninit<u8>], c: i32) -> &mut [u8] {
 /// initialized length.
 #[allow(unsafe_code)]
 fn with_buf(body: impl FnOnce(IoBuf<'_>, usize)) {
-    let mut slab = Slab([0; 2 * BUF]);
+    // Any contents, so a zeroing resize has to do the zeroing.
+    let mut slab = Slab::<{ 2 * BUF }>(kani::any());
     let mut free = [0; 2];
     let returned = [AtomicU64::new(0)];
     let pool = IoPool::for_kani(&mut slab.0, &mut free, &returned, BUF as u32);
@@ -50,7 +53,7 @@ fn with_buf(body: impl FnOnce(IoBuf<'_>, usize)) {
 
     let len: usize = kani::any();
     kani::assume(len <= BUF);
-    // SAFETY: The slab starts zeroed, so every byte is initialized.
+    // SAFETY: Every byte of the slab is initialized.
     unsafe {
         buf.set_init_len(len);
     }
@@ -148,4 +151,142 @@ fn io_buf_slice_mut() {
         }
         Err((_, buf)) => assert!(buf.len() == len),
     });
+}
+
+const POOL: usize = 3;
+
+fn live(held: &[Option<IoBuf<'_>>; POOL]) -> usize {
+    let mut live = 0;
+    for i in 0..POOL {
+        live += usize::from(held[i].is_some());
+    }
+    live
+}
+
+/// Every held buffer has its own in-range index, and the pool's counts match.
+fn check_pool(pool: &IoPool<'_>, held: &[Option<IoBuf<'_>>; POOL]) {
+    assert!(pool.in_use() == live(held) && pool.available() == POOL - live(held));
+    for i in 0..POOL {
+        let Some(buf) = &held[i] else { continue };
+        assert!(usize::from(buf.buf_index()) < POOL && buf.is_empty());
+        for j in i + 1..POOL {
+            assert!(
+                held[j]
+                    .as_ref()
+                    .is_none_or(|other| other.buf_index() != buf.buf_index())
+            );
+        }
+    }
+}
+
+/// After acquiring any subset one at a time and dropping any subset, a batch acquire over
+/// the last two entries, which releases what they held, then a batch release.
+#[kani::proof]
+#[kani::unwind(4)]
+fn io_pool_acquire_release() {
+    let mut slab = Slab::<{ POOL * BUF }>([0; POOL * BUF]);
+    let mut free = [0; POOL];
+    let returned = [AtomicU64::new(0)];
+    let pool = IoPool::for_kani(&mut slab.0, &mut free, &returned, BUF as u32);
+    let mut held = [const { None }; POOL];
+
+    for i in 0..POOL {
+        if kani::any() {
+            held[i] = pool.acquire_one();
+            assert!(held[i].is_some());
+        }
+    }
+    for i in 0..POOL {
+        if kani::any() {
+            held[i] = None;
+        }
+    }
+    check_pool(&pool, &held);
+
+    let kept = usize::from(held[0].is_some());
+    assert!(pool.acquire_batch(&mut held[1..]) == POOL - 1);
+    assert!(live(&held) == kept + POOL - 1);
+    check_pool(&pool, &held);
+
+    assert!(pool.release_batch(&mut held[1..]) == POOL - 1);
+    check_pool(&pool, &held);
+}
+
+/// With any number of buffers out, a batch acquire of two hands out what is left, and the
+/// all-or-nothing form hands out two or none.
+#[kani::proof]
+#[kani::unwind(4)]
+fn io_pool_batch_when_short() {
+    let mut slab = Slab::<{ POOL * BUF }>([0; POOL * BUF]);
+    let mut free = [0; POOL];
+    let returned = [AtomicU64::new(0)];
+    let pool = IoPool::for_kani(&mut slab.0, &mut free, &returned, BUF as u32);
+
+    let out: usize = kani::any();
+    kani::assume(out <= POOL);
+    let mut held = [const { None }; POOL];
+    for i in 0..out {
+        held[i] = pool.acquire_one();
+    }
+    let left = POOL - out;
+
+    let mut batch = [const { None }; 2];
+    if kani::any() {
+        assert!(pool.acquire_batch(&mut batch) == left.min(2));
+        assert!(batch[0].is_some() == (left >= 1) && batch[1].is_some() == (left >= 2));
+        assert!(pool.in_use() == out + left.min(2));
+    } else {
+        let all = pool.try_acquire_batch(&mut batch).is_ok();
+        assert!(all == (left >= 2));
+        assert!(batch[0].is_some() == all && batch[1].is_some() == all);
+        assert!(pool.in_use() == out + if all { 2 } else { 0 });
+    }
+}
+
+/// A buffer sent to another shard keeps its index and length. Dropped there, it comes back
+/// through the returned-bits word on the next reap. Reclaimed at home, it comes back at once.
+#[kani::proof]
+#[kani::unwind(4)]
+#[allow(unsafe_code)]
+fn io_pool_foreign_round_trip() {
+    let mut slab = Slab::<{ POOL * BUF }>([0; POOL * BUF]);
+    let mut free = [0; POOL];
+    let returned = [AtomicU64::new(0)];
+    let pool = IoPool::for_kani(&mut slab.0, &mut free, &returned, BUF as u32);
+
+    // Send the first, second or third buffer.
+    let skip: usize = kani::any();
+    kani::assume(skip < POOL);
+    let mut held = [const { None }; POOL];
+    for i in 0..skip {
+        held[i] = pool.acquire_one();
+    }
+    let mut buf = pool.acquire_one().unwrap();
+    let index = buf.buf_index();
+    let len: usize = kani::any();
+    kani::assume(len <= BUF);
+    // SAFETY: Every byte of the slab is initialized.
+    unsafe {
+        buf.set_init_len(len);
+    }
+
+    let origin: u16 = kani::any();
+    let foreign = buf.into_foreign(ShardId::new(origin));
+    assert!(foreign.buf_index() == index && foreign.len() == len);
+    assert!(foreign.origin() == ShardId::new(origin) && foreign.capacity() == BUF);
+    assert!(pool.foreign_in_flight() == 1 && pool.in_use() == skip + 1);
+
+    if kani::any() {
+        drop(foreign);
+        assert!(pool.available_local() == POOL - skip - 1);
+        assert!(pool.reap_foreign() == 1);
+    } else {
+        let home = foreign.try_reclaim_into_pool(&pool).ok().unwrap();
+        assert!(home.buf_index() == index && home.len() == len);
+    }
+    assert!(pool.foreign_in_flight() == 0 && pool.in_use() == skip);
+
+    held[skip] = pool.acquire_one();
+    assert!(held[skip].as_ref().unwrap().buf_index() == index);
+    check_pool(&pool, &held);
 }
