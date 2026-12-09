@@ -2856,6 +2856,7 @@ fn test_dit_guard() {
     invariant!(supported);
 }
 
+#[allow(clippy::similar_names)]
 fn test_crypto_mutation_gaps() {
     use carbyne_crypto::{AeadTag, Nonce96, hmac_sha384, hmac_sha512};
 
@@ -3059,6 +3060,164 @@ fn test_crypto_mutation_gaps() {
     invariant!(fmt.len > 0);
     fmt.len = 0;
     let _ = write!(fmt, "{LowOrderPointError}");
+    invariant!(fmt.len > 0);
+
+    // 9. subtle.rs: ct_eq (slice + array), Choice/u16/u128 ct_eq, ct_swap, ct_select, CtOption::is_none.
+    let a4 = [1u8, 2, 3, 4];
+    let b4 = [1u8, 2, 3, 5]; // differs in only 1 element (catches `|=` -> `&=` and `&=` -> `|=`)
+    invariant!(bool::from(ct_eq(&a4, &a4)));
+    invariant!(!bool::from(ct_eq(&a4, &b4)));
+    invariant!(bool::from(a4.ct_eq(&a4)));
+    invariant!(!bool::from(a4.ct_eq(&b4)));
+    invariant!(bool::from(Choice::TRUE.ct_eq(&Choice::TRUE)));
+    invariant!(!bool::from(Choice::TRUE.ct_eq(&Choice::FALSE)));
+    invariant!(bool::from(0x1234u16.ct_eq(&0x1234u16)));
+    invariant!(!bool::from(0x1234u16.ct_eq(&0x1235u16)));
+    invariant!(!bool::from(0x1234u16.ct_eq(&0x9234u16)));
+    let u128_a: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+    invariant!(bool::from(u128_a.ct_eq(&u128_a)));
+    invariant!(!bool::from(u128_a.ct_eq(&(u128_a ^ 1))));
+    invariant!(!bool::from(u128_a.ct_eq(&(u128_a ^ (1u128 << 127)))));
+    invariant!(bool::from(Choice::ct_select(
+        &Choice::FALSE,
+        &Choice::TRUE,
+        Choice::TRUE,
+    )));
+    invariant!(!bool::from(Choice::ct_select(
+        &Choice::FALSE,
+        &Choice::TRUE,
+        Choice::FALSE,
+    )));
+    let mut sx = 11u64;
+    let mut sy = 22u64;
+    ConditionallySelectable::ct_swap(&mut sx, &mut sy, Choice::FALSE);
+    invariant_eq!(sx, 11);
+    invariant_eq!(sy, 22);
+    ConditionallySelectable::ct_swap(&mut sx, &mut sy, Choice::TRUE);
+    invariant_eq!(sx, 22);
+    invariant_eq!(sy, 11);
+    let ct_some = CtOption::new(7u32, Choice::TRUE);
+    let ct_none = CtOption::new(7u32, Choice::FALSE);
+    invariant!(!bool::from(ct_some.is_none()));
+    invariant!(bool::from(ct_none.is_none()));
+
+    // 10. P-256 & P-384: verify_fixed_sha256/384, verify_der_sha384/512, diffie_hellman, from_sec1_bytes.
+    let Ok(p256_sk1) = P256SecretKey::from_bytes(&[0x11u8; 32]) else {
+        invariant!(false);
+        return;
+    };
+    let Ok(p256_sk2) = P256SecretKey::from_bytes(&[0x22u8; 32]) else {
+        invariant!(false);
+        return;
+    };
+    let p256_pk1 = p256_sk1.public_key();
+    let p256_pk2 = p256_sk2.public_key();
+    let Ok(p256_ss1) = p256_sk1.diffie_hellman(&p256_pk2) else {
+        invariant!(false);
+        return;
+    };
+    let Ok(p256_ss2) = p256_sk2.diffie_hellman(&p256_pk1) else {
+        invariant!(false);
+        return;
+    };
+    invariant_eq!(p256_ss1.expose_secret(), p256_ss2.expose_secret());
+    invariant!(*p256_ss1.expose_secret() != [0u8; 32] && *p256_ss1.expose_secret() != [1u8; 32]);
+    let Ok(ecdsa256_sk) = EcdsaP256SigningKey::from_bytes(&[0x33u8; 32]) else {
+        invariant!(false);
+        return;
+    };
+    let ecdsa256_vk = ecdsa256_sk.verifying_key();
+    let sig256 = ecdsa256_sk
+        .sign_deterministic_rfc6979(b"p256 msg")
+        .to_fixed_bytes();
+    invariant!(
+        ecdsa256_vk
+            .verify_fixed_sha256(b"p256 msg", &sig256)
+            .is_ok()
+    );
+    invariant!(
+        ecdsa256_vk
+            .verify_fixed_sha256(b"tampered", &sig256)
+            .is_err()
+    );
+    invariant!(
+        ecdsa256_vk
+            .verify_der_sha384(b"p256 msg", &[0u8; 8])
+            .is_err()
+    );
+    let mut bad_sec1_256 = ecdsa256_vk.to_sec1_uncompressed();
+    bad_sec1_256[0] = 0x05;
+    invariant!(EcdsaP256VerifyingKey::from_sec1_bytes(&bad_sec1_256).is_err());
+    invariant!(P256PublicKey::from_sec1_uncompressed(&bad_sec1_256).is_err());
+
+    let Ok(p384_sk1) = P384SecretKey::from_bytes(&[0x11u8; 48]) else {
+        invariant!(false);
+        return;
+    };
+    let Ok(p384_sk2) = P384SecretKey::from_bytes(&[0x22u8; 48]) else {
+        invariant!(false);
+        return;
+    };
+    let p384_pk1 = p384_sk1.public_key();
+    let p384_pk2 = p384_sk2.public_key();
+    let Ok(p384_ss1) = p384_sk1.diffie_hellman(&p384_pk2) else {
+        invariant!(false);
+        return;
+    };
+    let Ok(p384_ss2) = p384_sk2.diffie_hellman(&p384_pk1) else {
+        invariant!(false);
+        return;
+    };
+    invariant_eq!(p384_ss1.expose_secret(), p384_ss2.expose_secret());
+    invariant!(*p384_ss1.expose_secret() != [0u8; 48] && *p384_ss1.expose_secret() != [1u8; 48]);
+    let Ok(ecdsa384_sk) = EcdsaP384SigningKey::from_bytes(&[0x44u8; 48]) else {
+        invariant!(false);
+        return;
+    };
+    let ecdsa384_vk = ecdsa384_sk.verifying_key();
+    let sig384 = ecdsa384_sk
+        .sign_deterministic_rfc6979(b"p384 msg")
+        .to_fixed_bytes();
+    invariant!(
+        ecdsa384_vk
+            .verify_fixed_sha384(b"p384 msg", &sig384)
+            .is_ok()
+    );
+    invariant!(
+        ecdsa384_vk
+            .verify_fixed_sha384(b"tampered", &sig384)
+            .is_err()
+    );
+    invariant!(
+        ecdsa384_vk
+            .verify_der_sha512(b"p384 msg", &[0u8; 8])
+            .is_err()
+    );
+    let mut bad_sec1_384 = ecdsa384_vk.to_sec1_uncompressed();
+    bad_sec1_384[0] = 0x05;
+    invariant!(EcdsaP384VerifyingKey::from_sec1_bytes(&bad_sec1_384).is_err());
+    invariant!(P384PublicKey::from_sec1_uncompressed(&bad_sec1_384).is_err());
+
+    // 11. RSA: scheme IDs, accessors, verify_pss_prehash rejection.
+    invariant_eq!(RsaHash::Sha256.tls_pss_rsae_scheme(), 0x0804);
+    invariant_eq!(RsaHash::Sha256.tls_pss_pss_scheme(), 0x0809);
+    invariant_eq!(RsaHash::Sha256.tls_pkcs1_scheme(), 0x0401);
+    let mut rsa_n = [0x80u8; 256];
+    rsa_n[255] = 0x01; // odd 2048-bit modulus
+    let Ok(rsa_pk) = RsaPublicKey::from_components(&rsa_n, &[0x01, 0x00, 0x01]) else {
+        invariant!(false);
+        return;
+    };
+    invariant_eq!(rsa_pk.modulus_bytes(), 256);
+    invariant_eq!(rsa_pk.public_exponent(), 65_537);
+    let fake_sig = [0x42u8; 256];
+    invariant!(
+        rsa_pk
+            .verify_pss_prehash(RsaHash::Sha256, &[0u8; 32], &fake_sig)
+            .is_err()
+    );
+    fmt.len = 0;
+    let _ = write!(fmt, "{}", RsaError::VerificationFailed);
     invariant!(fmt.len > 0);
 }
 
