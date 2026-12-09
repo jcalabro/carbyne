@@ -696,6 +696,27 @@ impl<'a, K, V, S> FixedTable<'a, K, V, S> {
         })
     }
 
+    /// Table over caller-owned buckets, for Kani harnesses. Carving from an `Arena` needs a
+    /// higher loop bound, which the probe loops then pay for many times over.
+    #[cfg(kani)]
+    pub(crate) fn for_kani(
+        ctrl: &'a mut [u8; 2 * GROUP_WIDTH],
+        slots: &'a mut [MaybeUninit<(K, V)>; GROUP_WIDTH],
+        capacity: usize,
+        hasher: S,
+    ) -> Self {
+        assert!(capacity <= max_load_for_buckets(GROUP_WIDTH));
+        *ctrl = [CTRL_EMPTY; 2 * GROUP_WIDTH];
+        Self {
+            ctrl,
+            slots,
+            max_entries: capacity,
+            len: 0,
+            growth_left: max_load_for_buckets(GROUP_WIDTH),
+            hasher,
+        }
+    }
+
     #[must_use]
     #[inline]
     pub const fn len(&self) -> usize {
