@@ -964,14 +964,291 @@ fn test_scratch_zeroize_all(args: &ProcessArgs) -> Result<(), i32> {
         }
 
         scratch.zeroize_all();
-        // Re-allocating as uninit + reading is UB; verify via alloc_uninit + alloc_zeroed and
-        // confirm scratch capacity was fully reset and scrubbed.
+        // Verify virgin-zeroed state was restored and memory was scrubbed.
         let mut scope2 = scratch.scope();
+        check(scope2.is_virgin_zeroed(), 234)?;
         let buf = scope2.alloc_zeroed::<u8>(256).map_err(|_| 234)?;
         check(buf.iter().all(|&b| b == 0), 235)?;
     }
 
     map.unmap().map_err(|_| 236)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn test_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
+    use core::error::Error as _;
+
+    struct SmallBuf {
+        buf: [u8; 128],
+        len: usize,
+    }
+    impl SmallBuf {
+        const fn new() -> Self {
+            Self {
+                buf: [0u8; 128],
+                len: 0,
+            }
+        }
+        fn as_str(&self) -> &str {
+            core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+        }
+    }
+    impl Write for SmallBuf {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let bytes = s.as_bytes();
+            let take = bytes.len().min(self.buf.len().saturating_sub(self.len));
+            self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+            self.len += take;
+            Ok(())
+        }
+    }
+
+    // Align::HUGE_1G constant arithmetic.
+    check(Align::HUGE_1G.as_usize() == 1024 * 1024 * 1024, 240)?;
+
+    // Display and Error::source for MapError and AllocError.
+    let mut b = SmallBuf::new();
+    let _ = write!(b, "{}", MapError::InvalidSize);
+    check(!b.as_str().is_empty(), 241)?;
+    check(MapError::InvalidSize.source().is_none(), 242)?;
+    let sys_err = MapError::Sys(carbyne_sys::OsError::from_linux(22));
+    check(sys_err.source().is_some(), 243)?;
+    let mut b2 = SmallBuf::new();
+    let _ = write!(b2, "{}", AllocError::OutOfMemory);
+    check(!b2.as_str().is_empty(), 244)?;
+
+    // zero_init_slice must zero dirty non-ZST bytes and handle empty/ZST slices.
+    let mut dirty = [MaybeUninit::new(0xA5u8); 8];
+    let zeroed = carbyne_alloc::zero_init_slice(&mut dirty);
+    check(zeroed.iter().all(|&x| x == 0), 245)?;
+    let mut empty_u8: [MaybeUninit<u8>; 0] = [];
+    check(
+        carbyne_alloc::zero_init_slice(&mut empty_u8).is_empty(),
+        246,
+    )?;
+    let mut zst_arr = [MaybeUninit::<()>::uninit(); 4];
+    check(carbyne_alloc::zero_init_slice(&mut zst_arr).len() == 4, 247)?;
+
+    // MemoryMap accessors and boundary checks.
+    let mut cfg = MapConfig::for_args(args);
+    cfg.guard = GuardPolicy::None;
+    let map_no_guard = MemoryMap::with_config(4096, cfg).map_err(|_| 248)?;
+    check(map_no_guard.page_size() >= 4096, 249)?;
+    check(!map_no_guard.has_guard_pages(), 250)?;
+    map_no_guard.unmap().map_err(|_| 251)?;
+
+    let mut cfg_guard = MapConfig::for_args(args);
+    cfg_guard.guard = GuardPolicy::Pages(1);
+    let mut map = MemoryMap::with_config(65_536, cfg_guard).map_err(|_| 252)?;
+    check(map.has_guard_pages(), 253)?;
+    check(map.page_size() == args.page_size().max(4096), 254)?;
+
+    // MAX_ALLOC_BYTES boundary checks on MemoryMap::with_config.
+    let over_max = (isize::MAX as usize) + 1;
+    check(
+        MemoryMap::new(over_max, args).err() == Some(MapError::InvalidSize),
+        255,
+    )?;
+    let mut huge_ps = MapConfig::for_args(args);
+    huge_ps.page_size = over_max;
+    check(
+        MemoryMap::with_config(4096, huge_ps).err() == Some(MapError::InvalidPageSize),
+        256,
+    )?;
+    // Size <= isize::MAX that rounds up past isize::MAX.
+    check(
+        MemoryMap::new(isize::MAX as usize, args).err() == Some(MapError::InvalidSize),
+        257,
+    )?;
+
+    {
+        let mut root = map.arena();
+        let base_align = root.base_alignment();
+
+        // Exact base_align boundary on split and carve_scratch.
+        let sub = root.split(64, base_align).map_err(|_| 258)?;
+        check(sub.remaining() == 64, 259)?;
+        let scratch = root.carve_scratch(128, base_align).map_err(|_| 260)?;
+        check(scratch.capacity() == 128, 261)?;
+
+        // split_array with N=4 and unaligned bytes_each exercises stride and index math.
+        let mut arr_arena = root.split(4096, Align::CACHE_LINE).map_err(|_| 262)?;
+        let parts: [carbyne_alloc::Arena<'_>; 4] = arr_arena
+            .split_array::<4>(33, Align::CACHE_LINE)
+            .map_err(|_| 263)?;
+        for p in &parts {
+            check(p.remaining() == 33, 264)?;
+        }
+        // split_array MAX_ALLOC_BYTES boundary.
+        check(
+            arr_arena
+                .split_array::<2>(over_max / 2 + 1, Align::BYTE)
+                .err()
+                == Some(AllocError::LayoutOverflow),
+            265,
+        )?;
+
+        // alloc_zeroed_aligned / alloc_uninit_aligned with count == 0 (non-ZST) and ZST (count > 0)
+        // on a 1-byte-misaligned exhausted arena so falling through to split_raw would OOM.
+        let mut tight = root.split(1, Align::BYTE).map_err(|_| 266)?;
+        let _ = tight.alloc_uninit::<u8>(1).map_err(|_| 266)?;
+        check(
+            tight
+                .alloc_zeroed_aligned::<u64>(0, Align::CACHE_LINE)
+                .map_err(|_| 266)?
+                .is_empty(),
+            267,
+        )?;
+        check(
+            tight
+                .alloc_uninit_aligned::<u64>(0, Align::CACHE_LINE)
+                .map_err(|_| 268)?
+                .is_empty(),
+            269,
+        )?;
+        check(
+            tight
+                .alloc_zeroed_aligned::<()>(3, Align::CACHE_LINE)
+                .map_err(|_| 270)?
+                .len()
+                == 3,
+            271,
+        )?;
+        check(
+            tight
+                .alloc_uninit_aligned::<()>(3, Align::CACHE_LINE)
+                .map_err(|_| 272)?
+                .len()
+                == 3,
+            273,
+        )?;
+
+        // checked_slice_bytes MAX_ALLOC_BYTES guard (does not overflow usize, but > isize::MAX).
+        check(
+            root.alloc_uninit::<u64>((isize::MAX as usize) / 8 + 1)
+                .err()
+                == Some(AllocError::LayoutOverflow),
+            273,
+        )?;
+
+        // split_raw and ensure_chunks_fit boundaries (tight padding check catches `-` -> `+`/`/`).
+        check(
+            root.split_raw(over_max, Align::BYTE).err() == Some(AllocError::LayoutOverflow),
+            274,
+        )?;
+        check(
+            root.split_raw(isize::MAX as usize, Align::BYTE).err() == Some(AllocError::OutOfMemory),
+            275,
+        )?;
+        let fit_arena = root.split(72, Align::CACHE_LINE).map_err(|_| 276)?;
+        check(
+            fit_arena
+                .ensure_chunks_fit(&[(1, Align::BYTE), (8, Align::CACHE_LINE)])
+                .is_ok(),
+            276,
+        )?;
+        let tight_fit = root.split(71, Align::CACHE_LINE).map_err(|_| 276)?;
+        check(
+            tight_fit
+                .ensure_chunks_fit(&[(1, Align::BYTE), (8, Align::CACHE_LINE)])
+                .err()
+                == Some(AllocError::OutOfMemory),
+            276,
+        )?;
+        check(
+            root.ensure_chunks_fit(&[(over_max, Align::BYTE)]).err()
+                == Some(AllocError::LayoutOverflow),
+            277,
+        )?;
+        check(
+            root.ensure_chunks_fit(&[(isize::MAX as usize, Align::BYTE)])
+                .err()
+                == Some(AllocError::OutOfMemory),
+            278,
+        )?;
+
+        // Pool methods: try_acquire_uninit, try_acquire_zeroed, try_acquire_copied,
+        // acquire_one_with, release_uninit_batch, find_first_some (4-wide), Lease::eq.
+        let pool = root.carve_pool::<u64>(6).map_err(|_| 279)?;
+
+        // acquire_one_with
+        let l1 = pool.acquire_one_with(|| 0x1234_5678).ok_or(280)?;
+        let l2 = pool.acquire_one_with(|| 0x1234_5678).ok_or(281)?;
+        let l3 = pool.acquire_one_with(|| 0x9999_0000).ok_or(282)?;
+        check(*l1 == 0x1234_5678, 283)?;
+        check(l1 == l2, 284)?;
+        check(l1 != l3, 285)?;
+        drop(l1);
+        drop(l2);
+        drop(l3);
+
+        // try_acquire_uninit: exact capacity, under capacity, over capacity.
+        let mut ubatch: [Option<Lease<'_, MaybeUninit<u64>>>; 6] = [const { None }; 6];
+        pool.try_acquire_uninit(&mut ubatch).map_err(|_| 286)?;
+        check(pool.available() == 0, 287)?;
+        check(pool.release_uninit_batch(&mut ubatch) == 6, 288)?;
+        check(pool.release_uninit_batch(&mut ubatch) == 0, 289)?;
+
+        let mut ubatch_small: [Option<Lease<'_, MaybeUninit<u64>>>; 2] = [const { None }; 2];
+        pool.try_acquire_uninit(&mut ubatch_small)
+            .map_err(|_| 290)?;
+        check(pool.available() == 4, 291)?;
+        check(pool.release_uninit_batch(&mut ubatch_small) == 2, 292)?;
+
+        let mut ubatch_too_big: [Option<Lease<'_, MaybeUninit<u64>>>; 7] = [const { None }; 7];
+        check(
+            pool.try_acquire_uninit(&mut ubatch_too_big).err() == Some(AllocError::OutOfMemory),
+            293,
+        )?;
+
+        // try_acquire_zeroed / try_acquire_copied: exact, under capacity, and over capacity.
+        let mut zbatch: [Option<Lease<'_, u64>>; 6] = [const { None }; 6];
+        pool.try_acquire_zeroed(&mut zbatch).map_err(|_| 294)?;
+        check(pool.available() == 0, 295)?;
+        check(pool.release_batch(&mut zbatch) == 6, 296)?;
+        let mut zsmall: [Option<Lease<'_, u64>>; 2] = [const { None }; 2];
+        pool.try_acquire_zeroed(&mut zsmall).map_err(|_| 296)?;
+        check(
+            pool.available() == 4 && pool.release_batch(&mut zsmall) == 2,
+            296,
+        )?;
+        pool.try_acquire_copied(&mut zbatch, 77).map_err(|_| 297)?;
+        check(pool.available() == 0, 298)?;
+        check(pool.release_batch(&mut zbatch) == 6, 299)?;
+        pool.try_acquire_copied(&mut zsmall, 88).map_err(|_| 299)?;
+        check(
+            pool.available() == 4 && pool.release_batch(&mut zsmall) == 2,
+            299,
+        )?;
+
+        // find_first_some: exercise each lane of the 4-wide prefix scan and multi-Some pairs
+        // so bitwise `|` cannot be mutated to `^` or `&`.
+        for pattern in [
+            [true, false, false, false],
+            [false, true, false, false],
+            [false, false, true, false],
+            [false, false, false, true],
+            [true, true, false, false],
+            [false, true, true, false],
+            [false, false, true, true],
+            [true, false, false, true],
+        ] {
+            let mut slots: [Option<Lease<'_, u64>>; 4] = [const { None }; 4];
+            for (idx, &fill) in pattern.iter().enumerate() {
+                if fill {
+                    slots[idx] = pool.acquire_one_with(|| 9);
+                }
+            }
+            // Calling acquire_copied on `slots` must clear all pre-existing leases via find_first_some.
+            let got = pool.acquire_copied(&mut slots, 42);
+            check(got == 4 && pool.available() == 2, 300)?;
+            let _ = pool.release_batch(&mut slots);
+            check(pool.available() == 6, 301)?;
+        }
+    }
+
+    map.unmap().map_err(|_| 302)?;
     Ok(())
 }
 
@@ -982,6 +1259,7 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_pool_drop_reentrancy_and_rollback(args)?;
     test_miri_aliasing_traits_and_boundaries(args)?;
     test_scratch_zeroize_all(args)?;
+    test_mutation_gaps(args)?;
     test_e2e_engine_simulation(args)?;
     test_property_invariants(args)?;
     test_swarm_fuzzer(args)?;

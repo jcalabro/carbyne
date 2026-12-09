@@ -2212,6 +2212,294 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
     Ok(())
 }
 
+#[allow(clippy::similar_names)]
+fn test_bytes_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
+    use core::hash::Hash as _;
+
+    // Helper buffer for Display formatting checks.
+    let mut fmt_raw = [const { MaybeUninit::<u8>::uninit() }; 128];
+    let mut fmt_buf = ByteBuf::from_uninit_slice(&mut fmt_raw);
+    let _ = write!(fmt_buf, "{}", BitError::UnexpectedEof);
+    check(!fmt_buf.is_empty(), 900)?;
+    fmt_buf.clear();
+    let _ = write!(fmt_buf, "{}", CStrError::InteriorNul);
+    check(!fmt_buf.is_empty(), 901)?;
+    fmt_buf.clear();
+    let _ = write!(fmt_buf, "{}", ColumnarError::Malformed);
+    check(!fmt_buf.is_empty(), 902)?;
+
+    // try_write_ring_contiguous: success and failure (insufficient space).
+    let mut map = MemoryMap::new(16_384, args).map_err(|_| 903)?;
+    {
+        let mut arena = map.arena();
+        let mut ring = arena.carve_ring::<u8>(8).map_err(|_| 904)?;
+        check(
+            carbyne_bytes::try_write_ring_contiguous(&mut ring, 4, |b| {
+                let _ = b.put_slice(b"ABCD");
+            })
+            .is_some(),
+            905,
+        )?;
+        check(ring.len() == 4, 906)?;
+        check(
+            carbyne_bytes::try_write_ring_contiguous(&mut ring, 6, |_| {}).is_none(),
+            907,
+        )?;
+
+        // FixedStr: Display, capacity, is_empty, is_full, push_str_truncated exact fit,
+        // put_dec_u64, put_dec_i64, put_hex_u64, clear, Deref, AsRef, PartialEq, PartialOrd.
+        let mut fs = arena.carve_str(16).map_err(|_| 908)?;
+        check(fs.capacity() == 16 && fs.is_empty() && !fs.is_full(), 909)?;
+        let _ = fs.push_str_truncated("0123456789abcdef");
+        check(
+            fs.is_full() && !fs.is_empty() && fs.as_str() == "0123456789abcdef",
+            910,
+        )?;
+        let deref_s: &str = &fs;
+        let asref_s: &str = fs.as_ref();
+        check(
+            deref_s == "0123456789abcdef" && asref_s == "0123456789abcdef",
+            911,
+        )?;
+        fmt_buf.clear();
+        let _ = write!(fmt_buf, "{fs}");
+        check(fmt_buf.as_bytes() == b"0123456789abcdef", 912)?;
+        fs.clear();
+        check(fs.is_empty(), 913)?;
+        fs.put_dec_u64(12345).map_err(|_| 914)?;
+        check(fs == "12345" && fs != "99999", 915)?;
+        check(fs == *"12345" && fs != *"99999", 916)?;
+        fs.clear();
+        fs.put_dec_i64(-42).map_err(|_| 917)?;
+        check(fs.as_str() == "-42", 918)?;
+        fs.clear();
+        fs.put_hex_u64(0x1a2b).map_err(|_| 919)?;
+        check(fs.as_str() == "1a2b", 920)?;
+        let mut fs2 = arena.carve_str(16).map_err(|_| 921)?;
+        let _ = fs2.push_str_truncated("1a2b");
+        check(fs == fs2, 922)?;
+        fs2.clear();
+        let _ = fs2.push_str_truncated("9999");
+        check(
+            fs != fs2 && fs.partial_cmp(&fs2) == Some(Ordering::Less),
+            923,
+        )?;
+
+        // InlineStr: Display, capacity, is_empty, is_full, try_push_ascii_bytes, try_push_ascii,
+        // try_push_str, push_str_truncated, put_dec_u64/i64, TryFrom, Deref, AsRef, Borrow,
+        // PartialEq (InlineStr<M>, str, &str, FixedStr), PartialOrd, Hash.
+        let mut is1 = InlineStr::<8>::new();
+        check(is1.capacity() == 8 && is1.is_empty() && !is1.is_full(), 924)?;
+        is1.try_push_ascii(b"12345678").map_err(|_| 925)?;
+        check(is1.is_full() && !is1.is_empty(), 926)?;
+        is1.clear();
+        check(is1.try_push_ascii(&[0x80]).is_err(), 927)?;
+        is1.try_push_ascii(b"Z").map_err(|_| 928)?;
+        check(is1.as_str() == "Z", 929)?;
+        is1.clear();
+        is1.try_push_str("abcdefgh").map_err(|_| 930)?;
+        check(is1.is_full(), 931)?;
+        is1.clear();
+        let _ = is1.push_str_truncated("12345678");
+        check(is1.as_str() == "12345678", 932)?;
+        is1.clear();
+        is1.put_dec_u64(9876_5432).map_err(|_| 933)?;
+        check(is1.as_str() == "98765432", 934)?;
+        let mut is_neg = InlineStr::<4>::new();
+        is_neg.put_dec_i64(-123).map_err(|_| 935)?;
+        check(is_neg.as_str() == "-123", 936)?;
+        let mut is_zero = InlineStr::<1>::new();
+        is_zero.put_dec_u64(0).map_err(|_| 937)?;
+        check(is_zero.as_str() == "0", 938)?;
+        let mut is_z2 = InlineStr::<1>::new();
+        is_z2.put_dec_i64(0).map_err(|_| 939)?;
+        check(is_z2.as_str() == "0", 940)?;
+        let is_tf = InlineStr::<8>::try_from("1a2b").map_err(|_| 941)?;
+        let is_other = InlineStr::<12>::try_from("1a2b").map_err(|_| 942)?;
+        let is_diff = InlineStr::<12>::try_from("zzzz").map_err(|_| 943)?;
+        let d_ref: &str = &is_tf;
+        let a_ref: &str = is_tf.as_ref();
+        let b_ref: &str = Borrow::<str>::borrow(&is_tf);
+        check(d_ref == "1a2b" && a_ref == "1a2b" && b_ref == "1a2b", 944)?;
+        fmt_buf.clear();
+        let _ = write!(fmt_buf, "{is_tf}");
+        check(fmt_buf.as_bytes() == b"1a2b", 945)?;
+        check(is_tf == is_other && is_tf != is_diff, 946)?;
+        check(is_tf == *"1a2b" && is_tf != *"zzzz", 947)?;
+        check(is_tf == "1a2b" && is_tf != "zzzz", 948)?;
+        check(is_tf == fs && is_tf != fs2, 949)?;
+        check(is_tf.partial_cmp(&is1) == Some(Ordering::Less), 950)?;
+        let mut h1 = FastHasher::with_seed(1);
+        let mut h2 = FastHasher::with_seed(1);
+        is_tf.hash(&mut h1);
+        is1.hash(&mut h2);
+        check(h1.finish() != h2.finish(), 951)?;
+    }
+
+    // ByteBuf + ByteReader untested methods and traits.
+    let mut bb_raw = [const { MaybeUninit::<u8>::uninit() }; 32];
+    let mut bb = ByteBuf::from_uninit_slice(&mut bb_raw);
+    check(bb.capacity() == 32 && bb.is_empty() && !bb.is_full(), 952)?;
+    bb.put_i16_le(-1234).map_err(|_| 953)?;
+    bb.put_i16_be(-5678).map_err(|_| 954)?;
+    bb.put_i32_le(-123_456).map_err(|_| 955)?;
+    bb.put_i32_be(-654_321).map_err(|_| 956)?;
+    bb.put_i64_be(-9_876_543_210).map_err(|_| 957)?;
+    check(bb.len() == 20, 958)?;
+    bb.try_extend_from_within(20, 4).map_err(|_| 959)?;
+    check(
+        bb.len() == 24 && bb.as_bytes()[20..24] == bb.as_bytes()[0..4],
+        960,
+    )?;
+
+    let mut rd = ByteReader::new(bb.as_bytes());
+    check(!rd.is_empty() && rd.remaining() == 24, 961)?;
+    check(rd.peek_u8() == Some(bb.as_bytes()[0]), 962)?;
+    check(rd.peek_exact(2) == Some(&bb.as_bytes()[..2]), 963)?;
+    check(rd.read_i16_le() == Some(-1234), 964)?;
+    check(rd.read_i16_be() == Some(-5678), 965)?;
+    check(rd.read_i32_le() == Some(-123_456), 966)?;
+    check(rd.read_i32_be() == Some(-654_321), 967)?;
+    check(rd.read_i64_be() == Some(-9_876_543_210), 968)?;
+    check(rd.skip(4) && rd.is_empty() && rd.remaining() == 0, 969)?;
+    check(rd.peek_u8().is_none() && !rd.skip(1), 970)?;
+
+    // ByteBuf PartialEq, PartialOrd, Hash, fmt::Write, put_dec_i64(0), is_full.
+    let mut bb2_raw = [const { MaybeUninit::<u8>::uninit() }; 4];
+    let mut bb2 = ByteBuf::from_uninit_slice(&mut bb2_raw);
+    let _ = bb2.put_dec_i64(0).map_err(|_| 971)?;
+    check(bb2 == b"0".as_slice() && bb2 != b"1".as_slice(), 972)?;
+    let _ = write!(bb2, "abc");
+    check(bb2.is_full() && bb2 == b"0abc".as_slice(), 973)?;
+    let mut bb3_raw = [const { MaybeUninit::<u8>::uninit() }; 4];
+    let mut bb3 = ByteBuf::from_uninit_slice(&mut bb3_raw);
+    let _ = bb3.put_slice(b"9xyz").map_err(|_| 974)?;
+    check(bb2.partial_cmp(&bb3) == Some(Ordering::Less), 975)?;
+    let mut bh1 = FastHasher::with_seed(7);
+    let mut bh2 = FastHasher::with_seed(7);
+    bb2.hash(&mut bh1);
+    bb3.hash(&mut bh2);
+    check(bh1.finish() != bh2.finish(), 976)?;
+
+    // str_from_utf8_fast: every length 0..=17 with ASCII and invalid 0x80 at every position.
+    check(carbyne_bytes::str_from_utf8_fast(b"") == Ok(""), 977)?;
+    for len in 1..=17usize {
+        let mut buf = [b'a'; 17];
+        check(
+            carbyne_bytes::str_from_utf8_fast(&buf[..len])
+                .map_err(|_| 978)?
+                .len()
+                == len,
+            979,
+        )?;
+        for bad_pos in 0..len {
+            buf[bad_pos] = 0x80;
+            check(carbyne_bytes::str_from_utf8_fast(&buf[..len]).is_err(), 980)?;
+            buf[bad_pos] = b'a';
+        }
+    }
+
+    // BitReader & BitWriter gaps: is_empty, is_byte_aligned, peek_bits, skip_bits,
+    // into_aligned_slice, read_aligned_bytes, flush_bytes, finish_one_padded.
+    let src = [0xA5u8, 0x3C, 0xF0, 0x0F, 0x55, 0xAA, 0x12, 0x34, 0x56, 0x78];
+    let mut br = BitReader::new_lsb(&src);
+    check(!br.is_empty() && br.is_byte_aligned(), 981)?;
+    check(br.peek_bits(4).map_err(|_| 982)? == 0x5, 983)?;
+    check(br.read_bits(4).map_err(|_| 984)? == 0x5, 985)?;
+    check(!br.is_byte_aligned(), 986)?;
+    check(
+        br.read_aligned_bytes(2).map_err(|_| 987)? == [0x3C, 0xF0],
+        988,
+    )?;
+    check(br.is_byte_aligned(), 989)?;
+    br.skip_bits(12).map_err(|_| 990)?;
+    check(br.skip_bits(1000).is_err(), 991)?;
+    let tail = br.into_aligned_slice();
+    check(tail == [0xAA, 0x12, 0x34, 0x56, 0x78], 992)?;
+    let mut br_eof = BitReader::new_lsb(&[0xFF]);
+    check(br_eof.read_bits(8).map_err(|_| 993)? == 0xFF, 994)?;
+    check(br_eof.is_empty() && br_eof.is_byte_aligned(), 995)?;
+
+    // BitWriter flush_bytes + finish_one_padded with non-zero start_len.
+    for order in [BitOrder::Lsb, BitOrder::Msb] {
+        let mut wraw = [const { MaybeUninit::<u8>::uninit() }; 16];
+        let mut wb = ByteBuf::from_uninit_slice(&mut wraw);
+        wb.put_u8(0xEE).map_err(|_| 996)?;
+        let mut bw = BitWriter::new(&mut wb, order);
+        bw.write_bits(0b101_1001_0101, 11).map_err(|_| 997)?;
+        bw.flush_bytes().map_err(|_| 998)?;
+        bw.write_bits(0b10, 2).map_err(|_| 999)?;
+        let written = bw.finish_one_padded().map_err(|_| 1000)?;
+        check(written == 2 && wb.len() == 3, 1001)?;
+    }
+
+    // Columnar gaps: malformed 10th varint byte > 1, delta_encode len 0/1, bitpack 8/16/32/64.
+    let mut out_u32 = [0u32; 8];
+    let mut enc_raw = [const { MaybeUninit::<u8>::uninit() }; 128];
+    for width in [8u8, 16, 32] {
+        let vals = [1u32, 2, 3, 4, 5, 6, 7, 8];
+        let mut eb = ByteBuf::from_uninit_slice(&mut enc_raw);
+        let _ = bitpack_encode_u32(&vals, width, &mut eb).map_err(|_| 1002)?;
+        let used = bitpack_decode_u32(eb.as_bytes(), width, &mut out_u32).map_err(|_| 1003)?;
+        check(used == eb.len() && out_u32 == vals, 1004)?;
+    }
+    let mut out_u64 = [0u64; 4];
+    for width in [8u8, 16, 32, 64] {
+        let vals = [10u64, 20, 30, 40];
+        let mut eb = ByteBuf::from_uninit_slice(&mut enc_raw);
+        let _ = bitpack_encode_u64(&vals, width, &mut eb).map_err(|_| 1005)?;
+        let used = bitpack_decode_u64(eb.as_bytes(), width, &mut out_u64).map_err(|_| 1006)?;
+        check(used == eb.len() && out_u64 == vals, 1007)?;
+    }
+
+    // Malformed varint: 10th byte > 1 (overflows u64).
+    let bad_varint = [0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+    let mut dec_u64 = [0u64; 4];
+    check(
+        delta_bitpack_decode_u64(&bad_varint, &mut dec_u64).is_err(),
+        1008,
+    )?;
+
+    // RLE bytes & RLE bitpack u32/u64 with runs >= 8 and mixed literals.
+    let rle_in = [7u8, 7, 7, 7, 7, 1, 2, 3, 4, 9, 9, 9, 9];
+    let mut rle_enc = ByteBuf::from_uninit_slice(&mut enc_raw);
+    let n_enc = rle_encode_bytes(&rle_in, &mut rle_enc).map_err(|_| 1009)?;
+    let mut rle_dec_raw = [const { MaybeUninit::<u8>::uninit() }; 32];
+    let mut rle_dec = ByteBuf::from_uninit_slice(&mut rle_dec_raw);
+    let n_dec = rle_decode_bytes(&rle_enc.as_bytes()[..n_enc], &mut rle_dec).map_err(|_| 1010)?;
+    check(n_dec == rle_in.len() && rle_dec.as_bytes() == rle_in, 1011)?;
+
+    let rbp32_in = [
+        5u32, 5, 5, 5, 5, 5, 5, 5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9, 9, 9, 9, 9,
+    ];
+    let mut rbp_buf = [const { MaybeUninit::<u8>::uninit() }; 256];
+    let mut rbp_eb = ByteBuf::from_uninit_slice(&mut rbp_buf);
+    let n32 = rle_bitpack_encode_u32(&rbp32_in, &mut rbp_eb).map_err(|_| 1012)?;
+    let mut rbp32_out = [0u32; 24];
+    let (dec32, used32) =
+        rle_bitpack_decode_u32(&rbp_eb.as_bytes()[..n32], &mut rbp32_out).map_err(|_| 1013)?;
+    check(
+        dec32 == rbp32_in.len() && used32 == n32 && rbp32_out == rbp32_in,
+        1014,
+    )?;
+
+    rbp_eb.clear();
+    let rbp64_in = [
+        5u64, 5, 5, 5, 5, 5, 5, 5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9, 9, 9, 9, 9,
+    ];
+    let n64 = rle_bitpack_encode_u64(&rbp64_in, &mut rbp_eb).map_err(|_| 1015)?;
+    let mut rbp64_out = [0u64; 24];
+    let (dec64, used64) =
+        rle_bitpack_decode_u64(&rbp_eb.as_bytes()[..n64], &mut rbp64_out).map_err(|_| 1016)?;
+    check(
+        dec64 == rbp64_in.len() && used64 == n64 && rbp64_out == rbp64_in,
+        1017,
+    )?;
+
+    map.unmap().map_err(|_| 1018)?;
+    Ok(())
+}
+
 fn run(args: &ProcessArgs) -> Result<(), i32> {
     let mut miri_part: u8 = 0;
     for arg in args.args().skip(1) {
@@ -2239,6 +2527,7 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
 
     if miri_part == 0 || miri_part == 3 {
         test_bit_io_and_columnar()?;
+        test_bytes_mutation_gaps(args)?;
     }
 
     if miri_part == 0 || miri_part == 4 {

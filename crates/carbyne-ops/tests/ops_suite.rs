@@ -354,6 +354,212 @@ fn test_ratelimit_backoff_circuit() -> i32 {
     0
 }
 
+fn test_ops_mutation_gaps(arena: &mut Arena<'_>) -> i32 {
+    use core::fmt::Write;
+
+    struct SmallBuf {
+        buf: [u8; 128],
+        len: usize,
+    }
+    impl Write for SmallBuf {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let b = s.as_bytes();
+            let n = b.len().min(self.buf.len().saturating_sub(self.len));
+            self.buf[self.len..self.len + n].copy_from_slice(&b[..n]);
+            self.len += n;
+            Ok(())
+        }
+    }
+
+    // Error Display impls.
+    let mut sb = SmallBuf {
+        buf: [0; 128],
+        len: 0,
+    };
+    let _ = write!(sb, "{}", HistError::OutOfRange);
+    if sb.len == 0 {
+        return 1;
+    }
+    sb.len = 0;
+    let _ = write!(sb, "{}", MetricsError::InvalidMetricName);
+    if sb.len == 0 {
+        return 2;
+    }
+    sb.len = 0;
+    if let Err(err) = Gcra::per_second(0, 1) {
+        let _ = write!(sb, "{err}");
+    }
+    if sb.len == 0 {
+        return 3;
+    }
+
+    // Backoff: attempt(), reset(), jitter math.
+    let mut bo = Backoff::new(BackoffConfig {
+        initial: ms(100),
+        max: ms(10_000),
+        factor_num: 2,
+        factor_den: 1,
+        max_attempts: Some(10),
+        jitter: JitterMode::Equal,
+    });
+    let mut rng = Rng::from_seed(Seed::from_u64(42));
+    if bo.attempt() != 0 {
+        return 4;
+    }
+    let _ = bo.next_delay(&mut rng);
+    if bo.attempt() != 1 {
+        return 5;
+    }
+    let _ = bo.next_delay(&mut rng);
+    if bo.attempt() != 2 {
+        return 6;
+    }
+    bo.reset();
+    if bo.attempt() != 0 {
+        return 7;
+    }
+
+    // CircuitBreaker: reset() and half-open multiple probes.
+    let cfg = CircuitConfig {
+        failure_threshold: 2,
+        success_threshold: 2,
+        cooldown: ms(5_000),
+        half_open_max_probes: 3,
+    };
+    let mut cb = CircuitBreaker::new(cfg);
+    let t0 = Instant::from_nanos(1_000_000_000);
+    cb.record_failure_at(t0);
+    cb.record_failure_at(t0);
+    let t1 = t0.saturating_add(ms(6_000));
+    if !cb.allow_at(t1) || !cb.allow_at(t1) || !cb.allow_at(t1) || cb.allow_at(t1) {
+        return 8;
+    }
+    cb.reset();
+    if !cb.allow_at(t1) {
+        return 9;
+    }
+
+    // HdrHist: sig_figs 1 & 2, accessors, mean, record_clamped, value_at_percentile, count_le.
+    for sf in [1u8, 2u8] {
+        let Some(slots) = HdrHist::required_slots(10_000, sf) else {
+            return 10;
+        };
+        let Ok(mut h) = HdrHist::new_in(arena, 10_000, sf) else {
+            return 11;
+        };
+        if h.sig_figs() != sf || h.max_value() != 10_000 || h.len_slots() != slots {
+            return 12;
+        }
+        if h.mean() != 0.0 {
+            return 13;
+        }
+        let _ = h.record(100);
+        let _ = h.record(300);
+        h.record_clamped(99_999);
+        if h.min() != 100 || h.total_count() != 3 {
+            return 14;
+        }
+        if h.mean() < 200.0 {
+            return 15;
+        }
+        if h.value_at_percentile(50.0) < 200 {
+            return 16;
+        }
+        if h.count_le(300) < 2 {
+            return 17;
+        }
+    }
+
+    // Counter::reset, Gauge::set/inc/add, Ewma::get/is_initialized/reset, OpenMetricsWriter::write_gauge.
+    let mut ctr = Counter::new(0);
+    ctr.inc();
+    ctr.reset();
+    if ctr.get() != 0 {
+        return 18;
+    }
+    let mut g = Gauge::new(0);
+    g.set(10);
+    g.inc();
+    g.add(5);
+    if g.get() != 16 {
+        return 19;
+    }
+    let mut ewma = Ewma::new(0.5);
+    if ewma.is_initialized() || ewma.get() != 0.0 {
+        return 20;
+    }
+    let _ = ewma.update_at(50.0, t0, ms(10_000));
+    if !ewma.is_initialized() || (ewma.get() - 50.0).abs() > 1e-6 {
+        return 21;
+    }
+    let _ = ewma.update_at(100.0, t0.saturating_add(ms(10_000)), ms(10_000));
+    if ewma.get() <= 50.0 || ewma.get() >= 100.0 {
+        return 22;
+    }
+    ewma.reset();
+    if ewma.is_initialized() {
+        return 23;
+    }
+    if MetricType::Gauge.as_str() != "gauge" {
+        return 24;
+    }
+    let mut om_raw = [core::mem::MaybeUninit::uninit(); 512];
+    let mut om_buf = ByteBuf::from_uninit_slice(&mut om_raw);
+    let mut om = OpenMetricsWriter::new(&mut om_buf);
+    if om
+        .write_gauge("my_metric:ok", &[("lbl_1", "a\nb\"c")], g)
+        .is_err()
+    {
+        return 25;
+    }
+    if om_buf.is_empty() {
+        return 26;
+    }
+
+    // Gcra::per_second, Gcra::reset, LimitRejection::retry_after/Display, TokenBucket::reset.
+    if Gcra::per_second(0, 1).is_ok() {
+        return 27;
+    }
+    let Ok(mut gcra) = Gcra::per_second(10, 2) else {
+        return 28;
+    };
+    if gcra.check_at(t0).is_err() || gcra.check_at(t0).is_err() {
+        return 29;
+    }
+    let Err(rej) = gcra.check_at(t0) else {
+        return 30;
+    };
+    if rej.retry_after().is_none() {
+        return 31;
+    }
+    sb.len = 0;
+    let _ = write!(sb, "{rej}");
+    if sb.len == 0 {
+        return 32;
+    }
+    gcra.reset();
+    if gcra.check_at(t0).is_err() {
+        return 33;
+    }
+
+    let Ok(mut tb) = TokenBucket::new(10, 2) else {
+        return 34;
+    };
+    if tb.try_acquire_at(t0, 2).is_err() {
+        return 35;
+    }
+    if tb.try_acquire_at(t0, 1).is_ok() {
+        return 36;
+    }
+    tb.reset();
+    if tb.try_acquire_at(t0, 2).is_err() {
+        return 37;
+    }
+    let _ = LimitRejection::ExceedsBurst;
+
+    0
+}
+
 fn main(args: ProcessArgs) -> i32 {
     let map_bytes = if cfg!(miri) { 128 * 1024 } else { 1024 * 1024 };
     let sub_bytes = if cfg!(miri) { 64 * 1024 } else { 512 * 1024 };
@@ -382,6 +588,12 @@ fn main(args: ProcessArgs) -> i32 {
     if r3 != 0 {
         let _ = carbyne_sys::write_stderr_all(b"ops_suite: resilience failed\n");
         return 100 + r3;
+    }
+
+    let r4 = test_ops_mutation_gaps(&mut arena);
+    if r4 != 0 {
+        let _ = carbyne_sys::write_stderr_all(b"ops_suite: mutation_gaps failed\n");
+        return 150 + r4;
     }
 
     let _ = carbyne_sys::write_stdout_all(b"ops_suite ok\n");

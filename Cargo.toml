@@ -89,6 +89,19 @@ inherits = "release"
 debug = true
 strip = false
 
+# Fast mutation-testing profile: skips DWARF debuginfo emission and maximizes incremental CGUs.
+[profile.mutants]
+inherits = "dev"
+debug = false
+strip = false
+codegen-units = 256
+
+# Optimize crypto primitives in mutation runs so crypto/TLS/HTTP/sim tests run 10-30x faster
+# instead of spending seconds per mutant in unoptimized bignum/field arithmetic.
+[profile.mutants.package.carbyne-crypto]
+opt-level = 2
+codegen-units = 256
+
 [workspace.lints.rust]
 future_incompatible = { level = "deny", priority = -1 }
 rust_2018_idioms = { level = "deny", priority = -1 }

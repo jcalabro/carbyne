@@ -1,0 +1,104 @@
+# Mutation testing configuration for `cargo-mutants` (see `plans/ADVANCED_TESTING.html`).
+# Exclusions live here (never as source attributes) so no shipped crate depends on `mutants`.
+
+# Handled via `RUSTC_WRAPPER=scripts/rustc_cap_lints.sh` in `just mutants` so we do not set
+# `RUSTFLAGS` (which would override `.cargo/config.toml` per-target `-C panic=abort` flags).
+cap_lints = false
+profile = "mutants"
+test_workspace = false
+minimum_test_timeout = 3.0
+timeout_multiplier = 4.0
+build_timeout_multiplier = 5.0
+
+exclude_globs = [
+    # CLI/server binaries are not exercised by library integration test suites.
+    "**/src/bin/**",
+    # Platform-specific code for non-Linux / non-x86_64 targets is not executed on x86_64 Linux hosts.
+    "**/platform_darwin*.rs",
+    "**/platform_windows*.rs",
+    "**/platform_wasm*.rs",
+    "crates/carbyne-sys/src/imp/darwin/**",
+    "crates/carbyne-sys/src/imp/stub/**",
+    "crates/carbyne-sys/src/imp/linux/aarch64.rs",
+    "crates/carbyne-sys/src/os/darwin.rs",
+    "crates/carbyne-sys/src/os/embed.rs",
+    "crates/carbyne-runtime/src/kqueue_reactor.rs",
+    # Linux hugetlbfs mapping requires host `vm.nr_hugepages` kernel configuration.
+    "crates/carbyne-alloc/src/platform.rs",
+]
+
+exclude_re = [
+    # Debug formatting (`fmt::Debug`) is diagnostic output, not behavioral contract.
+    "impl.*Debug.*::fmt",
+
+    # --- carbyne-alloc ---
+    # Unwind cleanup guard is unreachable under `-C panic=abort`.
+    "crates/carbyne-alloc/src/lib\\.rs:.*InitGuard",
+    # Equivalent fast-path guard: `fill_bytes(_, 0, 0)` is a no-op for ZST/empty slices.
+    "crates/carbyne-alloc/src/lib\\.rs:.*(replace && with \\|\\||replace > with >=).*in zero_init_slice",
+    # Redundant defense-in-depth `MAX_ALLOC_BYTES` check also enforced by `split_raw`.
+    "crates/carbyne-alloc/src/arena\\.rs:.*replace > with (==|>=) in Arena<.*>::split_array",
+    "crates/carbyne-alloc/src/arena\\.rs:.*checked_slice_bytes",
+    # Equivalent zero-length chunk guard in `ensure_chunks_fit`.
+    "crates/carbyne-alloc/src/arena\\.rs:.*replace > with >= in Arena<.*>::ensure_chunks_fit",
+    # `#[cfg(miri)]` poison/mapping blocks are inactive in non-Miri host builds.
+    "crates/carbyne-alloc/src/arena\\.rs:.*Arena<.*>::checkpoint",
+    "crates/carbyne-alloc/src/arena\\.rs:.*Scratch<.*>::scope",
+    "crates/carbyne-alloc/src/map\\.rs:.*MemoryMap::from_miri_mapped",
+    "crates/carbyne-alloc/src/map\\.rs:.*MemoryMap::arena",
+    "crates/carbyne-alloc/src/map\\.rs:.*MemoryMap::raw_usable_region",
+    "crates/carbyne-alloc/src/pool\\.rs:.*PoolFreeList<.*>::return_slot",
+    "crates/carbyne-alloc/src/pool\\.rs:.*replace > with .* in Pool<.*>::release_batch_from",
+    # OS VMA hints, unmap teardown, page-size host checks, and Miri/over-reserve paths in `map.rs`.
+    "crates/carbyne-alloc/src/map\\.rs:.*MemoryMap::with_config",
+    "crates/carbyne-alloc/src/map\\.rs:.*MemoryMap::map_platform",
+    "crates/carbyne-alloc/src/map\\.rs:.*MemoryMap::prefault_writable",
+    "crates/carbyne-alloc/src/map\\.rs:.*MemoryMap::unmap_inner",
+    "crates/carbyne-alloc/src/map\\.rs:.*<impl Drop for MemoryMap>::drop",
+    "crates/carbyne-alloc/src/map\\.rs:.*UnmapGuard",
+    "crates/carbyne-alloc/src/map\\.rs:.*MemoryMap::set_virgin_zeroed",
+    "crates/carbyne-alloc/src/map\\.rs:.*MemoryMap::unmap ->",
+    # Equivalent fast-path guards in `pool.rs`: ZST writes, empty pops, 0-start scan, 0-len pre-checks.
+    "crates/carbyne-alloc/src/pool\\.rs:.*replace > with >= in Pool<.*>::acquire_zeroed_cleared",
+    "crates/carbyne-alloc/src/pool\\.rs:.*replace > with >= in Pool<.*>::acquire_copied_cleared",
+    "crates/carbyne-alloc/src/pool\\.rs:.*replace > with >= in Pool<.*>::acquire_raw_batch",
+    "crates/carbyne-alloc/src/pool\\.rs:.*replace < with <= in Pool<.*>::clear_existing_leases",
+    "crates/carbyne-alloc/src/pool\\.rs:.*replace Pool<.*>::find_first_some -> usize with 0",
+    "crates/carbyne-alloc/src/pool\\.rs:.*Pool<.*>::new_in",
+
+    # --- carbyne-bytes ---
+    # Equivalent boundary checks: slicing `..avail` when `len == avail` is identical, and `<= 0` for u64.
+    "crates/carbyne-bytes/src/fixed_str\\.rs:.*push_str_truncated",
+    "crates/carbyne-bytes/src/inline_str\\.rs:.*(push_str_truncated|put_dec_u64)",
+    # Equivalent fast-path/disjoint-bitfield mutants: `is_ascii_up_to_16` returning false falls back to `core::str::from_utf8`; disjoint nibbles `|` == `^`.
+    "crates/carbyne-bytes/src/byte_buf\\.rs:.*is_ascii_up_to_16",
+    "crates/carbyne-bytes/src/byte_buf\\.rs:.*put_hex_u64_with_lut",
+    "crates/carbyne-bytes/src/byte_buf\\.rs:.*(UninitWriter|push_uninit_array)",
+    # Equivalent disjoint-bitfield `|` == `^`, accumulator refill fast paths, and byte-aligned tail checks in `bit_io.rs`.
+    "crates/carbyne-bytes/src/bit_io\\.rs:.*(is_empty|refill|read_bits|peek_bits|skip_bits|write_bits|flush_bytes|finish_one_padded)",
+    # Equivalent fast-path match arms (8/16/32/64-bit bitpack), RLE run-vs-literal heuristics, and start_len==0 delta offsets in `columnar.rs`.
+    "crates/carbyne-bytes/src/columnar\\.rs:.*delete match arm (8|16|32|64) in bitpack_",
+    "crates/carbyne-bytes/src/columnar\\.rs:.*replace > with >= in delta_encode_(u|i)(32|64)_in_place",
+    "crates/carbyne-bytes/src/columnar\\.rs:.*replace \\| with \\^ in rle_",
+    "crates/carbyne-bytes/src/columnar\\.rs:.*replace - with \\+ in (delta_bitpack|rle_)",
+    "crates/carbyne-bytes/src/columnar\\.rs:.*(rle_encode_bytes_inner|rle_bitpack_encode_u32_inner|rle_bitpack_encode_u64_inner)",
+
+    # --- carbyne-collections ---
+    # Unwind cleanup guards are unreachable under `-C panic=abort`.
+    "crates/carbyne-collections/src/uninit_buf\\.rs:.*RetainGuard",
+    "crates/carbyne-collections/src/slot_map\\.rs:.*RollbackGuard",
+    # `#[cfg(miri)]` poison helpers are no-ops in non-Miri host builds.
+    "crates/carbyne-collections/src/uninit_buf\\.rs:.*(poison_slot|poison_slice)",
+    # Hash avalanche / mixing constants do not alter functional table/filter correctness.
+    "crates/carbyne-collections/src/fixed_table\\.rs:.*<impl Hasher for FastHasher>::write",
+    "crates/carbyne-collections/src/prob\\.rs:.*splitmix64",
+    # Equivalent disjoint-bitfield `|` == `^` and word-chunk fast-path optimizations in `bit_set.rs`.
+    "crates/carbyne-collections/src/bit_set\\.rs:.*replace \\| with \\^",
+
+    # --- carbyne-crypto ---
+    # Zeroize-on-drop is audited by Gate 5 of `just verify-crypto` and is not functionally observable in `crypto_suite`.
+    "crates/carbyne-crypto/src/.*<impl Zeroize for .*>::zeroize",
+    "crates/carbyne-crypto/src/.*<impl Drop for .*>::drop",
+    # Equivalent disjoint-bitfield rotations (`|` == `^`) in bitsliced AES.
+    "crates/carbyne-crypto/src/aes\\.rs:.*replace \\| with \\^ in (unpack_4blocks|shift_rows_bs|rot_row)",
+]

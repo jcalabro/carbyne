@@ -1875,7 +1875,7 @@ unsafe fn copy_overlapping_bytes(dst: *mut u8, src: *const u8, n: usize) -> *mut
 unsafe fn fill_small_up_to_32_x86(dst: *mut u8, byte: u8, n: usize) {
     let w8 = u64::from(byte).wrapping_mul(0x0101_0101_0101_0101);
     if n >= 16 {
-        let w16 = u128::from_ne_bytes([byte; 16]);
+        let w16 = u128::from(w8) | (u128::from(w8) << 64);
         // SAFETY: `16 <= n <= 32` writable at `dst`.
         unsafe {
             core::arch::asm!(
@@ -1939,7 +1939,8 @@ unsafe fn fill_bytes_x86(dst: *mut u8, byte: u8, n: usize) {
             fill_small_up_to_32_x86(dst, byte, n);
         }
     } else if n <= 64 {
-        let w16 = u128::from_ne_bytes([byte; 16]);
+        let w8 = u64::from(byte).wrapping_mul(0x0101_0101_0101_0101);
+        let w16 = u128::from(w8) | (u128::from(w8) << 64);
         // SAFETY: `33 <= n <= 64` writable at `dst`.
         unsafe {
             core::arch::asm!(
@@ -1954,7 +1955,8 @@ unsafe fn fill_bytes_x86(dst: *mut u8, byte: u8, n: usize) {
             );
         }
     } else if n <= 2048 {
-        let w16 = u128::from_ne_bytes([byte; 16]);
+        let w8 = u64::from(byte).wrapping_mul(0x0101_0101_0101_0101);
+        let w16 = u128::from(w8) | (u128::from(w8) << 64);
         // SAFETY: `65 <= n <= 2048` writable at `dst`.
         unsafe {
             core::arch::asm!(

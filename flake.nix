@@ -82,6 +82,7 @@
               pkgs.ruff
               pkgs.ty
               pkgs.just
+              pkgs.cargo-mutants
               pkgs.lld
             ] ++ pkgs.lib.optionals isLinux [
               pkgs.mold-unwrapped

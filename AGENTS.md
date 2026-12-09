@@ -44,3 +44,14 @@ Every tool is pinned in the Nix flake, and agent shells do not load direnv, so t
 Note on `[profile.release]` `overflow-checks = true`: in constant-time code operating on secrets, use `wrapping_add` / `wrapping_sub` / `wrapping_mul` on bounded limb arithmetic so LLVM does not emit secret-dependent `jo` overflow-check branches (enforced by `ctgrind` in `just verify-crypto`).
 
 Run `just --list` inside the dev shell for every recipe.
+
+## Testing and verification
+
+- Integration suites: `just test` (one suite per crate, `harness = false`).
+- Miri: `just miri` (Stacked and Tree Borrows), `just miri-fast`.
+- Deterministic simulation: `just sim` (seeded, swarm faults, shrinking).
+- Crypto: `just verify-crypto`; TLS: `just verify-tls`, `just fuzz-tls`.
+- Other kernels and ABIs: `just test-qemu`, `just verify-elf`, `just verify-macho`.
+- Mutation testing: `just mutants <crate> [-f <file>]` (per-crate or per-file), `just mutants-diff` (fast diff-only).
+
+See [plans/ADVANCED_TESTING.html](plans/ADVANCED_TESTING.html) for what each one is for.

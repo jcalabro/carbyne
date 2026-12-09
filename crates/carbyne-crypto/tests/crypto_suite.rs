@@ -2856,6 +2856,212 @@ fn test_dit_guard() {
     invariant!(supported);
 }
 
+fn test_crypto_mutation_gaps() {
+    use carbyne_crypto::{AeadTag, Nonce96, hmac_sha384, hmac_sha512};
+
+    // 1. Aes256Gcm & Aes128Gcm: open_in_place, encrypt_in_place, decrypt_in_place, var-nonce.
+    let key256 = [0x42u8; 32];
+    let key128 = [0x24u8; 16];
+    let nonce = [0x11u8; 12];
+    let aad = b"header";
+    let pt = b"secret message payload!";
+
+    let gcm256 = Aes256Gcm::new(&key256);
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 128];
+    let mut buf = ByteBuf::from_uninit_slice(&mut raw);
+    let _ = buf.put_slice(pt);
+    invariant!(gcm256.encrypt_in_place(&nonce, aad, &mut buf).is_ok());
+    invariant_eq!(buf.len(), pt.len() + 16);
+    invariant!(buf.as_bytes()[..pt.len()] != *pt);
+    // Tampered tag MUST fail decrypt_in_place.
+    let mut bad_raw = [core::mem::MaybeUninit::<u8>::uninit(); 128];
+    let mut bad_buf = ByteBuf::from_uninit_slice(&mut bad_raw);
+    let _ = bad_buf.put_slice(buf.as_bytes());
+    bad_buf.as_mut_bytes()[pt.len()] ^= 1;
+    invariant!(gcm256.decrypt_in_place(&nonce, aad, &mut bad_buf).is_err());
+    // Valid decrypt_in_place restores exact plaintext.
+    invariant!(gcm256.decrypt_in_place(&nonce, aad, &mut buf).is_ok());
+    invariant_eq!(buf.as_bytes(), pt);
+
+    // open_in_place on Aes256Gcm & Aes128Gcm (valid + tampered).
+    let mut ct = [0u8; 23];
+    ct.copy_from_slice(pt);
+    let Ok(tag256) = gcm256.encrypt_in_place_detached(&nonce, aad, &mut ct) else {
+        invariant!(false);
+        return;
+    };
+    let mut bad_tag256 = tag256;
+    bad_tag256[0] ^= 1;
+    let mut bad_ct = ct;
+    invariant!(
+        gcm256
+            .open_in_place(
+                Nonce96::from_bytes(nonce),
+                aad,
+                &mut bad_ct,
+                AeadTag::from_bytes(bad_tag256)
+            )
+            .is_err()
+    );
+    invariant!(
+        gcm256
+            .open_in_place(
+                Nonce96::from_bytes(nonce),
+                aad,
+                &mut ct,
+                AeadTag::from_bytes(tag256)
+            )
+            .is_ok()
+    );
+    invariant_eq!(&ct, pt);
+
+    let gcm128 = Aes128Gcm::new(&key128);
+    ct.copy_from_slice(pt);
+    let Ok(tag128) = gcm128.encrypt_in_place_detached(&nonce, aad, &mut ct) else {
+        invariant!(false);
+        return;
+    };
+    let mut bad_tag128 = tag128;
+    bad_tag128[0] ^= 1;
+    bad_ct = ct;
+    invariant!(
+        gcm128
+            .open_in_place(
+                Nonce96::from_bytes(nonce),
+                aad,
+                &mut bad_ct,
+                AeadTag::from_bytes(bad_tag128)
+            )
+            .is_err()
+    );
+    invariant!(
+        gcm128
+            .open_in_place(
+                Nonce96::from_bytes(nonce),
+                aad,
+                &mut ct,
+                AeadTag::from_bytes(tag128)
+            )
+            .is_ok()
+    );
+    invariant_eq!(&ct, pt);
+
+    // Variable-length nonce encrypt/decrypt (valid + tampered + empty nonce rejected).
+    let var_nonce = [0x77u8; 16];
+    buf.clear();
+    let _ = buf.put_slice(pt);
+    invariant!(
+        gcm256
+            .encrypt_in_place_var_nonce(&[], aad, &mut buf)
+            .is_err()
+    );
+    invariant!(
+        gcm256
+            .encrypt_in_place_var_nonce(&var_nonce, aad, &mut buf)
+            .is_ok()
+    );
+    invariant_eq!(buf.len(), pt.len() + 16);
+    bad_buf.clear();
+    let _ = bad_buf.put_slice(buf.as_bytes());
+    bad_buf.as_mut_bytes()[0] ^= 1;
+    invariant!(
+        gcm256
+            .decrypt_in_place_var_nonce(&var_nonce, aad, &mut bad_buf)
+            .is_err()
+    );
+    invariant!(
+        gcm256
+            .decrypt_in_place_var_nonce(&var_nonce, aad, &mut buf)
+            .is_ok()
+    );
+    invariant_eq!(buf.as_bytes(), pt);
+
+    // 2. ChaCha20Poly1305: encrypt_in_place, decrypt_in_place.
+    let cc = ChaCha20Poly1305::new(&key256);
+    buf.clear();
+    let _ = buf.put_slice(pt);
+    invariant!(cc.encrypt_in_place(&nonce, aad, &mut buf).is_ok());
+    bad_buf.clear();
+    let _ = bad_buf.put_slice(buf.as_bytes());
+    bad_buf.as_mut_bytes()[pt.len()] ^= 1;
+    invariant!(cc.decrypt_in_place(&nonce, aad, &mut bad_buf).is_err());
+    invariant!(cc.decrypt_in_place(&nonce, aad, &mut buf).is_ok());
+    invariant_eq!(buf.as_bytes(), pt);
+
+    // 3. Ed25519: verify (valid + tampered), to_bytes, PartialEq, from_spki_der.
+    let sk = Ed25519SigningKey::from_bytes(&[0x55u8; 32]);
+    let vk = sk.verifying_key();
+    let Ok(vk2) = Ed25519VerifyingKey::from_bytes(&vk.to_bytes()) else {
+        invariant!(false);
+        return;
+    };
+    let vk_other = Ed25519SigningKey::from_bytes(&[0x66u8; 32]).verifying_key();
+    invariant!(vk == vk2 && vk != vk_other);
+    invariant!(vk.to_bytes() != [0u8; 32] && vk.to_bytes() != [1u8; 32]);
+    let sig = sk.sign(b"ed25519 msg");
+    invariant!(sig.to_bytes() != [0u8; 64] && sig.to_bytes() != [1u8; 64]);
+    invariant!(vk.verify(b"ed25519 msg", &sig).is_ok());
+    invariant!(vk.verify(b"tampered", &sig).is_err());
+    let mut bad_sig_bytes = sig.to_bytes();
+    bad_sig_bytes[0] ^= 1;
+    invariant!(
+        vk.verify(b"ed25519 msg", &Ed25519Signature::from_bytes(bad_sig_bytes))
+            .is_err()
+    );
+    // Invalid SPKI DER must fail.
+    invariant!(Ed25519VerifyingKey::from_spki_der(&[0u8; 44]).is_err());
+
+    // 4. X25519PublicKey::to_bytes.
+    let xsk = X25519SecretKey::from_bytes([0x33u8; 32]);
+    let xpk = xsk.public_key();
+    invariant!(xpk.to_bytes() != [0u8; 32] && xpk.to_bytes() != [1u8; 32]);
+
+    // 5. Hmac::verify_tag (valid + tampered), hmac_sha384, hmac_sha512.
+    let mut mac = HmacSha256::new(b"secret-key");
+    mac.update(b"payload");
+    let tag = mac.finalize();
+    let mut mac_v = HmacSha256::new(b"secret-key");
+    mac_v.update(b"payload");
+    invariant!(mac_v.verify_tag(&tag).is_ok());
+    let mut bad_tag = tag;
+    bad_tag[0] ^= 1;
+    let mut mac_bad = HmacSha256::new(b"secret-key");
+    mac_bad.update(b"payload");
+    invariant!(mac_bad.verify_tag(&bad_tag).is_err());
+
+    let h384 = hmac_sha384(b"key", b"data");
+    invariant!(h384 != [0u8; 48] && h384 != [1u8; 48]);
+    let h512 = hmac_sha512(b"key", b"data");
+    invariant!(h512 != [0u8; 64] && h512 != [1u8; 64]);
+
+    // 6. Hkdf::derive (valid + empty salt + over-max output rejected).
+    let mut okm = [0u8; 32];
+    invariant!(HkdfSha256::derive(Some(b""), b"ikm", b"info", &mut okm).is_ok());
+    invariant!(okm != [0u8; 32]);
+    let mut okm_none = [0u8; 32];
+    invariant!(HkdfSha256::derive(None, b"ikm", b"info", &mut okm_none).is_ok());
+    invariant_eq!(okm, okm_none);
+
+    // 7. ASN.1 DER OID and BIT STRING validation.
+    // Malformed OID (truncated base-128 continuation bit set on last byte) must fail.
+    let mut bad_oid_rd = DerReader::new(&[0x06, 0x02, 0x2A, 0x86]);
+    invariant!(bad_oid_rd.read_oid().is_err());
+    // BIT STRING with non-zero unused bits in last byte must fail.
+    let mut bad_bs_rd = DerReader::new(&[0x03, 0x02, 0x01, 0x01]);
+    invariant!(bad_bs_rd.read_bit_string().is_err());
+
+    // 8. Error Display impls.
+    let mut fmt = StackFmt {
+        buf: [0; 64],
+        len: 0,
+    };
+    let _ = write!(fmt, "{}", Ed25519Error::InvalidSignature);
+    invariant!(fmt.len > 0);
+    fmt.len = 0;
+    let _ = write!(fmt, "{LowOrderPointError}");
+    invariant!(fmt.len > 0);
+}
+
 fn main(args: ProcessArgs) -> i32 {
     let mut miri_part: u8 = 0;
     for arg in args.args().skip(1) {
@@ -2918,6 +3124,7 @@ fn main(args: ProcessArgs) -> i32 {
 
     if miri_part == 0 || miri_part == 9 {
         test_m5_audit_regressions(&args);
+        test_crypto_mutation_gaps();
     }
 
     let _ = carbyne_sys::write_stdout_all(b"crypto_suite ok\n");

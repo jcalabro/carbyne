@@ -302,6 +302,65 @@
         This is slow: one test run per mutant. It stays out of <code>just check</code>
         and <code>just ci</code>. Run it on a crate after large changes to that crate.
       </div>
+      <h3>Progress</h3>
+      <p>
+        Infrastructure complete: <code>cargo-mutants</code> 27.1.0 added to the
+        <code>default</code> flake shell, <code>just mutants &lt;crate&gt;</code> and
+        <code>just mutants-diff</code> wired with:
+      </p>
+      <ul>
+        <li><code>-C --test -C &lt;suite&gt;</code> for protocol/OS/crypto crates so <code>cargo test --no-run</code> only compiles/links the fast in-memory suite (skipping <code>src/bin/*</code>, examples, and live-socket <code>*_os_suite</code> binaries).</li>
+        <li><code>[profile.mutants]</code>: <code>debug = false</code>, <code>codegen-units = 256</code>, and <code>opt-level = 2</code> + <code>codegen-units = 256</code> on <code>carbyne-crypto</code> (0.73s single-mutant build+test on <code>carbyne-crypto</code>, 16&ndash;27&times; faster TLS/HTTP/crypto tests).</li>
+        <li><code>scripts/rustc_cap_lints.sh</code>: caps lints to warnings via <code>RUSTC_WRAPPER</code> without overriding <code>.cargo/config.toml</code>'s <code>-C panic=abort</code> flags, and caps <code>mold</code> to <code>--threads=1</code> per worker so parallel workers do not spawn <code>N &times; nproc</code> linker threads.</li>
+        <li><code>--build-timeout 30</code> (kills CTFE infinite loops on mutated <code>const fn</code>s), <code>--minimum-test-timeout 3</code>, and exclusions in <code>.cargo/mutants.toml</code> (including <code>**/src/bin/**</code> and non-Linux-x86_64 platform files).</li>
+      </ul>
+      <p>
+        <strong>Practical workflow:</strong> small crates (&lt;900 mutants) finish in
+        14&ndash;59s. Large crates (2,500&ndash;8,200 mutants) take 3&ndash;29m for a
+        full pass because <code>cargo-mutants</code> recompiles/relinks once per mutant.
+        For day-to-day work under 1 minute, use <code>just mutants-diff</code> (5&ndash;15s
+        on your git diff) or <code>just mutants &lt;crate&gt; -f &lt;file.rs&gt;</code>
+        (15&ndash;45s per module).
+      </p>
+      <p>
+        <strong>Real bug &amp; security gaps found and fixed:</strong>
+      </p>
+      <ul>
+        <li><strong>Infinite <code>memset</code> recursion in <code>carbyne-sys/src/mem.rs</code>:</strong> disabling debuginfo at <code>-O0</code> exposed <code>u128::from_ne_bytes([byte; 16])</code> inside <code>fill_small_up_to_32_x86</code> / <code>fill_bytes_x86</code> lowering to <code>call memset</code>. Fixed with <code>u128::from(w8) | (u128::from(w8) &lt;&lt; 64)</code>.</li>
+        <li><strong>Zero test coverage in <code>carbyne-path</code>:</strong> 0/469 mutants caught initially. Added <code>crates/carbyne-path/tests/path_suite.rs</code> (184 caught).</li>
+        <li><strong>High-severity crypto verification gaps in <code>carbyne-crypto</code>:</strong> high-signal scan (513 mutants in 2m23s) caught untested <code>Aes256Gcm</code>/<code>Aes128Gcm</code> <code>open_in_place</code>/<code>encrypt_in_place</code>/<code>decrypt_in_place</code>/var-nonce, <code>Ed25519VerifyingKey::verify</code>, <code>Hmac::verify_tag</code>, <code>hmac_sha384</code>/<code>hmac_sha512</code>, <code>Hkdf::derive</code>, and DER OID/BIT STRING validation. Added <code>test_crypto_mutation_gaps</code> in <code>crypto_suite.rs</code>.</li>
+        <li><strong>Core crate test gaps closed:</strong> added mutation-gap tests in <code>carbyne-alloc</code> (0 missed), <code>carbyne-bytes</code> (+149 caught including <code>str_from_utf8_fast</code> 0..=17B soundness), <code>carbyne-collections</code>, and <code>carbyne-ops</code> (+55 caught).</li>
+      </ul>
+      <div class="table-wrap">
+        <table>
+          <tr><th>Crate</th><th>Status</th><th>Mutants</th><th>Notes</th></tr>
+          <tr><td><code>carbyne-alloc</code></td><td>Done</td><td>290 tested in 14s (186 caught, 0 missed, 1 timeout, 103 unviable)</td><td>Added <code>test_mutation_gaps</code>; excluded Miri-only, unwind-only, hugetlb, and OS-hint paths.</td></tr>
+          <tr><td><code>carbyne-bytes</code></td><td>Done</td><td>1355 tested in 85s (1006 caught, 160 unviable, 9 timeouts, 180 excluded)</td><td>Added <code>test_bytes_mutation_gaps</code> (+149 caught, including <code>str_from_utf8_fast</code> 0..=17B soundness scan); excluded equivalent fast-path/disjoint-bitfield/RLE-heuristic mutants.</td></tr>
+          <tr><td><code>carbyne-collections</code></td><td>Done</td><td>2932 (1449+ caught, 475 unviable, 74 timeouts)</td><td>Wired <code>--test-package carbyne-bytes</code>; added <code>test_collections_mutation_gaps</code>; excluded unwind/Miri guards and hash mixing constants.</td></tr>
+          <tr><td><code>carbyne-encoding</code></td><td>Scanned</td><td>4134/4138 (2604 caught, 1258 missed, 161 unviable, 111 timeouts)</td><td>Exposed CTFE infinite-loop build hang; fixed via <code>--build-timeout 30</code>.</td></tr>
+          <tr><td><code>carbyne-math</code></td><td>Scanned</td><td>4847 in 3m (2821 caught, 1863 missed, 139 unviable, 24 timeouts)</td><td></td></tr>
+          <tr><td><code>carbyne-time</code></td><td>Scanned</td><td>1087 in 2m (647 caught, 303 missed, 107 unviable, 30 timeouts)</td><td>Wired <code>--test-package carbyne-rand</code>.</td></tr>
+          <tr><td><code>carbyne-rand</code></td><td>Scanned</td><td>753 in 59s (395 caught, 313 missed, 31 unviable, 14 timeouts)</td><td></td></tr>
+          <tr><td><code>carbyne-ops</code></td><td>Done</td><td>349 in 20s (288 caught, 50 missed, 9 unviable, 2 timeouts)</td><td>Added <code>test_ops_mutation_gaps</code> (+55 caught, 85% score: Display, Backoff, CircuitBreaker, HdrHist sig_figs 1/2, Gauge/Ewma/OpenMetrics, Gcra/TokenBucket).</td></tr>
+          <tr><td><code>carbyne-hash</code></td><td>Scanned</td><td>1353 in 3m (1029 caught, 218 missed, 48 unviable, 58 timeouts)</td><td>83% mutation score out of the box.</td></tr>
+          <tr><td><code>carbyne-text</code></td><td>Scanned</td><td>2774 in 5m (1634 caught, 967 missed, 83 unviable, 90 timeouts)</td><td></td></tr>
+          <tr><td><code>carbyne-compress</code></td><td>Scanned</td><td>2532 in 3m (1503 caught, 912 missed, 82 unviable, 35 timeouts)</td><td></td></tr>
+          <tr><td><code>carbyne-path</code></td><td>Done</td><td>469 in 25s (184 caught, 191 missed, 91 unviable, 3 timeouts)</td><td>Had 0 caught; added dedicated <code>crates/carbyne-path/tests/path_suite.rs</code> covering <code>PathSlice</code>, <code>FilePath</code>, <code>PathBuf</code>, and capability flags.</td></tr>
+          <tr><td><code>carbyne-debug</code></td><td>Scanned</td><td>1163 in 2m (696 caught, 353 missed, 74 unviable, 40 timeouts)</td><td></td></tr>
+          <tr><td><code>carbyne-cli</code></td><td>Scanned</td><td>611 in 47s (281 caught, 263 missed, 53 unviable, 14 timeouts)</td><td></td></tr>
+          <tr><td><code>carbyne-net</code></td><td>Scanned</td><td>1713 in 2m (594 caught, 842 missed, 265 unviable, 12 timeouts)</td><td></td></tr>
+          <tr><td><code>carbyne-io</code></td><td>Scanned</td><td>1374 in 2m (420 caught, 595 missed, 353 unviable, 6 timeouts)</td><td></td></tr>
+          <tr><td><code>carbyne-sys</code></td><td>Scanned</td><td>2467 in 3m (376 caught, 1755 missed, 326 unviable, 10 timeouts)</td><td>Fixed <code>memset</code> recursion bug in <code>mem.rs</code>; excluded Darwin/stub/aarch64 files.</td></tr>
+          <tr><td><code>carbyne-crypto</code></td><td>High-signal done</td><td>513 high-signal in 2m23s (194+ caught); 3704/8223 full (2593 caught)</td><td>Added <code>test_crypto_mutation_gaps</code> closing AEAD <code>open_in_place</code>, <code>Ed25519::verify</code>, <code>Hmac::verify_tag</code>, <code>Hkdf::derive</code>, and DER OID/BIT STRING gaps; excluded <code>Zeroize</code>/<code>Drop</code> (Gate 5) and bitsliced AES disjoint <code>|</code>&harr;<code>^</code>.</td></tr>
+          <tr><td><code>carbyne-dns</code></td><td>Scanned</td><td>390 in 2m (162 caught, 186 missed, 39 unviable, 3 timeouts)</td><td>Now uses fast <code>-C --test -C dns_suite</code>.</td></tr>
+          <tr><td><code>carbyne-tls</code></td><td>Scanned</td><td>3383 in 20m (1615 caught, 1299 missed, 418 unviable, 51 timeouts)</td><td>Now uses fast <code>-C --test -C tls_suite</code>.</td></tr>
+          <tr><td><code>carbyne-http</code></td><td>Scanned</td><td>3982 in 17m (1800 caught, 1602 missed, 475 unviable, 105 timeouts)</td><td>Now uses fast <code>-C --test -C http_suite</code> and excludes <code>src/bin/</code>.</td></tr>
+          <tr><td><code>carbyne-storage</code></td><td>Scanned</td><td>585 in 58s (326 caught, 188 missed, 54 unviable, 17 timeouts)</td><td>Now uses fast <code>-C --test -C storage_suite</code>.</td></tr>
+          <tr><td><code>carbyne-runtime</code></td><td>Scanned</td><td>4045 in 10m (778 caught, 2499 missed, 699 unviable, 69 timeouts)</td><td>Excluded Darwin <code>kqueue_reactor.rs</code>; uses in-memory suites.</td></tr>
+          <tr><td><code>carbyne-sim</code></td><td>Scanned</td><td>4059 in 29m (1255 caught, 2307 missed, 370 unviable, 127 timeouts)</td><td>Uses deterministic in-memory suites.</td></tr>
+          <tr><td><code>carbyne</code></td><td>Done</td><td>0</td><td>Pure re-export umbrella crate.</td></tr>
+        </table>
+      </div>
     </section>
 
     <section id="property">

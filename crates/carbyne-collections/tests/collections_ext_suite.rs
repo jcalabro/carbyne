@@ -915,6 +915,152 @@ fn test_radix_and_csr(args: &ProcessArgs) -> Result<(), i32> {
     Ok(())
 }
 
+fn test_collections_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
+    use carbyne_collections::{
+        ArenaCollectionsExt, BitSet, CapError, DaryHeap, FastHasher, FullError, SmallBitSet,
+    };
+    use core::fmt::Write;
+    use core::hash::Hasher as _;
+
+    struct SmallBuf {
+        buf: [u8; 64],
+        len: usize,
+    }
+    impl Write for SmallBuf {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let b = s.as_bytes();
+            let n = b.len().min(self.buf.len().saturating_sub(self.len));
+            self.buf[self.len..self.len + n].copy_from_slice(&b[..n]);
+            self.len += n;
+            Ok(())
+        }
+    }
+
+    // CapError and FullError Display.
+    let mut sb = SmallBuf {
+        buf: [0; 64],
+        len: 0,
+    };
+    let _ = write!(sb, "{CapError}");
+    check(sb.len > 0, 900)?;
+    sb.len = 0;
+    let _ = write!(sb, "{}", FullError(42u32));
+    check(sb.len > 0, 901)?;
+
+    // SmallBitSet: first_one, first_zero, last_one, complement, is_subset, is_disjoint.
+    let mut s1 = SmallBitSet::<2>::new();
+    let mut s2 = SmallBitSet::<2>::new();
+    check(
+        s1.is_empty() && s1.first_one().is_none() && s1.last_one().is_none(),
+        902,
+    )?;
+    check(s1.first_zero() == Some(0), 903)?;
+    let _ = s1.try_set(65);
+    check(s1.first_one() == Some(65) && s1.last_one() == Some(65), 904)?;
+    let _ = s1.try_set(100);
+    check(
+        s1.first_one() == Some(65) && s1.last_one() == Some(100),
+        905,
+    )?;
+    let _ = s2.try_set(65);
+    check(s2.is_subset(&s1) && !s1.is_subset(&s2), 906)?;
+    check(!s1.is_disjoint(&s2), 907)?;
+    let mut s3 = SmallBitSet::<2>::new();
+    let _ = s3.try_set(10);
+    check(s1.is_disjoint(&s3), 908)?;
+    let comp = s1.complement();
+    check(
+        !comp.test(65) && !comp.test(100) && comp.test(0) && comp.test(64),
+        909,
+    )?;
+
+    // FastHasher: write across lengths 0..=32 and write_u128.
+    let mut prev_h = 0u64;
+    for len in 1u8..=32 {
+        let mut h = FastHasher::with_seed(0x1234_5678);
+        let bytes = [len; 32];
+        h.write(&bytes[..usize::from(len)]);
+        let cur = h.finish();
+        check(cur != prev_h, 910)?;
+        prev_h = cur;
+    }
+    let mut h128_a = FastHasher::with_seed(1);
+    let mut h128_b = FastHasher::with_seed(1);
+    h128_a.write_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+    h128_b.write_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3211);
+    check(h128_a.finish() != h128_b.finish(), 911)?;
+
+    let mut map = MemoryMap::new(131_072, args).map_err(|_| 912)?;
+    {
+        let mut arena = map.arena();
+
+        // BitSet: from_words_cleared, word_len, is_empty, is_full, first_one (>63), first_zero, release_batch.
+        let mut words = [u64::MAX; 3];
+        let mut bs = BitSet::from_words_cleared(&mut words, 130).ok_or(913)?;
+        check(bs.word_len() == 3 && bs.is_empty() && !bs.is_full(), 914)?;
+        check(bs.first_one().is_none() && bs.first_zero() == Some(0), 915)?;
+        let _ = bs.set(70);
+        check(bs.first_one() == Some(70) && !bs.is_empty(), 916)?;
+        bs.fill_all();
+        check(bs.is_full() && bs.first_zero().is_none(), 917)?;
+        bs.release_batch(&[0, 1, 2, 3, 64, 65, 66, 67, 129, 999]);
+        check(bs.first_zero() == Some(0) && bs.count_ones() == 121, 918)?;
+
+        // FixedVec::try_extend_from_within.
+        let mut fv = arena.carve_vec::<u32>(16).map_err(|_| 919)?;
+        let _ = fv.try_extend_copied(&[10, 20, 30, 40]).map_err(|_| 920)?;
+        fv.try_extend_from_within(3, 3).map_err(|_| 921)?;
+        check(fv.as_slice() == [10, 20, 30, 40, 20, 30, 40], 922)?;
+
+        // RingBuf: PartialEq, dequeue_copied, as_mut_slices (wrapped).
+        let mut rb1 = arena.carve_ring::<u32>(8).map_err(|_| 923)?;
+        let mut rb2 = arena.carve_ring::<u32>(8).map_err(|_| 924)?;
+        let _ = rb1.enqueue_copied(&[1, 2, 3, 4, 5]);
+        let mut tmp = [0u32; 3];
+        check(rb1.dequeue_copied(&mut tmp) == 3 && tmp == [1, 2, 3], 925)?;
+        let _ = rb1.enqueue_copied(&[6, 7, 8, 9]);
+        let _ = rb2.enqueue_copied(&[4, 5, 6, 7, 8, 9]);
+        check(rb1 == rb2, 926)?;
+        let (h, t) = rb1.as_mut_slices();
+        check(
+            h.len() + t.len() == 6 && !h.is_empty() && !t.is_empty(),
+            927,
+        )?;
+        h[0] = 99;
+        check(rb1 != rb2, 928)?;
+
+        // SlotMap: insert_count_with, remove_batch_if.
+        let mut sm = arena.carve_slot_map::<u32>(16).map_err(|_| 929)?;
+        let placeholder = carbyne_collections::SlotKey::from_u64(1u64 << 32).ok_or(929)?;
+        let mut keys = [placeholder; 6];
+        sm.insert_count_with(6, |i, k| {
+            if let Some(sk) = carbyne_collections::SlotKey::from_u64(k) {
+                keys[i] = sk;
+            }
+            u32::try_from(i).unwrap_or(0) * 10
+        })
+        .map_err(|_| 930)?;
+        check(sm.len() == 6, 930)?;
+        let mut removed = 0usize;
+        let rem = sm.remove_batch_if(
+            &keys,
+            |v| *v >= 30,
+            |_, _, _| {
+                removed += 1;
+            },
+        );
+        check(rem == 3 && removed == 3 && sm.len() == 3, 931)?;
+
+        // DaryHeap::push_slice.
+        let mut heap = DaryHeap::<u32, 4, false>::new_in(&mut arena, 16).map_err(|_| 932)?;
+        heap.push_slice(&[5, 1, 9, 3, 7]).map_err(|_| 932)?;
+        check(heap.pop() == Some(1) && heap.pop() == Some(3), 933)?;
+    }
+
+    map.unmap().map_err(|_| 934)?;
+    Ok(())
+}
+
 fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_small_bitset_and_enum()?;
     test_list_set_and_ordered_table(args)?;
@@ -924,6 +1070,7 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_interner(args)?;
     test_probabilistic(args)?;
     test_radix_and_csr(args)?;
+    test_collections_mutation_gaps(args)?;
     Ok(())
 }
 

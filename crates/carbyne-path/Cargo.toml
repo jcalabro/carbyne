@@ -17,6 +17,10 @@ test = false
 doctest = false
 bench = false
 
+[[test]]
+name = "path_suite"
+harness = false
+
 [dependencies]
 carbyne-sys = { workspace = true }
 carbyne-alloc = { workspace = true }

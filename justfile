@@ -164,6 +164,51 @@ verify-interop:
 miri-inner *args="":
     uv run --no-project --script ./scripts/run_miri.py {{args}}
 
+# Run mutation testing on a single crate (defaults to 8 jobs; override with `-j N` or `CARGO_MUTANTS_JOBS`)
+# For fast (<30s) targeted runs on large crates, pass `-f src/<file>.rs` or use `just mutants-diff`.
+mutants crate *args="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    extra_pkgs=()
+    # Pass target selection via `-C` (`--cargo-arg`) so BOTH `cargo test --no-run` (build)
+    # and `cargo test` (run) skip compiling/linking unrelated binaries, examples, and OS suites.
+    cargo_test_target=(-C --tests)
+    case "{{crate}}" in
+        carbyne-collections) extra_pkgs=(--test-package carbyne-collections --test-package carbyne-bytes) ;;
+        carbyne-time) extra_pkgs=(--test-package carbyne-rand) ;;
+        carbyne-crypto) cargo_test_target=(-C --test -C crypto_suite) ;;
+        carbyne-dns) cargo_test_target=(-C --test -C dns_suite) ;;
+        carbyne-http) cargo_test_target=(-C --test -C http_suite) ;;
+        carbyne-tls) cargo_test_target=(-C --test -C tls_suite) ;;
+        carbyne-storage) cargo_test_target=(-C --test -C storage_suite) ;;
+        carbyne-runtime) cargo_test_target=(-C --test -C rt_executor_suite -C --test -C domain_suite -C --test -C smp_suite) ;;
+        carbyne-sim) cargo_test_target=(-C --test -C sim_suite -C --test -C rt_conformance_suite -C --test -C storage_dst_suite) ;;
+    esac
+    exec bash ./scripts/with-nix-env.sh default cargo-mutants \
+        env RUSTC_WRAPPER={{justfile_directory()}}/scripts/rustc_cap_lints.sh \
+        CARGO_MUTANTS_JOBS="${CARGO_MUTANTS_JOBS:-8}" \
+        cargo mutants -p {{crate}} "${extra_pkgs[@]}" "${cargo_test_target[@]}" \
+        -C --target -C {{host_target}} \
+        --build-timeout 30 --minimum-test-timeout 3 --timeout-multiplier 4 {{args}}
+
+# Fast inner-loop mutation testing: mutate only lines changed in `git diff` against `base` (default: HEAD)
+mutants-diff base="HEAD" *args="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    diff_file="$(mktemp)"
+    trap 'rm -f "$diff_file"' EXIT
+    git diff {{base}} -- crates/ > "$diff_file"
+    if [[ ! -s "$diff_file" ]]; then
+        echo "No changes in crates/ against {{base}}."
+        exit 0
+    fi
+    exec bash ./scripts/with-nix-env.sh default cargo-mutants \
+        env RUSTC_WRAPPER={{justfile_directory()}}/scripts/rustc_cap_lints.sh \
+        CARGO_MUTANTS_JOBS="${CARGO_MUTANTS_JOBS:-8}" \
+        cargo mutants --in-diff "$diff_file" -C --tests \
+        -C --target -C {{host_target}} \
+        --build-timeout 30 --minimum-test-timeout 3 --timeout-multiplier 4 {{args}}
+
 # Run Miri with strict provenance (Stacked & Tree Borrows) in parallel across workspace test suites
 miri:
     bash ./scripts/with-nix-env.sh miri cargo-miri just miri-inner
