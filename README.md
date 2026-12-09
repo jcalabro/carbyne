@@ -23,7 +23,7 @@ Its biggest influences are [TigerStyle](https://tigerstyle.dev/), [NASA's Power 
 - No implicit behavior
   - Memory, clocks, timers, randomness, and I/O are passed in explicitly. No hidden globals, ambient clocks, thread-local RNGs, or magic macros.
 - High assertion density
-  - `invariant!` assertions and overflow checks stay on in release builds, trapping programmer bugs immediately instead of corrupting state.
+  - [invariant!](https://github.com/jcalabro/carbyne/blob/main/crates/carbyne-sys/src/invariant.rs) assertions and overflow checks stay on in release builds, trapping programmer bugs immediately instead of corrupting state.
 - Rigorous error handling
   - Errors are not edge cases; they are handled exhaustively throughout the program.
 - Batched, thread-per-core execution
