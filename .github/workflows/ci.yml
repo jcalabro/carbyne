@@ -166,3 +166,27 @@ jobs:
 
       - name: Run QEMU verification (${{ matrix.label }})
         run: nix develop --no-write-lock-file .#qemu --command just test-qemu --group ${{ matrix.group }}
+
+  ios-sim:
+    name: iOS Simulator & Device Cross-Build (aarch64)
+    runs-on: macos-15
+    timeout-minutes: 25
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Run iOS ABI, .xcframework, Mach-O, and simctl suites
+        env:
+          CARBYNE_ALLOW_UNPINNED_XCODE: "1"
+        run: nix develop --no-write-lock-file .#ios --command just test-ios-sim

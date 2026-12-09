@@ -602,7 +602,9 @@ mod darwin_only {
         OsReactor, OsReactorConfig, RuntimeError, ShardConfig, TaskExecState, TimerPrecision,
         WaitKind,
     };
-    use carbyne_sys::os::darwin::{FromRawFd, open_fd_count};
+    use carbyne_sys::os::darwin::FromRawFd;
+    #[cfg(target_os = "macos")]
+    use carbyne_sys::os::darwin::open_fd_count;
     use carbyne_sys::{OsError, ProcessArgs, write_stdout_all};
     use carbyne_time::{Duration, OsClock};
 
@@ -684,6 +686,7 @@ mod darwin_only {
     fn run_kqueue_conformance(
         args: ProcessArgs,
     ) -> Result<[ScenarioRecord; SCENARIO_COUNT], RuntimeError> {
+        #[cfg(target_os = "macos")]
         let fds_before = open_fd_count().unwrap_or(0);
         let mut mem = map_mem(32 * 1024 * 1024, args);
         let mut arena = mem.arena();
@@ -910,12 +913,15 @@ mod darwin_only {
 
         let snap = report.snapshot();
         drop(reactor);
-        let fds_after = open_fd_count().unwrap_or(0);
-        if fds_after != fds_before {
-            fail(
-                134,
-                b"KqueueReactor conformance leaked open file descriptors",
-            );
+        #[cfg(target_os = "macos")]
+        {
+            let fds_after = open_fd_count().unwrap_or(0);
+            if fds_after != fds_before {
+                fail(
+                    134,
+                    b"KqueueReactor conformance leaked open file descriptors",
+                );
+            }
         }
 
         Ok(snap)

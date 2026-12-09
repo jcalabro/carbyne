@@ -136,6 +136,11 @@ pub enum SimEvent {
         src_shard: u16,
         dst_shard: u16,
     },
+
+    NodeResume {
+        node_id: u16,
+        gap_ns: u64,
+    },
 }
 
 impl SimEvent {
@@ -150,8 +155,20 @@ impl SimEvent {
             Self::ShardPoll { node_id, .. }
             | Self::TimerWake { node_id, .. }
             | Self::CqeDeliver { node_id, .. }
-            | Self::SmpDeliver { node_id, .. } => node_id == target_node,
+            | Self::SmpDeliver { node_id, .. }
+            | Self::NodeResume { node_id, .. } => node_id == target_node,
             Self::NetWire(_) => false,
+        }
+    }
+
+    #[inline]
+    const fn suspended_defer_node(&self) -> Option<u16> {
+        match *self {
+            Self::ShardPoll { node_id, .. }
+            | Self::TimerWake { node_id, .. }
+            | Self::CqeDeliver { node_id, .. }
+            | Self::SmpDeliver { node_id, .. } => Some(node_id),
+            Self::NetWire(_) | Self::NodeResume { .. } => None,
         }
     }
 }
@@ -298,6 +315,7 @@ struct NodePartition {
     part_bytes: usize,
     online: bool,
     boot_epoch: u32,
+    suspended_until_ns: u64,
     clock: SimNodeClock,
 }
 
@@ -409,6 +427,7 @@ impl<'a> SimEngine<'a> {
                 part_bytes,
                 online: false,
                 boot_epoch: 0,
+                suspended_until_ns: 0,
                 clock: SimNodeClock::new(
                     0,
                     SimClockConfig {
@@ -857,6 +876,7 @@ impl<'a> SimEngine<'a> {
 
         if let Some(np) = self.nodes.get_mut(node_id as usize) {
             np.online = false;
+            np.suspended_until_ns = 0;
         }
 
         self.emit_trace_event(
@@ -864,6 +884,47 @@ impl<'a> SimEngine<'a> {
             "sim.crash_node",
             &[Field::u64("node", u64::from(node_id))],
         );
+    }
+
+    /// Deterministically suspends `node_id` for `duration` (modeling iOS app freeze / macOS sleep):
+    /// freezes all shard execution and the node's monotonic clock while cluster `Boot`/`Wall` time
+    /// advances, then delivers [`carbyne_runtime::LifecycleEvent::Resumed`] on wakeup.
+    pub fn suspend_node(&mut self, node_id: u16, duration: Duration) -> bool {
+        let gap_ns = duration.as_nanos();
+        if gap_ns == 0 {
+            return false;
+        }
+
+        let now = self.wheel.now_ns();
+        let Some(np) = self.nodes.get_mut(node_id as usize) else {
+            return false;
+        };
+        if !np.online {
+            return false;
+        }
+
+        let _ = np.clock.sync_global(Instant::from_nanos(now));
+        let resume_at = now.saturating_add(gap_ns);
+        np.suspended_until_ns = np.suspended_until_ns.max(resume_at);
+        self.push_wheel_checked(resume_at, SimEvent::NodeResume { node_id, gap_ns });
+        true
+    }
+
+    /// Returns `true` if `node_id` is currently suspended via [`Self::suspend_node`].
+    #[must_use]
+    #[inline]
+    pub fn is_node_suspended(&self, node_id: u16) -> bool {
+        let now = self.wheel.now_ns();
+        self.nodes
+            .get(node_id as usize)
+            .is_some_and(|n| n.online && n.suspended_until_ns > now)
+    }
+
+    /// Returns the cluster boot-clock timestamp for `node_id` (advances even while suspended).
+    #[must_use]
+    #[inline]
+    pub const fn node_boot_time(&self, _node_id: u16) -> Instant {
+        Instant::from_nanos(self.wheel.now_ns())
     }
 
     /// Reboots a crashed virtual node into a fresh disjoint `'a` partition from `reboot_arena` (`C2`).
@@ -1138,7 +1199,38 @@ impl<'a> SimEngine<'a> {
 
     #[allow(clippy::too_many_lines)]
     fn dispatch_event<T: 'a>(&mut self, at_ns: u64, ev: SimEvent, smp_opt: Option<&SimSmp<'a, T>>) {
+        if let Some(target_node) = ev.suspended_defer_node()
+            && let Some(node) = self.nodes.get(target_node as usize)
+            && node.suspended_until_ns > at_ns
+        {
+            let resume_at = node.suspended_until_ns;
+            self.push_wheel_checked(resume_at.saturating_add(1), ev);
+            return;
+        }
+
         match ev {
+            SimEvent::NodeResume { node_id, gap_ns } => {
+                let Some(node) = self.nodes.get_mut(node_id as usize) else {
+                    return;
+                };
+                if !node.online {
+                    node.suspended_until_ns = 0;
+                    return;
+                }
+                node.suspended_until_ns = 0;
+                node.clock.apply_suspension(Instant::from_nanos(at_ns));
+
+                let gap = Duration::from_nanos(gap_ns);
+                let k_shards = self.cfg.shards_per_node;
+                for s in 0..k_shards {
+                    if let Some(s_idx) = self.shard_index(node_id, s)
+                        && let Some(exec) = self.shards.get(s_idx).and_then(|sl| sl.exec.as_ref())
+                    {
+                        exec.record_resume(gap);
+                    }
+                    self.schedule_shard_poll(node_id, s, at_ns);
+                }
+            }
             SimEvent::ShardPoll { node_id, shard_id } => {
                 if let Some(s_idx) = self.shard_index(node_id, shard_id)
                     && let Some(slot) = self.shards.get_mut(s_idx)
@@ -1430,13 +1522,13 @@ impl<'a> SimEngine<'a> {
         }
     }
 
-    /// Opens a deterministic virtual [`carbyne_runtime::signal::SignalCap`] on `(node_id, shard_id)`.
+    /// Opens a deterministic virtual `SignalCap` on `(node_id, shard_id)`.
     pub fn open_signal_cap(
         &mut self,
         node_id: u16,
         shard_id: ShardId,
-        mask: carbyne_runtime::signal::SignalSet,
-    ) -> Result<carbyne_runtime::signal::SignalCap, OsError> {
+        mask: carbyne_runtime::__sim_ipc::signal::SignalSet,
+    ) -> Result<carbyne_runtime::__sim_ipc::signal::SignalCap, OsError> {
         if !self.is_node_online(node_id) {
             return Err(OsError::from_sim(ErrorKind::NotFound));
         }
@@ -1444,13 +1536,13 @@ impl<'a> SimEngine<'a> {
         self.ipc.open_signal_cap(node_id, shard_id.as_u16(), mask)
     }
 
-    /// Deterministically delivers `info` to any virtual [`carbyne_runtime::signal::SignalCap`] watching
+    /// Deterministically delivers `info` to any virtual `SignalCap` watching
     /// `info.signal` on `(node_id, shard_id)`.
     pub fn inject_signal(
         &mut self,
         node_id: u16,
         shard_id: ShardId,
-        info: carbyne_runtime::signal::SignalInfo,
+        info: carbyne_runtime::__sim_ipc::signal::SignalInfo,
     ) {
         if !self.is_node_online(node_id) {
             return;
@@ -1498,11 +1590,11 @@ impl<'a> SimEngine<'a> {
         }
     }
 
-    /// Spawns a deterministic virtual [`carbyne_runtime::process::ChildProcess`] (`PidFd`) on `node_id`.
+    /// Spawns a deterministic virtual `ChildProcess` (`PidFd`) on `node_id`.
     pub fn spawn_virtual_process(
         &mut self,
         node_id: u16,
-    ) -> Result<carbyne_runtime::process::ChildProcess, OsError> {
+    ) -> Result<carbyne_runtime::__sim_ipc::process::ChildProcess, OsError> {
         if !self.is_node_online(node_id) {
             return Err(OsError::from_sim(ErrorKind::NotFound));
         }
@@ -1510,12 +1602,12 @@ impl<'a> SimEngine<'a> {
         self.ipc.spawn_virtual_process(node_id)
     }
 
-    /// Transitions a virtual [`carbyne_runtime::process::ChildProcess`] to `status`, waking any awaiting
+    /// Transitions a virtual `ChildProcess` to `status`, waking any awaiting
     /// `child.wait(ctx, deadline)`.
     pub fn complete_virtual_process(
         &mut self,
         raw_pidfd: RawIoHandle,
-        status: carbyne_runtime::process::ExitStatus,
+        status: carbyne_runtime::__sim_ipc::process::ExitStatus,
     ) {
         let at_ns = self.wheel.now_ns();
         if let Some(comp) = self.ipc.complete_virtual_process(raw_pidfd, status) {
@@ -1536,8 +1628,8 @@ impl<'a> SimEngine<'a> {
         node_id: u16,
     ) -> Result<
         (
-            carbyne_runtime::process::PipeReadCap,
-            carbyne_runtime::process::PipeWriteCap,
+            carbyne_runtime::__sim_ipc::process::PipeReadCap,
+            carbyne_runtime::__sim_ipc::process::PipeWriteCap,
         ),
         OsError,
     > {

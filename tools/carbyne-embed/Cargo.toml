@@ -1,0 +1,62 @@
+[workspace]
+
+[package]
+name = "carbyne-embed"
+description = "C-ABI staticlib facade for embedding carbyne in Apple iOS/macOS host apps (.xcframework)"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+carbyne = { path = "../../crates/carbyne", default-features = false, features = [
+    "hosted",
+    "alloc",
+    "bytes",
+    "time",
+    "rand",
+    "net",
+    "path",
+    "io",
+    "runtime",
+    "crypto-native",
+    "dns",
+    "tls",
+    "http",
+    "storage",
+] }
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+strip = "symbols"
+overflow-checks = true
+
+[lints.rust]
+future_incompatible = { level = "deny", priority = -1 }
+rust_2018_idioms = { level = "deny", priority = -1 }
+unused = { level = "deny", priority = -1 }
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_qualifications = "deny"
+unused_results = "deny"
+unreachable_pub = "deny"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+ffi_unwind_calls = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+missing_safety_doc = "deny"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"

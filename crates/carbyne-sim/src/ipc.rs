@@ -6,10 +6,10 @@
 use carbyne_alloc::{AllocError, Arena};
 use carbyne_collections::SlotKey;
 use carbyne_io::{CompletionFlags, Interest, OpDescriptor, RawIoHandle};
-use carbyne_runtime::process::{
+use carbyne_runtime::__sim_ipc::process::{
     ChildProcess, ExitStatus, PipeReadCap, PipeWriteCap, encode_virtual_exit_status,
 };
-use carbyne_runtime::signal::{SIGNAL_WIRE_BYTES, SignalCap, SignalInfo, SignalSet};
+use carbyne_runtime::__sim_ipc::signal::{SIGNAL_WIRE_BYTES, SignalCap, SignalInfo, SignalSet};
 use carbyne_sys::{ErrorKind, OsError};
 
 /// Bit 14 (`0x4000..0x7FFF`) distinguishes virtual IPC descriptors (`SignalCap`, `PidFd`, pipes)
@@ -89,7 +89,7 @@ pub struct SimIpc<'a> {
 impl<'a> SimIpc<'a> {
     pub fn new_in(arena: &mut Arena<'a>) -> Result<Self, AllocError> {
         let dummy_sig = SignalInfo {
-            signal: carbyne_runtime::signal::Signal::SIGINT,
+            signal: carbyne_runtime::__sim_ipc::signal::Signal::SIGINT,
         };
 
         let signals = arena.alloc_with(MAX_SIM_SIGNALS, |_| SimSignalSlot {

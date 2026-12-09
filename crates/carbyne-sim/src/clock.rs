@@ -88,6 +88,18 @@ impl SimNodeClock {
         *self = Self::new(global_ns, cfg);
     }
 
+    /// Freezes the node-local monotonic clock across an app-suspension interval ending at
+    /// `resume_global`, advancing only the global anchor so subsequent ticks resume from the
+    /// pre-suspension monotonic instant while cluster boot/wall time jumped forward.
+    #[inline]
+    pub const fn apply_suspension(&mut self, resume_global: Instant) {
+        let resume_ns = resume_global.as_nanos();
+        if resume_ns > self.anchor_global_ns {
+            self.anchor_global_ns = resume_ns;
+            self.anchor_local_ns = self.cur_local_ns;
+        }
+    }
+
     /// Updates and returns the node-local [`Instant`] corresponding to `global`.
     #[inline]
     #[allow(clippy::cast_possible_truncation)]

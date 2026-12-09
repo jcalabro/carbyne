@@ -1532,6 +1532,9 @@ pub struct KqueueReactor<'a> {
     synced_groups: u8,
     smp_binding: Option<&'a dyn SmpReactorHooks>,
     foreign_pool: Option<&'a IoPool<'a>>,
+    last_mono_ns: u64,
+    last_boot_ns: u64,
+    resume_gap_threshold_ns: u64,
 }
 
 impl fmt::Debug for KqueueReactor<'_> {
@@ -1559,6 +1562,10 @@ impl<'a> KqueueReactor<'a> {
         clock: OsClock,
         mut cfg: KqueueReactorConfig,
     ) -> Result<Self, RuntimeError> {
+        if cfg!(feature = "hosted") && !carbyne_sys::os::embed::is_attached() {
+            return Err(RuntimeError::NotInitialized);
+        }
+
         if cfg.shard.initial_now == Instant::EPOCH {
             cfg.shard.initial_now = clock.now();
         }
@@ -1726,6 +1733,13 @@ impl<'a> KqueueReactor<'a> {
             synced_groups: 1,
             smp_binding: None,
             foreign_pool: None,
+            last_mono_ns: carbyne_sys::os::time::now_nanos(
+                carbyne_sys::os::time::ClockId::Monotonic,
+            )
+            .unwrap_or(0),
+            last_boot_ns: carbyne_sys::os::time::now_nanos(carbyne_sys::os::time::ClockId::Boot)
+                .unwrap_or(0),
+            resume_gap_threshold_ns: cfg.shard.resume_gap_threshold.as_nanos(),
         })
     }
 
@@ -1883,6 +1897,7 @@ impl<'a> KqueueReactor<'a> {
 
         // Stage 5: Single `kevent64` call (non-blocking `KEVENT_FLAG_IMMEDIATE` or timed wait).
         self.enter_stage(allow_block, park_on_smp)?;
+        self.check_suspension_jump();
 
         Ok(TickStats {
             expired_timers,
@@ -1891,6 +1906,49 @@ impl<'a> KqueueReactor<'a> {
             completed_tasks,
             flushed_io,
         })
+    }
+
+    fn check_suspension_jump(&mut self) {
+        if self.resume_gap_threshold_ns == 0 {
+            return;
+        }
+
+        let Ok(now_mono) =
+            carbyne_sys::os::time::now_nanos(carbyne_sys::os::time::ClockId::Monotonic)
+        else {
+            return;
+        };
+        let Ok(now_boot) = carbyne_sys::os::time::now_nanos(carbyne_sys::os::time::ClockId::Boot)
+        else {
+            return;
+        };
+
+        if let Some(gap) = crate::detect_suspension_gap(
+            self.last_mono_ns,
+            self.last_boot_ns,
+            now_mono,
+            now_boot,
+            self.resume_gap_threshold_ns,
+        ) {
+            self.executor.record_resume(gap);
+        }
+
+        self.last_mono_ns = now_mono;
+        self.last_boot_ns = now_boot;
+    }
+
+    /// Pops any pending [`crate::LifecycleEvent`] (such as `Resumed { gap }` after app suspension).
+    #[must_use]
+    #[inline]
+    pub fn take_lifecycle_event(&self) -> Option<crate::LifecycleEvent> {
+        self.executor.take_lifecycle_event()
+    }
+
+    /// Monotonically increasing counter of app-suspension resume events observed on this shard.
+    #[must_use]
+    #[inline]
+    pub const fn resume_epoch(&self) -> u64 {
+        self.executor.resume_epoch()
     }
 
     pub fn run_until_done(&mut self) -> Result<u64, OsError> {

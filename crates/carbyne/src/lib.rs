@@ -68,8 +68,7 @@ pub use carbyne_tls as tls;
 mod platform;
 
 #[cfg(feature = "runtime")]
-pub use carbyne_runtime::{process, signal, sync, trace};
-#[cfg(feature = "runtime")]
+pub use carbyne_runtime::{sync, trace};
 #[allow(unused_imports, unreachable_pub)]
 pub use platform::*;
 
@@ -79,11 +78,6 @@ pub use carbyne_sys::__carbyne_mem_anchor;
 #[cfg(all(not(test), miri))]
 #[doc(hidden)]
 pub use carbyne_sys::__carbyne_miri_start;
-#[cfg(all(not(test), not(miri), not(feature = "hosted")))]
-#[doc(hidden)]
-pub use carbyne_sys::__carbyne_start;
-#[cfg(not(feature = "hosted"))]
-pub use carbyne_sys::entry;
 #[doc(hidden)]
 pub use carbyne_sys::mem;
 pub use carbyne_sys::{

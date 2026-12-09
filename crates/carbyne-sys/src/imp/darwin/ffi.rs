@@ -402,6 +402,8 @@ unsafe extern "C" {
     ) -> c_int;
     pub(super) fn confstr(name: c_int, buf: *mut c_char, len: usize) -> usize;
     pub(super) fn getpagesize() -> c_int;
+    #[cfg(target_os = "ios")]
+    pub(super) fn os_proc_available_memory() -> usize;
     pub(super) fn mmap(
         addr: *mut c_void,
         len: usize,
@@ -417,7 +419,10 @@ unsafe extern "C" {
     pub(super) fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
     pub(super) fn clock_gettime_nsec_np(clock_id: u32) -> u64;
     pub(super) fn clock_gettime(clock_id: u32, tp: *mut Timespec) -> c_int;
+    #[cfg(target_os = "macos")]
     pub(super) fn getentropy(buf: *mut c_void, buflen: usize) -> c_int;
+    #[cfg(target_os = "ios")]
+    pub(super) fn CCRandomGenerateBytes(bytes: *mut c_void, count: usize) -> i32;
     pub(super) fn getrusage(who: c_int, usage: *mut Rusage) -> c_int;
     pub(super) fn sysctlbyname(
         name: *const c_char,

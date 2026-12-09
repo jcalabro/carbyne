@@ -4,25 +4,20 @@
 
 //! Portable CLI Parser, Progress Reporting, and Simulated Signal/Process/Pipe Parity Suite.
 
-use core::cell::Cell;
-
 use carbyne_bytes::ByteBuf;
 use carbyne_cli::{
     ArgParser, CliError, CliItem, FlagSpec, format_error, format_help, parse_bool, parse_duration,
     parse_i64, parse_seed, parse_u64, parse_utf8,
 };
-use carbyne_io::ShardId;
 use carbyne_rand::Seed;
-use carbyne_runtime::process::ExitStatus;
-#[cfg(miri)]
+#[cfg(all(miri, not(target_os = "ios")))]
 use carbyne_runtime::process::{PipeReadCap, PipeWriteCap};
-use carbyne_runtime::signal::{Signal, SignalError, SignalInfo, SignalSet};
 use carbyne_sim::{
-    SimCliMode, SimCliOptions, SimConfig, SimEngine, SwarmCampaignConfig, SwarmProgress,
-    SwarmProgressReporter, SwarmRunner, format_progress_line, map_sim_memory, parse_stats_interval,
+    SimCliMode, SimCliOptions, SwarmCampaignConfig, SwarmProgress, SwarmProgressReporter,
+    SwarmRunner, format_progress_line, parse_stats_interval,
 };
-use carbyne_sys::{ErrorKind, ProcessArgs};
-use carbyne_time::{Deadline, Duration, ManualClock};
+use carbyne_sys::ProcessArgs;
+use carbyne_time::{Duration, ManualClock};
 
 fn fail(code: i32, msg: &[u8]) -> ! {
     let _ = carbyne_sys::write_stderr_all(b"process_signal_cli_suite FAIL: ");
@@ -375,8 +370,17 @@ fn verify_swarm_progress_reporting_portable() {
 // Gate 2: `SignalSet` Validation & `SimEngine` Virtual `SignalCap`, `ChildProcess` & Pipes
 // ============================================================================
 
+#[cfg(not(target_os = "ios"))]
 #[allow(clippy::too_many_lines)]
 fn verify_simulated_signals_processes_and_pipes() {
+    use core::cell::Cell;
+
+    use carbyne_io::ShardId;
+    use carbyne_runtime::process::ExitStatus;
+    use carbyne_runtime::signal::{Signal, SignalError, SignalInfo, SignalSet};
+    use carbyne_sim::{SimConfig, SimEngine, map_sim_memory};
+    use carbyne_sys::ErrorKind;
+    use carbyne_time::Deadline;
     // Fault/unmaskable signals MUST be rejected at construction!
     for bad in [
         Signal::SIGKILL,
@@ -608,9 +612,10 @@ fn verify_simulated_signals_processes_and_pipes() {
 fn main(_args: ProcessArgs) -> i32 {
     verify_cli_parser_and_codecs();
     verify_swarm_progress_reporting_portable();
+    #[cfg(not(target_os = "ios"))]
     verify_simulated_signals_processes_and_pipes();
 
-    #[cfg(miri)]
+    #[cfg(all(miri, not(target_os = "ios")))]
     let _ = (PipeReadCap::from_raw, PipeWriteCap::from_raw);
 
     let _ = carbyne_sys::write_stdout_all(b"process_signal_cli_suite ok\n");

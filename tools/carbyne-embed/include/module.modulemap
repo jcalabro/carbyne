@@ -1,0 +1,4 @@
+module Carbyne {
+    header "carbyne_embed.h"
+    export *
+}

@@ -20,10 +20,8 @@
 pub mod debug;
 pub mod disk_sched;
 pub mod platform;
-pub mod process;
 pub mod sched;
 pub mod scope;
-pub mod signal;
 pub mod sync;
 pub mod task;
 pub mod trace;
@@ -127,6 +125,7 @@ pub enum RuntimeError {
     Timer(TimerWheelError),
     Alloc(AllocError),
     UnsupportedKernel,
+    NotInitialized,
 }
 
 impl From<AllocError> for RuntimeError {
@@ -143,6 +142,9 @@ impl fmt::Display for RuntimeError {
             Self::Timer(e) => write!(f, "runtime timer wheel error: {e}"),
             Self::Alloc(e) => write!(f, "runtime allocation failed: {e}"),
             Self::UnsupportedKernel => f.write_str("kernel lacks required io_uring features"),
+            Self::NotInitialized => {
+                f.write_str("hosted runtime requires carbyne_sys::os::embed::attach() first")
+            }
         }
     }
 }
@@ -152,7 +154,7 @@ impl core::error::Error for RuntimeError {
         match self {
             Self::Timer(e) => Some(e),
             Self::Alloc(e) => Some(e),
-            Self::ZeroCapacity | Self::UnsupportedKernel => None,
+            Self::ZeroCapacity | Self::UnsupportedKernel | Self::NotInitialized => None,
         }
     }
 }
@@ -161,6 +163,44 @@ impl From<TimerWheelError> for RuntimeError {
     #[inline]
     fn from(err: TimerWheelError) -> Self {
         Self::Timer(err)
+    }
+}
+
+/// Lifecycle event delivered to a shard after an OS suspension/resume jump.
+///
+/// Emitted when `ClockId::Boot` diverges from `ClockId::Monotonic` past the configured threshold,
+/// or on deterministic `SimEngine::suspend_node` recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LifecycleEvent {
+    /// Execution resumed after a suspension interval of `gap` during which monotonic uptime
+    /// paused while boot/wall time advanced.
+    Resumed { gap: Duration },
+}
+
+/// Pure suspension-jump detector comparing `ClockId::Boot` and `ClockId::Monotonic` deltas.
+///
+/// Returns `Some(gap)` when `(now_boot - prev_boot) - (now_mono - prev_mono) >= threshold_ns`
+/// (with `threshold_ns > 0`).
+#[must_use]
+#[inline]
+pub const fn detect_suspension_gap(
+    prev_mono_ns: u64,
+    prev_boot_ns: u64,
+    now_mono_ns: u64,
+    now_boot_ns: u64,
+    threshold_ns: u64,
+) -> Option<Duration> {
+    if threshold_ns == 0 {
+        return None;
+    }
+
+    let mono_delta = now_mono_ns.saturating_sub(prev_mono_ns);
+    let boot_delta = now_boot_ns.saturating_sub(prev_boot_ns);
+    let gap_ns = boot_delta.saturating_sub(mono_delta);
+    if gap_ns >= threshold_ns {
+        Some(Duration::from_nanos(gap_ns))
+    } else {
+        None
     }
 }
 
@@ -182,6 +222,8 @@ pub struct ShardConfig {
     pub pure_virtual_vruntime: bool,
     pub register_debug_root: bool,
     pub cpu_clock_fn: Option<fn() -> u64>,
+    /// Minimum `Boot - Monotonic` divergence required to emit [`LifecycleEvent::Resumed`].
+    pub resume_gap_threshold: Duration,
 }
 
 impl ShardConfig {
@@ -204,6 +246,7 @@ impl ShardConfig {
             pure_virtual_vruntime: false,
             register_debug_root: true,
             cpu_clock_fn: None,
+            resume_gap_threshold: Duration::from_secs_saturating(1),
         }
     }
 }
@@ -358,6 +401,9 @@ pub(crate) struct ShardState<'a> {
     cpu_clock_fn: Option<fn() -> u64>,
     buggify_prob_ppm: Cell<u32>,
     buggify_hook: Cell<Option<&'a dyn BuggifyHook>>,
+    resume_epoch: Cell<u64>,
+    last_resume_gap: Cell<Option<Duration>>,
+    pending_lifecycle: Cell<Option<LifecycleEvent>>,
 
     topology: Cell<&'a TopologyMap>,
 
@@ -1081,6 +1127,27 @@ impl<'a> ShardCtx<'a> {
         }
 
         spawned
+    }
+
+    /// Pops any pending [`LifecycleEvent`] (such as `Resumed { gap }` after app suspension).
+    #[must_use]
+    #[inline]
+    pub fn take_lifecycle_event(self) -> Option<LifecycleEvent> {
+        self.state.pending_lifecycle.take()
+    }
+
+    /// Monotonically increasing counter of app-suspension resume events observed on this shard.
+    #[must_use]
+    #[inline]
+    pub const fn resume_epoch(self) -> u64 {
+        self.state.resume_epoch.get()
+    }
+
+    /// Duration of the most recent observed suspension gap on this shard, if any.
+    #[must_use]
+    #[inline]
+    pub const fn last_resume_gap(self) -> Option<Duration> {
+        self.state.last_resume_gap.get()
     }
 
     /// Batch-spawns `count` homogeneous futures into `pool` produced by `make_fut(i)` with zero
@@ -3304,6 +3371,9 @@ impl<'a> ShardExecutor<'a> {
             cpu_clock_fn: cfg.cpu_clock_fn,
             buggify_prob_ppm: Cell::new(0),
             buggify_hook: Cell::new(None),
+            resume_epoch: Cell::new(0),
+            last_resume_gap: Cell::new(None),
+            pending_lifecycle: Cell::new(None),
             topology: Cell::new(&SINGLE_SHARD_TOPOLOGY),
             debug_slot: Cell::new(reg_slot),
             slabs,
@@ -3343,6 +3413,39 @@ impl<'a> ShardExecutor<'a> {
             state: self.state,
             _not_send: PhantomData,
         }
+    }
+
+    /// Records an OS app-suspension resume gap (`LifecycleEvent::Resumed { gap }`) on this shard.
+    #[inline]
+    pub fn record_resume(&self, gap: Duration) {
+        self.state
+            .resume_epoch
+            .set(self.state.resume_epoch.get().wrapping_add(1));
+        self.state.last_resume_gap.set(Some(gap));
+        self.state
+            .pending_lifecycle
+            .set(Some(LifecycleEvent::Resumed { gap }));
+    }
+
+    /// Pops any pending [`LifecycleEvent`] (such as `Resumed { gap }`) observed on this shard.
+    #[must_use]
+    #[inline]
+    pub fn take_lifecycle_event(&self) -> Option<LifecycleEvent> {
+        self.state.pending_lifecycle.take()
+    }
+
+    /// Monotonically increasing counter of app-suspension resume events observed on this shard.
+    #[must_use]
+    #[inline]
+    pub const fn resume_epoch(&self) -> u64 {
+        self.state.resume_epoch.get()
+    }
+
+    /// Duration of the most recent observed suspension gap on this shard, if any.
+    #[must_use]
+    #[inline]
+    pub const fn last_resume_gap(&self) -> Option<Duration> {
+        self.state.last_resume_gap.get()
     }
 
     /// Binds the node's [`TopologyMap`] so `ctx.topology().shard_for_hash(...)` routes across all shards.

@@ -45,11 +45,28 @@ SECURITY_FRAMEWORK_DYLIB: Final[str] = (
 COREFOUNDATION_FRAMEWORK_DYLIB: Final[str] = (
     "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
 )
+IOS_SECURITY_FRAMEWORK_DYLIB: Final[str] = "/System/Library/Frameworks/Security.framework/Security"
+IOS_COREFOUNDATION_FRAMEWORK_DYLIB: Final[str] = (
+    "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+)
 SECURITY_DYLIBS: Final[frozenset[str]] = frozenset(
     {
         ALLOWED_SYSTEM_DYLIB,
         SECURITY_FRAMEWORK_DYLIB,
         COREFOUNDATION_FRAMEWORK_DYLIB,
+    }
+)
+IOS_SECURITY_DYLIBS: Final[frozenset[str]] = frozenset(
+    {
+        ALLOWED_SYSTEM_DYLIB,
+        IOS_SECURITY_FRAMEWORK_DYLIB,
+        IOS_COREFOUNDATION_FRAMEWORK_DYLIB,
+    }
+)
+ALLOWED_IOS_SYMBOLS: Final[frozenset[str]] = frozenset(
+    {
+        "_os_proc_available_memory",
+        "_CCRandomGenerateBytes",
     }
 )
 # Workspace binaries that explicitly opt into `TrustPolicy::System`. Every other binary must
@@ -116,6 +133,7 @@ ALLOWED_PUBLIC_SYMBOLS: Final[frozenset[str]] = frozenset(
         "_mlock",
         "_madvise",
         # LLVM compiler-rt / libc string & 128-bit builtins (public `libSystem.B.dylib`)
+        "___assert_rtn",
         "_bzero",
         "_bcmp",
         "_memcmp",
@@ -140,6 +158,7 @@ ALLOWED_PUBLIC_SYMBOLS: Final[frozenset[str]] = frozenset(
         "_getentropy",
         # File / descriptor I/O
         "_close",
+        "_dup",
         "_read",
         "_write",
         "_pread",
@@ -314,6 +333,15 @@ def _is_system_trust_binary(binary: Path) -> bool:
     return any(stem == name or stem.startswith(f"{name}-") for name in SYSTEM_TRUST_BINARIES)
 
 
+def _allowed_symbols(spec: AuditSpec) -> frozenset[str]:
+    syms = ALLOWED_PUBLIC_SYMBOLS
+    if spec.is_ios:
+        syms = syms | ALLOWED_IOS_SYMBOLS
+    if spec.allow_security:
+        syms = syms | ALLOWED_SECURITY_SYMBOLS
+    return syms
+
+
 def _verify_headers(tools: MachoTools, binary: Path, spec: AuditSpec) -> tuple[str, ...]:
     out = run_cmd([str(tools.objdump), "--macho", "--private-headers", str(binary)]).stdout
     if "ARM64" not in out:
@@ -333,7 +361,8 @@ def _verify_headers(tools: MachoTools, binary: Path, spec: AuditSpec) -> tuple[s
             f"expected {spec.expected_minos!r}"
         )
 
-    allowed = SECURITY_DYLIBS if spec.allow_security else frozenset({ALLOWED_SYSTEM_DYLIB})
+    sec_dylibs = IOS_SECURITY_DYLIBS if spec.is_ios else SECURITY_DYLIBS
+    allowed = sec_dylibs if spec.allow_security else frozenset({ALLOWED_SYSTEM_DYLIB})
     if ALLOWED_SYSTEM_DYLIB not in scan.dylibs:
         raise ScriptError(
             f"{binary}: missing {ALLOWED_SYSTEM_DYLIB} in LC_LOAD_DYLIB ({scan.dylibs})"
@@ -346,12 +375,8 @@ def _verify_headers(tools: MachoTools, binary: Path, spec: AuditSpec) -> tuple[s
     return scan.dylibs
 
 
-def _verify_imports(tools: MachoTools, binary: Path, *, allow_security: bool) -> None:
-    allowed_syms = (
-        ALLOWED_PUBLIC_SYMBOLS | ALLOWED_SECURITY_SYMBOLS
-        if allow_security
-        else ALLOWED_PUBLIC_SYMBOLS
-    )
+def _verify_imports(tools: MachoTools, binary: Path, spec: AuditSpec) -> None:
+    allowed_syms = _allowed_symbols(spec)
     out = run_cmd([str(tools.nm), "-u", str(binary)]).stdout
     bad_syms = [
         raw.strip().split()[-1]
@@ -362,6 +387,106 @@ def _verify_imports(tools: MachoTools, binary: Path, *, allow_security: bool) ->
         raise ScriptError(
             f"{binary}: disallowed imported symbols (private SPI or unapproved API): "
             + ", ".join(sorted(set(bad_syms)))
+        )
+
+
+def _ver_tuple(ver: str) -> tuple[int, ...]:
+    parts: list[int] = []
+    for p in ver.split("."):
+        if not p.isdigit():
+            return ()
+        parts.append(int(p))
+    return tuple(parts)
+
+
+NM_DEFINED_MIN_COLS: Final[int] = 3
+
+
+def _check_archive_member_header(
+    archive: Path,
+    member_name: str,
+    block: str,
+    spec: AuditSpec,
+    expected_ver: tuple[int, ...],
+) -> bool:
+    if "ARM64" not in block:
+        raise ScriptError(f"{archive}({member_name}): object member is not ARM64")
+    scan = _parse_macho_headers(block)
+    is_carbyne_member = member_name.startswith("carbyne")
+    if not scan.found_build_ver:
+        if is_carbyne_member:
+            raise ScriptError(f"{archive}({member_name}): missing LC_BUILD_VERSION in object")
+        return False
+
+    if scan.build_platform != spec.expected_platform:
+        raise ScriptError(
+            f"{archive}({member_name}): LC_BUILD_VERSION platform={scan.build_platform!r}, "
+            f"expected {spec.expected_platform!r}"
+        )
+    if is_carbyne_member:
+        if scan.build_minos != spec.expected_minos:
+            raise ScriptError(
+                f"{archive}({member_name}): LC_BUILD_VERSION minos={scan.build_minos!r}, "
+                f"expected {spec.expected_minos!r}"
+            )
+        return True
+
+    got_ver = _ver_tuple(scan.build_minos)
+    if not got_ver or got_ver > expected_ver:
+        raise ScriptError(
+            f"{archive}({member_name}): LC_BUILD_VERSION minos={scan.build_minos!r}, "
+            f"exceeds {spec.expected_minos!r}"
+        )
+    return False
+
+
+def _verify_archive_headers(tools: MachoTools, archive: Path, spec: AuditSpec) -> None:
+    out = run_cmd([str(tools.objdump), "--macho", "--private-headers", str(archive)]).stdout
+    # Split per archive member header (`archive.a(member.o):`).
+    header_re = re.compile(r"(?m)^[^\n]+\(([^)]+)\):\s*$")
+    matches = list(header_re.finditer(out))
+    if not matches:
+        raise ScriptError(f"{archive}: no Mach-O object members found in static archive")
+
+    saw_carbyne_build_ver = 0
+    expected_ver = _ver_tuple(spec.expected_minos)
+    for idx, m in enumerate(matches):
+        start = m.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(out)
+        block = out[start:end]
+        if "Mach header" not in block:
+            continue
+        if _check_archive_member_header(archive, m.group(1), block, spec, expected_ver):
+            saw_carbyne_build_ver += 1
+
+    if saw_carbyne_build_ver == 0:
+        raise ScriptError(f"{archive}: no carbyne object member carried LC_BUILD_VERSION")
+
+
+def _verify_archive_imports(tools: MachoTools, archive: Path, spec: AuditSpec) -> None:
+    allowed_syms = _allowed_symbols(spec)
+    defined_out = run_cmd([str(tools.nm), "--defined-only", "-g", str(archive)]).stdout
+    defined_syms: set[str] = set()
+    for raw in defined_out.splitlines():
+        parts = raw.strip().split()
+        if len(parts) >= NM_DEFINED_MIN_COLS:
+            defined_syms.add(parts[-1])
+
+    undef_out = run_cmd([str(tools.nm), "-u", str(archive)]).stdout
+    bad_syms: set[str] = set()
+    for raw in undef_out.splitlines():
+        s = raw.strip()
+        if not s or s.endswith(":"):
+            continue
+        sym = s.split()[-1]
+        if sym in defined_syms or sym in allowed_syms:
+            continue
+        # Rust staticlibs may carry compiler-internal references resolved by other archive members
+        # or linker-synthesized unwind/panic hooks; reject any non-allowlisted external symbol.
+        bad_syms.add(sym)
+    if bad_syms:
+        raise ScriptError(
+            f"{archive}: disallowed undefined external symbols: " + ", ".join(sorted(bad_syms))
         )
 
 
@@ -432,8 +557,13 @@ def _verify_codesign(tools: MachoTools, binary: Path) -> None:
 
 
 def audit_binary(tools: MachoTools, binary: Path, spec: AuditSpec) -> tuple[str, tuple[str, ...]]:
+    if binary.suffix == ".a":
+        _verify_archive_headers(tools, binary, spec)
+        _verify_archive_imports(tools, binary, spec)
+        _verify_disassembly(tools, binary, is_ios=spec.is_ios)
+        return binary.name, ()
     dylibs = _verify_headers(tools, binary, spec)
-    _verify_imports(tools, binary, allow_security=spec.allow_security)
+    _verify_imports(tools, binary, spec)
     _verify_disassembly(tools, binary, is_ios=spec.is_ios)
     _verify_codesign(tools, binary)
     return binary.name, dylibs
@@ -443,6 +573,8 @@ def _run_workspace_audit(
     tools: MachoTools, binaries: list[Path], *, platform_name: str, minos: str, allow_security: bool
 ) -> tuple[int, int]:
     is_ios = platform_name in ("ios", "iossimulator")
+    sec_dylib = IOS_SECURITY_FRAMEWORK_DYLIB if is_ios else SECURITY_FRAMEWORK_DYLIB
+    cf_dylib = IOS_COREFOUNDATION_FRAMEWORK_DYLIB if is_ios else COREFOUNDATION_FRAMEWORK_DYLIB
     libsystem_only_count = 0
     system_trust_count = 0
 
@@ -459,10 +591,7 @@ def _run_workspace_audit(
         for binary, fut in futures:
             _, dylibs = fut.result()
             if _is_system_trust_binary(binary):
-                if (
-                    SECURITY_FRAMEWORK_DYLIB not in dylibs
-                    or COREFOUNDATION_FRAMEWORK_DYLIB not in dylibs
-                ):
+                if sec_dylib not in dylibs or cf_dylib not in dylibs:
                     raise ScriptError(
                         f"{binary}: expected Security+CoreFoundation frameworks for "
                         f"TrustPolicy::System binary, found {dylibs}"

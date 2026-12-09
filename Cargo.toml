@@ -27,7 +27,7 @@ members = [
     "crates/carbyne-sim",
     "crates/carbyne",
 ]
-exclude = ["providers"]
+exclude = ["providers", "tools/carbyne-embed"]
 
 [workspace.package]
 version = "0.1.0"

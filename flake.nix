@@ -50,6 +50,28 @@
             rootPaths = [ pkgs.bashInteractive pkgs.coreutils ];
           } else null;
           mkDefaultShell = if isDarwin then pkgs.mkShell else pkgs.mkShellNoCC;
+          iosClang = pkgs.writeShellScriptBin "carbyne-ios-clang" ''
+            set -euo pipefail
+            dev_dir="''${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+            case "$dev_dir" in /nix/store/*) dev_dir="/Applications/Xcode.app/Contents/Developer" ;; esac
+            sdk="''${IPHONEOS_SDK_PATH:-$(DEVELOPER_DIR="$dev_dir" /usr/bin/xcrun --sdk iphoneos --show-sdk-path)}"
+            exec env DEVELOPER_DIR="$dev_dir" /usr/bin/xcrun --sdk iphoneos clang \
+              -target arm64-apple-ios18.4 \
+              -miphoneos-version-min=18.4 \
+              -isysroot "$sdk" \
+              "$@"
+          '';
+          iosSimClang = pkgs.writeShellScriptBin "carbyne-ios-sim-clang" ''
+            set -euo pipefail
+            dev_dir="''${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+            case "$dev_dir" in /nix/store/*) dev_dir="/Applications/Xcode.app/Contents/Developer" ;; esac
+            sdk="''${IPHONESIMULATOR_SDK_PATH:-$(DEVELOPER_DIR="$dev_dir" /usr/bin/xcrun --sdk iphonesimulator --show-sdk-path)}"
+            exec env DEVELOPER_DIR="$dev_dir" /usr/bin/xcrun --sdk iphonesimulator clang \
+              -target arm64-apple-ios18.4-simulator \
+              -mios-simulator-version-min=18.4 \
+              -isysroot "$sdk" \
+              "$@"
+          '';
         in
         {
           default = mkDefaultShell ({
@@ -129,6 +151,64 @@
             RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
             CARBYNE_INTEROP_SHELL = "1";
             GOTOOLCHAIN = "local";
+          } // pythonEnv);
+        } // pkgs.lib.optionalAttrs isDarwin {
+          ios = pkgs.mkShellNoCC ({
+            packages = [
+              rustToolchain
+              python
+              pkgs.uv
+              pkgs.ruff
+              pkgs.ty
+              pkgs.just
+              pkgs.lld
+              iosClang
+              iosSimClang
+            ];
+
+            RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
+            IPHONEOS_DEPLOYMENT_TARGET = "18.4";
+            CARBYNE_IOS_SHELL = "1";
+            CARBYNE_PINNED_XCODE_VERSION = "27.1";
+            CARBYNE_PINNED_XCODE_BUILD = "27A9275";
+            CARBYNE_PINNED_IOS_SDK_BUILD = "24A94232";
+            CARGO_TARGET_AARCH64_APPLE_IOS_LINKER = "${iosClang}/bin/carbyne-ios-clang";
+            CARGO_TARGET_AARCH64_APPLE_IOS_SIM_LINKER = "${iosSimClang}/bin/carbyne-ios-sim-clang";
+
+            shellHook = ''
+              unset SDKROOT
+              dev_dir="''${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+              case "$dev_dir" in
+                /nix/store/*) dev_dir="/Applications/Xcode.app/Contents/Developer" ;;
+              esac
+              export DEVELOPER_DIR="$dev_dir"
+              if [ ! -d "$DEVELOPER_DIR" ]; then
+                echo "ERROR: DEVELOPER_DIR not found: $DEVELOPER_DIR" >&2
+                exit 1
+              fi
+              xcode_ver="$(/usr/bin/xcodebuild -version 2>/dev/null || true)"
+              xcode_num="$(printf '%s\n' "$xcode_ver" | awk '/^Xcode / {print $2}')"
+              xcode_bld="$(printf '%s\n' "$xcode_ver" | awk '/^Build version / {print $3}')"
+              ios_sdk="$(/usr/bin/xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || true)"
+              sim_sdk="$(/usr/bin/xcrun --sdk iphonesimulator --show-sdk-path 2>/dev/null || true)"
+              ios_bld="$(/usr/bin/xcrun --sdk iphoneos --show-sdk-build-version 2>/dev/null || true)"
+              sim_bld="$(/usr/bin/xcrun --sdk iphonesimulator --show-sdk-build-version 2>/dev/null || true)"
+              if [ -z "$ios_sdk" ] || [ -z "$sim_sdk" ]; then
+                echo "ERROR: Xcode iphoneos/iphonesimulator SDKs not found under $DEVELOPER_DIR" >&2
+                exit 1
+              fi
+              if [ "''${CARBYNE_ALLOW_UNPINNED_XCODE:-0}" != "1" ]; then
+                if [ "$xcode_num" != "$CARBYNE_PINNED_XCODE_VERSION" ] \
+                  || [ "$xcode_bld" != "$CARBYNE_PINNED_XCODE_BUILD" ] \
+                  || [ "$ios_bld" != "$CARBYNE_PINNED_IOS_SDK_BUILD" ] \
+                  || [ "$sim_bld" != "$CARBYNE_PINNED_IOS_SDK_BUILD" ]; then
+                  echo "ERROR: host Xcode mismatch (got Xcode $xcode_num/$xcode_bld SDK $ios_bld/$sim_bld, pinned $CARBYNE_PINNED_XCODE_VERSION/$CARBYNE_PINNED_XCODE_BUILD SDK $CARBYNE_PINNED_IOS_SDK_BUILD). Set CARBYNE_ALLOW_UNPINNED_XCODE=1 to override." >&2
+                  exit 1
+                fi
+              fi
+              export IPHONEOS_SDK_PATH="$ios_sdk"
+              export IPHONESIMULATOR_SDK_PATH="$sim_sdk"
+            '';
           } // pythonEnv);
         } // pkgs.lib.optionalAttrs isLinux {
           providers = pkgs.mkShell ({

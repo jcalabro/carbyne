@@ -8,6 +8,8 @@ in `crates/carbyne-sys/src/imp/darwin/ffi.rs` against the pinned Apple SDK heade
 
 from __future__ import annotations
 
+import argparse
+import os
 import platform
 import re
 import subprocess
@@ -22,6 +24,7 @@ from _lib import REPO_ROOT, ScriptError, require_tool, run_cmd
 FFI_RS: Final[Path] = REPO_ROOT / "crates" / "carbyne-sys" / "src" / "imp" / "darwin" / "ffi.rs"
 MAX_MACOS: Final[tuple[int, int]] = (15, 4)
 MAX_IOS: Final[tuple[int, int]] = (18, 4)
+DEFAULT_XCODE_DEV_DIR: Final[str] = "/Applications/Xcode.app/Contents/Developer"
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +44,7 @@ class StructEntry:
     fields: tuple[str, ...]
     macos_min: tuple[int, int]
     ios_min: tuple[int, int]
+    macos_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +54,8 @@ class FnEntry:
     macos_min: tuple[int, int]
     ios_min: tuple[int, int]
     note: str = ""
+    macos_only: bool = False
+    ios_only: bool = False
 
 
 # Checked-in manifest covering every constant, struct, and extern fn in `imp/darwin/ffi.rs`.
@@ -256,11 +262,25 @@ STRUCT_MANIFEST: Final[tuple[StructEntry, ...]] = (
         (12, 0),
     ),
     StructEntry("Iovec", "struct iovec", ("iov_base", "iov_len"), (10, 0), (2, 0)),
-    StructEntry("PosixSpawnFileActions", "posix_spawn_file_actions_t", (), (10, 5), (2, 0)),
-    StructEntry("PosixSpawnAttr", "posix_spawnattr_t", (), (10, 5), (2, 0)),
+    StructEntry(
+        "PosixSpawnFileActions",
+        "posix_spawn_file_actions_t",
+        (),
+        (10, 5),
+        (2, 0),
+        macos_only=True,
+    ),
+    StructEntry("PosixSpawnAttr", "posix_spawnattr_t", (), (10, 5), (2, 0), macos_only=True),
     StructEntry("DnsServiceRef", "DNSServiceRef", (), (10, 3), (2, 0)),
     StructEntry("DnsServiceGetAddrInfoReply", "DNSServiceGetAddrInfoReply", (), (10, 6), (4, 0)),
-    StructEntry("SigAction", "struct sigaction", ("sa_mask", "sa_flags"), (10, 0), (2, 0)),
+    StructEntry(
+        "SigAction",
+        "struct sigaction",
+        ("sa_mask", "sa_flags"),
+        (10, 0),
+        (2, 0),
+        macos_only=True,
+    ),
 )
 
 FN_MANIFEST: Final[tuple[FnEntry, ...]] = (
@@ -312,6 +332,14 @@ FN_MANIFEST: Final[tuple[FnEntry, ...]] = (
     ),
     FnEntry("confstr", "size_t (*)(int, char *, size_t)", (10, 0), (2, 0)),
     FnEntry("getpagesize", "int (*)(void)", (10, 0), (2, 0)),
+    FnEntry(
+        "os_proc_available_memory",
+        "size_t (*)(void)",
+        (0, 0),
+        (13, 0),
+        note="iOS-only jetsam dirty-memory budget query (<os/proc.h>)",
+        ios_only=True,
+    ),
     FnEntry("mmap", "void *(*)(void *, size_t, int, int, int, off_t)", (10, 0), (2, 0)),
     FnEntry("mprotect", "int (*)(void *, size_t, int)", (10, 0), (2, 0)),
     FnEntry("munmap", "int (*)(void *, size_t)", (10, 0), (2, 0)),
@@ -319,7 +347,15 @@ FN_MANIFEST: Final[tuple[FnEntry, ...]] = (
     FnEntry("madvise", "int (*)(void *, size_t, int)", (10, 0), (2, 0)),
     FnEntry("clock_gettime_nsec_np", "uint64_t (*)(clockid_t)", (10, 12), (10, 0)),
     FnEntry("clock_gettime", "int (*)(clockid_t, struct timespec *)", (10, 12), (10, 0)),
-    FnEntry("getentropy", "int (*)(void *, size_t)", (10, 12), (10, 0)),
+    FnEntry("getentropy", "int (*)(void *, size_t)", (10, 12), (10, 0), macos_only=True),
+    FnEntry(
+        "CCRandomGenerateBytes",
+        "CCRNGStatus (*)(void *, size_t)",
+        (10, 10),
+        (8, 0),
+        note="public iOS CSPRNG in libSystem (<CommonCrypto/CommonRandom.h>)",
+        ios_only=True,
+    ),
     FnEntry("getrusage", "int (*)(int, struct rusage *)", (10, 0), (2, 0)),
     FnEntry(
         "sysctlbyname",
@@ -400,8 +436,8 @@ FN_MANIFEST: Final[tuple[FnEntry, ...]] = (
     FnEntry("getpeername", "int (*)(int, struct sockaddr *, socklen_t *)", (10, 0), (2, 0)),
     FnEntry("getpid", "pid_t (*)(void)", (10, 0), (2, 0)),
     FnEntry("getppid", "pid_t (*)(void)", (10, 0), (2, 0)),
-    FnEntry("kill", "int (*)(pid_t, int)", (10, 0), (2, 0)),
-    FnEntry("waitpid", "pid_t (*)(pid_t, int *, int)", (10, 0), (2, 0)),
+    FnEntry("kill", "int (*)(pid_t, int)", (10, 0), (2, 0), macos_only=True),
+    FnEntry("waitpid", "pid_t (*)(pid_t, int *, int)", (10, 0), (2, 0), macos_only=True),
     FnEntry(
         "posix_spawn",
         (
@@ -410,59 +446,84 @@ FN_MANIFEST: Final[tuple[FnEntry, ...]] = (
         ),
         (10, 5),
         (2, 0),
+        macos_only=True,
     ),
     FnEntry(
         "posix_spawn_file_actions_init",
         "int (*)(posix_spawn_file_actions_t *)",
         (10, 5),
         (2, 0),
+        macos_only=True,
     ),
     FnEntry(
         "posix_spawn_file_actions_destroy",
         "int (*)(posix_spawn_file_actions_t *)",
         (10, 5),
         (2, 0),
+        macos_only=True,
     ),
     FnEntry(
         "posix_spawn_file_actions_adddup2",
         "int (*)(posix_spawn_file_actions_t *, int, int)",
         (10, 5),
         (2, 0),
+        macos_only=True,
     ),
     FnEntry(
         "posix_spawn_file_actions_addinherit_np",
         "int (*)(posix_spawn_file_actions_t *, int)",
         (10, 7),
         (2, 0),
+        macos_only=True,
     ),
     FnEntry(
         "posix_spawn_file_actions_addfchdir_np",
         "int (*)(posix_spawn_file_actions_t *, int)",
         (10, 15),
         (13, 0),
+        macos_only=True,
     ),
-    FnEntry("posix_spawnattr_init", "int (*)(posix_spawnattr_t *)", (10, 5), (2, 0)),
-    FnEntry("posix_spawnattr_destroy", "int (*)(posix_spawnattr_t *)", (10, 5), (2, 0)),
-    FnEntry("posix_spawnattr_setflags", "int (*)(posix_spawnattr_t *, short)", (10, 5), (2, 0)),
+    FnEntry(
+        "posix_spawnattr_init", "int (*)(posix_spawnattr_t *)", (10, 5), (2, 0), macos_only=True
+    ),
+    FnEntry(
+        "posix_spawnattr_destroy", "int (*)(posix_spawnattr_t *)", (10, 5), (2, 0), macos_only=True
+    ),
+    FnEntry(
+        "posix_spawnattr_setflags",
+        "int (*)(posix_spawnattr_t *, short)",
+        (10, 5),
+        (2, 0),
+        macos_only=True,
+    ),
     FnEntry(
         "posix_spawnattr_setsigmask",
         "int (*)(posix_spawnattr_t *, const sigset_t *)",
         (10, 5),
         (2, 0),
+        macos_only=True,
     ),
     FnEntry(
         "posix_spawnattr_setsigdefault",
         "int (*)(posix_spawnattr_t *, const sigset_t *)",
         (10, 5),
         (2, 0),
+        macos_only=True,
     ),
     FnEntry(
         "sigaction",
         "int (*)(int, const struct sigaction *, struct sigaction *)",
         (10, 0),
         (2, 0),
+        macos_only=True,
     ),
-    FnEntry("proc_pidinfo", "int (*)(int, int, uint64_t, void *, int)", (10, 5), (2, 0)),
+    FnEntry(
+        "proc_pidinfo",
+        "int (*)(int, int, uint64_t, void *, int)",
+        (10, 5),
+        (2, 0),
+        macos_only=True,
+    ),
     FnEntry(
         "DNSServiceGetAddrInfo",
         (
@@ -481,16 +542,18 @@ FN_MANIFEST: Final[tuple[FnEntry, ...]] = (
 
 def _check_availability_floor() -> None:
     for entry in CONST_MANIFEST:
-        if entry.macos_min > MAX_MACOS or entry.ios_min > MAX_IOS:
+        if entry.macos_min > MAX_MACOS or (not entry.macos_only and entry.ios_min > MAX_IOS):
             raise ScriptError(
                 f"const {entry.name} exceeds availability floor "
                 f"(macOS {entry.macos_min} > {MAX_MACOS} or iOS {entry.ios_min} > {MAX_IOS})"
             )
     for entry in STRUCT_MANIFEST:
-        if entry.macos_min > MAX_MACOS or entry.ios_min > MAX_IOS:
+        if entry.macos_min > MAX_MACOS or (not entry.macos_only and entry.ios_min > MAX_IOS):
             raise ScriptError(f"struct {entry.rust_name} exceeds availability floor")
     for entry in FN_MANIFEST:
-        if entry.macos_min > MAX_MACOS or entry.ios_min > MAX_IOS:
+        if (not entry.ios_only and entry.macos_min > MAX_MACOS) or (
+            not entry.macos_only and entry.ios_min > MAX_IOS
+        ):
             raise ScriptError(f"fn {entry.name} exceeds availability floor")
 
 
@@ -561,7 +624,9 @@ def _generate_c_probe() -> str:
         "#include <stdlib.h>",
         "#include <sys/event.h>",
         "#include <sys/mman.h>",
+        "#if __has_include(<sys/random.h>)",
         "#include <sys/random.h>",
+        "#endif",
         "#include <sys/resource.h>",
         "#include <sys/socket.h>",
         "#include <sys/stat.h>",
@@ -577,6 +642,8 @@ def _generate_c_probe() -> str:
 
     # Prototype type-checking (enforces exact return/parameter types including variadic `...`).
     for idx, fn in enumerate(FN_MANIFEST):
+        if fn.ios_only:
+            continue
         decl = fn.c_fnptr.replace("(*)", f"(*_carbyne_chk_{idx})", 1)
         lines.append(f"    {{ {decl} = &{fn.name}; (void)_carbyne_chk_{idx}; }}")
 
@@ -611,6 +678,108 @@ def _generate_c_probe() -> str:
     return "\n".join(lines) + "\n"
 
 
+def _append_ios_const_asserts(lines: list[str], r_kv: dict[str, str]) -> int:
+    const_count = 0
+    for c in CONST_MANIFEST:
+        if c.macos_only:
+            continue
+        expected = r_kv.get(f"const:{c.name}")
+        if expected is None:
+            raise ScriptError(f"missing Rust ABI value for const:{c.name}")
+        lines.append(
+            f"    _Static_assert((int64_t)({c.c_expr}) == (int64_t)({expected}LL), "
+            f'"const:{c.name}");'
+        )
+        const_count += 1
+
+    enotcapable_val = r_kv.get("const:ENOTCAPABLE", "107")
+    enotcapable_assert = (
+        f"    _Static_assert((int64_t)ENOTCAPABLE == (int64_t)({enotcapable_val}LL), "
+        '"const:ENOTCAPABLE");'
+    )
+    lines.extend(["#ifdef ENOTCAPABLE", enotcapable_assert, "#endif"])
+    return const_count
+
+
+def _append_ios_struct_asserts(lines: list[str], r_kv: dict[str, str]) -> int:
+    struct_count = 0
+    for s in STRUCT_MANIFEST:
+        if s.macos_only:
+            continue
+        key_base = s.c_type.removeprefix("struct ")
+        exp_size = r_kv.get(f"size:{key_base}")
+        exp_align = r_kv.get(f"align:{key_base}")
+        if exp_size is None or exp_align is None:
+            raise ScriptError(f"missing Rust ABI layout for {key_base}")
+        lines.append(
+            f'    _Static_assert(sizeof({s.c_type}) == (size_t){exp_size}, "size:{key_base}");'
+        )
+        lines.append(
+            f'    _Static_assert(_Alignof({s.c_type}) == (size_t){exp_align}, "align:{key_base}");'
+        )
+        for fld in s.fields:
+            exp_off = r_kv.get(f"offset:{key_base}.{fld}")
+            if exp_off is None:
+                raise ScriptError(f"missing Rust ABI offset for {key_base}.{fld}")
+            lines.append(
+                f"    _Static_assert(offsetof({s.c_type}, {fld}) == (size_t){exp_off}, "
+                f'"offset:{key_base}.{fld}");'
+            )
+        struct_count += 1
+    return struct_count
+
+
+def _generate_ios_static_probe(r_kv: dict[str, str]) -> tuple[str, int, int, int]:
+    """Generate a compile-time C11 `_Static_assert` + prototype probe for iOS SDKs."""
+    lines: list[str] = [
+        "#define _DARWIN_C_SOURCE 1",
+        "#include <CommonCrypto/CommonRandom.h>",
+        "#include <dns_sd.h>",
+        "#include <errno.h>",
+        "#include <fcntl.h>",
+        "#include <netinet/in.h>",
+        "#include <netinet/tcp.h>",
+        "#include <os/os_sync_wait_on_address.h>",
+        "#include <os/proc.h>",
+        "#include <pthread.h>",
+        "#include <pthread/qos.h>",
+        "#include <sched.h>",
+        "#include <stdalign.h>",
+        "#include <stddef.h>",
+        "#include <stdint.h>",
+        "#include <stdio.h>",
+        "#include <stdlib.h>",
+        "#include <sys/event.h>",
+        "#include <sys/mman.h>",
+        "#if __has_include(<sys/random.h>)",
+        "#include <sys/random.h>",
+        "#endif",
+        "#include <sys/resource.h>",
+        "#include <sys/socket.h>",
+        "#include <sys/stat.h>",
+        "#include <sys/sysctl.h>",
+        "#include <sys/uio.h>",
+        "#include <time.h>",
+        "#include <unistd.h>",
+        "",
+        "void carbyne_ios_abi_probe(void) {",
+        "    if ((uintptr_t)MAP_FAILED != ~(uintptr_t)0) abort();",
+    ]
+
+    fn_count = 0
+    for idx, fn in enumerate(FN_MANIFEST):
+        if fn.macos_only:
+            continue
+        decl = fn.c_fnptr.replace("(*)", f"(*_carbyne_chk_{idx})", 1)
+        lines.append(f"    {{ {decl} = &{fn.name}; (void)_carbyne_chk_{idx}; }}")
+        fn_count += 1
+
+    const_count = _append_ios_const_asserts(lines, r_kv)
+    struct_count = _append_ios_struct_asserts(lines, r_kv)
+    lines.append("}")
+    return "\n".join(lines) + "\n", const_count, struct_count, fn_count
+
+
 def _parse_kv(output: str, label: str) -> dict[str, str]:
     result: dict[str, str] = {}
     for raw in output.splitlines():
@@ -624,41 +793,7 @@ def _parse_kv(output: str, label: str) -> dict[str, str]:
     return result
 
 
-def main() -> int:
-    _check_manifest_coverage_and_floor()
-
-    if platform.system() != "Darwin":
-        print(
-            f"verify_darwin_abi ok (manifest + floor checked: "
-            f"{len(CONST_MANIFEST)} consts, {len(STRUCT_MANIFEST)} types, {len(FN_MANIFEST)} fns; "
-            f"SDK compilation skipped on {platform.system()})"
-        )
-        return 0
-
-    clang = require_tool("clang")
-    cargo = require_tool("cargo")
-
-    with tempfile.TemporaryDirectory(prefix="carbyne-darwin-abi-") as tmp:
-        c_src = Path(tmp) / "abi_check.c"
-        c_bin = Path(tmp) / "abi_check"
-        c_src.write_text(_generate_c_probe(), encoding="utf-8")
-
-        run_cmd(
-            [
-                clang,
-                "-std=c11",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-Wunguarded-availability-new",
-                "-mmacosx-version-min=15.4",
-                str(c_src),
-                "-o",
-                str(c_bin),
-            ]
-        )
-        c_out = run_cmd([str(c_bin)]).stdout
-
+def _run_rust_abi_probe(cargo: str) -> dict[str, str]:
     rust_res = subprocess.run(
         [
             cargo,
@@ -680,13 +815,84 @@ def main() -> int:
         raise ScriptError(
             f"darwin_abi_probe failed (exit={rust_res.returncode}):\n{rust_res.stderr}"
         )
-
-    c_kv = _parse_kv(c_out, "C SDK probe")
     r_kv = _parse_kv(rust_res.stdout, "Rust ABI probe")
-
     if r_kv.pop("live:verify_beneath_confinement", None) != "ok":
         raise ScriptError("live XNU O_RESOLVE_BENEATH -> ENOTCAPABLE check did not report ok")
+    return r_kv
 
+
+def _xcode_env() -> dict[str, str]:
+    env = os.environ.copy()
+    dev_dir = env.get("DEVELOPER_DIR", "")
+    if not dev_dir or dev_dir.startswith("/nix/store/"):
+        env["DEVELOPER_DIR"] = DEFAULT_XCODE_DEV_DIR
+    env.pop("SDKROOT", None)
+    return env
+
+
+def _verify_ios_sdk(sdk: str, r_kv: dict[str, str]) -> None:
+    env = _xcode_env()
+    xcrun = "/usr/bin/xcrun"
+    sdk_path = run_cmd([xcrun, "--sdk", sdk, "--show-sdk-path"], env=env).stdout.strip()
+    sdk_build = run_cmd([xcrun, "--sdk", sdk, "--show-sdk-build-version"], env=env).stdout.strip()
+    clang = run_cmd([xcrun, "--sdk", sdk, "--find", "clang"], env=env).stdout.strip()
+    target_triple = "arm64-apple-ios18.4" if sdk == "iphoneos" else "arm64-apple-ios18.4-simulator"
+
+    c_code, const_count, struct_count, fn_count = _generate_ios_static_probe(r_kv)
+    with tempfile.TemporaryDirectory(prefix=f"carbyne-{sdk}-abi-") as tmp:
+        c_src = Path(tmp) / "ios_abi_check.c"
+        c_obj = Path(tmp) / "ios_abi_check.o"
+        c_src.write_text(c_code, encoding="utf-8")
+        run_cmd(
+            [
+                clang,
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wunguarded-availability-new",
+                "-target",
+                target_triple,
+                "-isysroot",
+                sdk_path,
+                "-c",
+                str(c_src),
+                "-o",
+                str(c_obj),
+            ],
+            env=env,
+        )
+
+    print(
+        f"verify_darwin_abi ({sdk} build {sdk_build}) ok "
+        f"({const_count} consts, {struct_count} types, {fn_count} prototypes incl. variadics "
+        f"+ os_proc_available_memory, minos 18.4 verified)"
+    )
+
+
+def _verify_macos_sdk(clang: str, r_kv: dict[str, str]) -> None:
+    with tempfile.TemporaryDirectory(prefix="carbyne-darwin-abi-") as tmp:
+        c_src = Path(tmp) / "abi_check.c"
+        c_bin = Path(tmp) / "abi_check"
+        c_src.write_text(_generate_c_probe(), encoding="utf-8")
+
+        run_cmd(
+            [
+                clang,
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wunguarded-availability-new",
+                "-mmacosx-version-min=15.4",
+                str(c_src),
+                "-o",
+                str(c_bin),
+            ]
+        )
+        c_out = run_cmd([str(c_bin)]).stdout
+
+    c_kv = _parse_kv(c_out, "C SDK probe")
     c_keys = set(c_kv.keys())
     r_keys = set(r_kv.keys())
     if c_keys != r_keys:
@@ -701,16 +907,51 @@ def main() -> int:
     if mismatches:
         raise ScriptError("Darwin ABI mismatches:\n  " + "\n  ".join(mismatches))
 
+    macos_fns = sum(1 for f in FN_MANIFEST if not f.ios_only)
     print(
         f"verify_darwin_abi ok ({len(CONST_MANIFEST)} consts, {len(STRUCT_MANIFEST)} types, "
-        f"{len(FN_MANIFEST)} prototypes incl. variadics, minos 15.4, live ENOTCAPABLE=107 verified)"
+        f"{macos_fns} prototypes incl. variadics, minos 15.4, live ENOTCAPABLE=107 verified)"
     )
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        description="Verify Darwin FFI ABI constants, layouts, prototypes, and availability floor."
+    )
+    parser.add_argument(
+        "--sdk",
+        choices=("macosx", "iphoneos", "iphonesimulator", "all-ios"),
+        default="macosx",
+        help="Apple SDK to verify against (default: macosx).",
+    )
+    args = parser.parse_args(argv)
+
+    _check_manifest_coverage_and_floor()
+
+    if platform.system() != "Darwin":
+        print(
+            f"verify_darwin_abi ok (manifest + floor checked: "
+            f"{len(CONST_MANIFEST)} consts, {len(STRUCT_MANIFEST)} types, {len(FN_MANIFEST)} fns; "
+            f"SDK compilation skipped on {platform.system()})"
+        )
+        return 0
+
+    cargo = require_tool("cargo")
+    r_kv = _run_rust_abi_probe(cargo)
+
+    if args.sdk == "macosx":
+        _verify_macos_sdk(require_tool("clang"), r_kv)
+    elif args.sdk == "all-ios":
+        _verify_ios_sdk("iphoneos", r_kv)
+        _verify_ios_sdk("iphonesimulator", r_kv)
+    else:
+        _verify_ios_sdk(args.sdk, r_kv)
     return 0
 
 
 if __name__ == "__main__":
     try:
-        raise SystemExit(main())
+        raise SystemExit(main(sys.argv[1:]))
     except ScriptError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc

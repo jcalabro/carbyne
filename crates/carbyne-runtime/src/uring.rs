@@ -1563,6 +1563,10 @@ impl<'a> LinuxUring<'a> {
     /// instance from `arena`. Returns [`RuntimeError::UnsupportedKernel`] on `ENOSYS`/`EPERM`.
     #[allow(clippy::too_many_lines)]
     pub fn new_in(arena: &mut Arena<'a>, cfg: UringConfig) -> Result<Self, RuntimeError> {
+        if cfg!(feature = "hosted") && !carbyne_sys::os::embed::is_attached() {
+            return Err(RuntimeError::NotInitialized);
+        }
+
         if !cfg.cap_mask.allows(KernelCapMask::ALLOW_RING_SETUP) {
             return Err(RuntimeError::UnsupportedKernel);
         }

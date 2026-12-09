@@ -274,6 +274,7 @@ mod os_reactor_tests {
         for _ in 0..4 {
             let _ = reactor.tick(false);
         }
+        #[cfg(target_os = "macos")]
         let baseline_fds = carbyne_sys::os::darwin::open_fd_count().unwrap();
 
         // Cancel 1,000 in-flight `ResolverConfig::system()` queries mid-flight and verify
@@ -314,8 +315,11 @@ mod os_reactor_tests {
         for _ in 0..8 {
             let _ = reactor.tick(false);
         }
-        let after_fds = carbyne_sys::os::darwin::open_fd_count().unwrap();
-        check(after_fds == baseline_fds, 74);
+        #[cfg(target_os = "macos")]
+        {
+            let after_fds = carbyne_sys::os::darwin::open_fd_count().unwrap();
+            check(after_fds == baseline_fds, 74);
+        }
         check(pool.available() == pool.capacity(), 75);
     }
 

@@ -486,6 +486,7 @@ mod os_reactor_tests {
         for _ in 0..16 {
             let _ = reactor.tick(false);
         }
+        #[cfg(target_os = "macos")]
         let baseline_fds = carbyne_sys::os::darwin::open_fd_count().expect("fd count");
 
         // 2. Cancel 1,000 in-flight `TrustPolicy::System` handshakes mid-flight and assert
@@ -581,10 +582,20 @@ mod os_reactor_tests {
 
         // Wait for any Zombie `Offload` worker ops and detached closes to drain completely.
         for _ in 0..500 {
+            let fds_ok = {
+                #[cfg(target_os = "macos")]
+                {
+                    carbyne_sys::os::darwin::open_fd_count().unwrap_or(usize::MAX) == baseline_fds
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    true
+                }
+            };
             if pool.available() == pool.capacity()
                 && pools.handshakes.available() == pools.handshakes.capacity()
                 && pools.sessions.available() == pools.sessions.capacity()
-                && carbyne_sys::os::darwin::open_fd_count().unwrap_or(usize::MAX) == baseline_fds
+                && fds_ok
             {
                 break;
             }
@@ -594,8 +605,11 @@ mod os_reactor_tests {
         invariant_eq!(pool.available(), pool.capacity());
         invariant_eq!(pools.handshakes.available(), pools.handshakes.capacity());
         invariant_eq!(pools.sessions.available(), pools.sessions.capacity());
-        let after_fds = carbyne_sys::os::darwin::open_fd_count().expect("fd count after");
-        invariant_eq!(after_fds, baseline_fds);
+        #[cfg(target_os = "macos")]
+        {
+            let after_fds = carbyne_sys::os::darwin::open_fd_count().expect("fd count after");
+            invariant_eq!(after_fds, baseline_fds);
+        }
 
         let _ = carbyne_sys::os::fs::close(match listener_ref.raw_handle() {
             carbyne_io::RawIoHandle::OsFd(fd) => fd,

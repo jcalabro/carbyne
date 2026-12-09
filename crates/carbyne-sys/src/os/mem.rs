@@ -114,6 +114,17 @@ pub fn page_fault_counts() -> Result<PageFaults, OsError> {
     active::os_page_fault_counts()
 }
 
+/// Queries the remaining dirty-memory budget before OS jetsam termination, when exposed by the OS.
+///
+/// Returns `Some(bytes)` via `os_proc_available_memory()` on `target_os = "ios"`, and `None` on
+/// macOS, Linux, and targets without a per-process jetsam budget query.
+#[must_use]
+#[inline]
+#[allow(clippy::missing_const_for_fn)]
+pub fn budget() -> Option<usize> {
+    active::mem_budget()
+}
+
 #[cfg(miri)]
 #[doc(hidden)]
 #[inline]

@@ -116,6 +116,7 @@ extern "C" fn entry_trampoline(initial_sp: *const usize) -> ! {
     let hwcap2 = start.aux_value(crate::args::AuxKey::HWCAP2).unwrap_or(0);
     crate::mem::init_auxv_hwcaps(hwcap, hwcap2);
     crate::cpu::init_from_auxv(hwcap, hwcap2);
+    crate::os::embed::mark_attached_from_entry();
 
     // SAFETY: `__carbyne_main` is defined by `carbyne::entry!` with `extern "Rust"` ABI.
     let code = unsafe { __carbyne_main(args) };

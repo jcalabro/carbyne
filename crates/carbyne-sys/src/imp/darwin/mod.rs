@@ -90,7 +90,12 @@ pub(crate) fn os_page_size() -> usize {
     pg
 }
 
-#[cfg(all(not(test), not(miri), not(feature = "hosted")))]
+#[cfg(all(
+    not(test),
+    not(miri),
+    not(feature = "hosted"),
+    not(all(target_os = "ios", not(target_abi = "sim")))
+))]
 #[allow(unsafe_code)]
 unsafe extern "Rust" {
     fn __carbyne_main(args: crate::ProcessArgs) -> i32;
@@ -102,14 +107,24 @@ unsafe extern "Rust" {
 /// # Safety
 ///
 /// Internal linker anchor only; must never be called directly.
-#[cfg(all(not(test), not(miri), not(feature = "hosted")))]
+#[cfg(all(
+    not(test),
+    not(miri),
+    not(feature = "hosted"),
+    not(all(target_os = "ios", not(target_abi = "sim")))
+))]
 #[allow(unsafe_code)]
 pub unsafe extern "C" fn __carbyne_start() -> ! {
     let _ = core::hint::black_box(main as *const () as usize);
     os_exit(101)
 }
 
-#[cfg(all(not(test), not(miri), not(feature = "hosted")))]
+#[cfg(all(
+    not(test),
+    not(miri),
+    not(feature = "hosted"),
+    not(all(target_os = "ios", not(target_abi = "sim")))
+))]
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn main(
@@ -160,6 +175,7 @@ unsafe extern "C" fn main(
         );
         os_exit(101);
     }
+    crate::os::embed::mark_attached_from_entry();
 
     // SAFETY: `__carbyne_main` is defined by `carbyne_sys::entry!` with `extern "Rust"` ABI.
     let code = unsafe { __carbyne_main(proc_args) };
@@ -172,20 +188,53 @@ pub(crate) fn embed_attach() -> Result<(), OsError> {
     verify_beneath_confinement()
 }
 
+#[allow(unsafe_code, clippy::missing_const_for_fn, clippy::unnecessary_wraps)]
+pub(crate) fn mem_budget() -> Option<usize> {
+    #[cfg(target_os = "ios")]
+    {
+        // SAFETY: `os_proc_available_memory` is a public iOS `libSystem` query taking no args.
+        Some(unsafe { ffi::os_proc_available_memory() })
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        None
+    }
+}
+
 /// Verifies the host XNU kernel enforces `O_RESOLVE_BENEATH` (macOS 15.4+ / iOS 18.4+) rather
 /// than silently ignoring unknown open flags on older kernels.
 #[allow(unsafe_code)]
 pub(crate) fn verify_beneath_confinement() -> Result<(), OsError> {
-    // Open a non-root directory (prefer `.`, falling back to `/usr` or `/tmp` if cwd is `/`)
-    // so `..` attempts an actual escape beneath the directory handle.
-    // SAFETY: Variadic `openat` without `O_CREAT` takes no mode argument.
-    let mut dir_fd = unsafe {
-        ffi::openat(
-            ffi::AT_FDCWD,
-            c".".as_ptr(),
-            ffi::O_RDONLY | ffi::O_DIRECTORY | ffi::O_CLOEXEC,
-        )
-    };
+    // Prefer the sandbox-accessible user temp directory (`confstr(_CS_DARWIN_USER_TEMP_DIR)`)
+    // so the check succeeds inside iOS app containers where `/tmp` and `/` are denied.
+    let mut dir_fd: c_int = -1;
+    let mut tmp_buf = [0u8; 512];
+    if let Ok(n) = temp_dir(&mut tmp_buf)
+        && n > 0
+        && n < tmp_buf.len()
+        && let Ok(c_tmp) = CStr::from_bytes_until_nul(tmp_buf.get(..=n).unwrap_or(&[0]))
+    {
+        // SAFETY: Variadic `openat` without `O_CREAT` takes no mode argument.
+        dir_fd = unsafe {
+            ffi::openat(
+                ffi::AT_FDCWD,
+                c_tmp.as_ptr(),
+                ffi::O_RDONLY | ffi::O_DIRECTORY | ffi::O_CLOEXEC,
+            )
+        };
+    }
+
+    if dir_fd < 0 {
+        // Fallback to `.` (verifying it is not `/`), then `/usr` or `/tmp`.
+        // SAFETY: Variadic `openat` without `O_CREAT` takes no mode argument.
+        dir_fd = unsafe {
+            ffi::openat(
+                ffi::AT_FDCWD,
+                c".".as_ptr(),
+                ffi::O_RDONLY | ffi::O_DIRECTORY | ffi::O_CLOEXEC,
+            )
+        };
+    }
     if dir_fd >= 0 {
         let mut st_dot = zero_stat();
         let mut st_parent = zero_stat();
@@ -1191,28 +1240,52 @@ pub(crate) fn clock_wall() -> Result<(i64, u32), OsError> {
 
 #[allow(unsafe_code)]
 pub(crate) fn entropy_read(buf: &mut [u8]) -> Result<usize, OsError> {
-    const MAX_GETENTROPY_LEN: usize = 256;
-
     if buf.is_empty() {
         return Ok(0);
     }
 
-    let step = buf.len().min(MAX_GETENTROPY_LEN);
-    // SAFETY: `buf` is valid for writes of at least `step` bytes, and `step <= 256`.
-    let ret = unsafe { ffi::getentropy(buf.as_mut_ptr().cast(), step) };
-    if ret != 0 {
-        return Err(last_os_error());
+    #[cfg(target_os = "macos")]
+    {
+        const MAX_GETENTROPY_LEN: usize = 256;
+        let step = buf.len().min(MAX_GETENTROPY_LEN);
+        // SAFETY: `buf` is valid for writes of at least `step` bytes, and `step <= 256`.
+        let ret = unsafe { ffi::getentropy(buf.as_mut_ptr().cast(), step) };
+        if ret != 0 {
+            return Err(last_os_error());
+        }
+        Ok(step)
     }
 
-    Ok(step)
+    #[cfg(target_os = "ios")]
+    {
+        // SAFETY: `buf` is valid for writes of `buf.len()` bytes; `CCRandomGenerateBytes` is the
+        // public iOS CSPRNG API (`<CommonCrypto/CommonRandom.h>`, `libSystem.B.dylib`).
+        let status = unsafe { ffi::CCRandomGenerateBytes(buf.as_mut_ptr().cast(), buf.len()) };
+        if status != 0 {
+            return Err(OsError::new(
+                ErrorKind::Io,
+                crate::CodeSpace::Darwin,
+                status.cast_unsigned(),
+            ));
+        }
+        Ok(buf.len())
+    }
 }
 
 pub(crate) fn entropy_fill(buf: &mut [u8]) -> Result<(), OsError> {
-    for chunk in buf.chunks_mut(256) {
-        let _ = entropy_read(chunk)?;
+    #[cfg(target_os = "macos")]
+    {
+        for chunk in buf.chunks_mut(256) {
+            let _ = entropy_read(chunk)?;
+        }
+        Ok(())
     }
 
-    Ok(())
+    #[cfg(target_os = "ios")]
+    {
+        let _ = entropy_read(buf)?;
+        Ok(())
+    }
 }
 
 #[allow(unsafe_code)]
@@ -1877,6 +1950,13 @@ pub(crate) fn net_accept(fd: Fd) -> Result<(Fd, Option<OsSockAddr>), OsError> {
     };
     if client < 0 {
         return Err(last_os_error());
+    }
+
+    #[cfg(feature = "hosted")]
+    if let Err(err) = set_fd_cloexec(client) {
+        // SAFETY: Closing freshly accepted descriptor on `FD_CLOEXEC` setup failure.
+        let _ = unsafe { ffi::close(client) };
+        return Err(err);
     }
 
     let peer = decode_darwin_sockaddr(&raw_addr, addr_len).ok();

@@ -40,6 +40,10 @@ pub(crate) fn embed_attach() -> Result<(), OsError> {
     Err(OsError::unsupported())
 }
 
+pub(crate) const fn mem_budget() -> Option<usize> {
+    None
+}
+
 pub(crate) fn os_page_size() -> usize {
     4096
 }

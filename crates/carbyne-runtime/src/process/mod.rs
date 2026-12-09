@@ -5,8 +5,8 @@
 
 use core::fmt;
 
+use super::__sim_signal::{Signal, SignalSet};
 use crate::ShardCtx;
-use crate::signal::{Signal, SignalSet};
 use carbyne_alloc::AllocError;
 use carbyne_bytes::ByteBuf;
 use carbyne_io::{DirCap, FileCap, Interest, IoBuf, RawIoHandle, SendAllError};

@@ -3,6 +3,29 @@
 //! All `target_os` / `target_vendor` / `target_arch` gating for `carbyne-runtime` is isolated
 //! inside this module so the rest of the crate remains OS-neutral.
 
+#[doc(hidden)]
+#[path = "process/mod.rs"]
+pub mod __sim_process;
+#[doc(hidden)]
+#[path = "signal/mod.rs"]
+pub mod __sim_signal;
+
+/// Internal bridge allowing `carbyne-sim` to run deterministic virtual IPC tests across all
+/// targets (including iOS Simulator) while keeping OS `process`/`signal` absent from the public API.
+#[doc(hidden)]
+pub mod __sim_ipc {
+    pub use super::__sim_process as process;
+    pub use super::__sim_signal as signal;
+}
+
+/// Subprocess spawning and reaping (omitted on `target_os = "ios"` at compile time).
+#[cfg(not(target_os = "ios"))]
+pub use __sim_process as process;
+
+/// Async signal delivery (omitted on `target_os = "ios"` and under `feature = "hosted"`).
+#[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+pub use __sim_signal as signal;
+
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "thread/mod.rs"]
 pub mod thread;
@@ -71,7 +94,7 @@ use carbyne_sys::{Fd, OsError};
 use carbyne_time::Deadline;
 
 use crate::ShardCtx;
-use crate::process::ExitStatus;
+use __sim_ipc::process::ExitStatus;
 
 #[inline]
 #[allow(clippy::cast_possible_wrap, clippy::missing_const_for_fn)]
@@ -834,7 +857,7 @@ pub mod signal_ext {
     use carbyne_sys::signal::{SIGNAL_WIRE_BYTES, Signal, SignalInfo};
     use carbyne_sys::{ErrorKind, OsError};
 
-    use crate::signal::{SignalCap, SignalSet};
+    use super::__sim_signal::{SignalCap, SignalSet};
 
     impl SignalCap {
         /// Masks `mask` on the calling thread (`rt_sigprocmask(SIG_BLOCK)`) and opens a
@@ -1014,7 +1037,7 @@ pub mod signal_ext {
     use carbyne_sys::signal::{Signal, SignalInfo};
     use carbyne_sys::{ErrorKind, OsError};
 
-    use crate::signal::{SignalCap, SignalSet};
+    use super::__sim_signal::{SignalCap, SignalSet};
 
     /// Previous Darwin signal dispositions captured by [`SignalCap::open_masked`].
     #[derive(Debug, Clone, Copy)]
@@ -1296,7 +1319,7 @@ const fn darwin_exit_status_from_sys(raw: carbyne_sys::process::ChildExitStatus)
             if let Some(sig) = carbyne_sys::os::darwin::signal_from_darwin_signo(s) {
                 ExitStatus::Signaled(sig)
             } else {
-                ExitStatus::Signaled(crate::signal::Signal::SIGTERM)
+                ExitStatus::Signaled(carbyne_sys::signal::Signal::SIGTERM)
             }
         }
     }
@@ -1353,7 +1376,7 @@ const fn exit_status_from_sys(raw: carbyne_sys::process::ChildExitStatus) -> Exi
             {
                 ExitStatus::Signaled(sig)
             } else {
-                ExitStatus::Signaled(crate::signal::Signal::SIGTERM)
+                ExitStatus::Signaled(carbyne_sys::signal::Signal::SIGTERM)
             }
         }
     }
@@ -1372,13 +1395,13 @@ mod process_linux {
     use carbyne_sys::{ErrorKind, Fd, OsError};
     use carbyne_time::Deadline;
 
-    use super::exit_status_from_sys;
-    use crate::ShardCtx;
-    use crate::process::{
+    use super::__sim_ipc::process::{
         ChildProcess, ExecutableSpec, ExitStatus, PipeReadCap, PipeWriteCap, ProcessCommand,
         SpawnError, SpawnedChild, StdioSpec, pipe_pair,
     };
-    use crate::signal::Signal;
+    use super::__sim_ipc::signal::Signal;
+    use super::exit_status_from_sys;
+    use crate::ShardCtx;
 
     const AT_EMPTY_PATH: u32 = 0x1000;
     const AT_FDCWD_RAW: i32 = -100;
@@ -1801,13 +1824,13 @@ mod process_darwin {
     use carbyne_sys::{ErrorKind, Fd, OsError};
     use carbyne_time::Deadline;
 
-    use super::darwin_exit_status_from_sys;
-    use crate::ShardCtx;
-    use crate::process::{
+    use super::__sim_ipc::process::{
         ChildProcess, ExecutableSpec, ExitStatus, PipeReadCap, PipeWriteCap, ProcessCommand,
         SpawnError, SpawnedChild, StdioSpec, pipe_pair,
     };
-    use crate::signal::Signal;
+    use super::__sim_ipc::signal::Signal;
+    use super::darwin_exit_status_from_sys;
+    use crate::ShardCtx;
 
     type ChildStdioTriplet = (Option<Fd>, Option<Fd>, Option<Fd>);
 

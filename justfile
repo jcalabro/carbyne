@@ -28,7 +28,7 @@ verify-crate crate:
 
 # Format only modified Rust files (<0.1s) for fast inner-loop commits
 fmt-diff:
-    bash ./scripts/with-nix-env.sh default rustfmt bash -euo pipefail -c "git status --porcelain -- 'crates/*.rs' 'providers/*.rs' | awk '{print \$NF}' | xargs -r rustfmt --edition 2024"
+    bash ./scripts/with-nix-env.sh default rustfmt bash -euo pipefail -c "git status --porcelain -- 'crates/*.rs' 'providers/*.rs' 'tools/*.rs' | awk '{print \$NF}' | xargs -r rustfmt --edition 2024"
 
 # Verify umbrella crate compiles with --no-default-features and selective feature subsets
 check-features:
@@ -63,12 +63,12 @@ test:
 
 # Format all Rust and Python code (single rustfmt invocation avoids parallel child-mod write races)
 fmt:
-    bash ./scripts/with-nix-env.sh default rustfmt bash -euo pipefail -c "find crates providers -path '*/target' -prune -o -name '*.rs' -print0 | xargs -0 rustfmt --edition 2024"
+    bash ./scripts/with-nix-env.sh default rustfmt bash -euo pipefail -c "find crates providers tools -path '*/target' -prune -o -name '*.rs' -print0 | xargs -0 rustfmt --edition 2024"
     bash ./scripts/with-nix-env.sh default ty ruff format scripts/*.py
 
 # Check Rust and Python formatting without modifying files
 fmt-check:
-    bash ./scripts/with-nix-env.sh default rustfmt bash -euo pipefail -c "find crates providers -path '*/target' -prune -o -name '*.rs' -print0 | xargs -0 -P0 -n4 rustfmt --edition 2024 --check"
+    bash ./scripts/with-nix-env.sh default rustfmt bash -euo pipefail -c "find crates providers tools -path '*/target' -prune -o -name '*.rs' -print0 | xargs -0 -P0 -n4 rustfmt --edition 2024 --check"
     bash ./scripts/with-nix-env.sh default ty ruff format --check scripts/*.py
 
 # Lint and typecheck all Rust and Python code with all warnings denied
@@ -104,6 +104,18 @@ verify-compile-fail:
 # Verify Darwin FFI constants, struct layouts, variadic prototypes, and 15.4 availability floor
 verify-darwin-abi:
     bash ./scripts/with-nix-env.sh default {{linker_probe}} uv run --no-project --script ./scripts/verify_darwin_abi.py
+
+# Verify iOS device (iphoneos) and simulator (iphonesimulator) FFI ABI against pinned Xcode SDKs (18.4 floor)
+verify-ios-abi:
+    bash ./scripts/with-nix-env.sh default {{linker_probe}} uv run --no-project --script ./scripts/verify_darwin_abi.py --sdk all-ios
+
+# Package and audit Carbyne.xcframework (aarch64-apple-ios + aarch64-apple-ios-sim + PrivacyInfo.xcprivacy)
+build-xcframework *args="":
+    bash ./scripts/with-nix-env.sh ios carbyne-ios-sim-clang uv run --no-project --script ./scripts/build_xcframework.py {{args}}
+
+# Build, Mach-O audit, and run all iOS-applicable workspace suites + C .xcframework host smoke via simctl
+test-ios-sim *args="":
+    bash ./scripts/with-nix-env.sh ios carbyne-ios-sim-clang uv run --no-project --script ./scripts/ios_sim.py {{args}}
 
 # Statically verify Mach-O headers, LC_BUILD_VERSION 15.4, public imports, zero svc/x18, and codesign
 verify-macho:

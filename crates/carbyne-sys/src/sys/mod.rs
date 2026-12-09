@@ -6,7 +6,13 @@ pub use crate::imp::linux::__carbyne_miri_start;
 #[doc(hidden)]
 pub use crate::imp::linux::__carbyne_start;
 
-#[cfg(all(target_vendor = "apple", not(test), not(miri), not(feature = "hosted")))]
+#[cfg(all(
+    target_vendor = "apple",
+    not(test),
+    not(miri),
+    not(feature = "hosted"),
+    not(all(target_os = "ios", not(target_abi = "sim")))
+))]
 #[doc(hidden)]
 pub use crate::imp::darwin::__carbyne_start;
 

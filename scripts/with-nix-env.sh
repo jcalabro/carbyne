@@ -26,6 +26,10 @@ probe_in_nix_store() {
 fast_path_ready() {
     [[ "${UV_PYTHON:-}" == /nix/store/* ]] || return 1
     probe_in_nix_store || return 1
+    if [[ "$SHELL_NAME" == "ios" ]]; then
+        [[ -n "${CARBYNE_IOS_SHELL:-}" ]] || return 1
+        return 0
+    fi
     if [[ "$(uname -s)" == "Darwin" ]]; then
         [[ "${MACOSX_DEPLOYMENT_TARGET:-}" == "15.4" ]] || return 1
         [[ "${SDKROOT:-}" == /nix/store/* ]] || return 1
@@ -44,6 +48,10 @@ if fast_path_ready; then
         fi
     elif [[ "$SHELL_NAME" == "interop" ]]; then
         if [[ -n "${CARBYNE_INTEROP_SHELL:-}" ]]; then
+            exec "$@"
+        fi
+    elif [[ "$SHELL_NAME" == "ios" ]]; then
+        if [[ -n "${CARBYNE_IOS_SHELL:-}" ]]; then
             exec "$@"
         fi
     else

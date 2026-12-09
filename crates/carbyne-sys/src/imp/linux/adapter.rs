@@ -81,6 +81,10 @@ pub(crate) fn embed_attach() -> Result<(), OsError> {
     Ok(())
 }
 
+pub(crate) const fn mem_budget() -> Option<usize> {
+    None
+}
+
 pub(crate) fn os_page_size() -> usize {
     let cached = super::CACHED_PAGE_SIZE.load(Ordering::Relaxed);
     if cached != 0 {

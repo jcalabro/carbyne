@@ -283,7 +283,13 @@ impl ProcessArgs {
     ///
     /// `argv`, `envp`, and `apple` must be null or valid NULL-terminated pointer arrays of
     /// NUL-terminated byte strings valid and immutable for `'static`.
-    #[cfg(all(target_vendor = "apple", not(test), not(miri), not(feature = "hosted")))]
+    #[cfg(all(
+        target_vendor = "apple",
+        not(test),
+        not(miri),
+        not(feature = "hosted"),
+        not(all(target_os = "ios", not(target_abi = "sim")))
+    ))]
     #[must_use]
     #[allow(unsafe_code)]
     pub(crate) unsafe fn from_darwin_main(

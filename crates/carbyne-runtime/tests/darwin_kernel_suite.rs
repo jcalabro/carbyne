@@ -13,13 +13,16 @@ mod darwin_probes {
 
     use carbyne_alloc::{Align, MapConfig, MemoryMap};
     use carbyne_bytes::{ByteBuf, InlineStr};
+    #[cfg(target_os = "macos")]
     use carbyne_sys::os::darwin::{
-        DarwinSpawnSpec, EV_ADD, EV_CLEAR, EV_DISPATCH, EV_ENABLE, EV_ERROR, EV_ONESHOT,
-        EVFILT_PROC, EVFILT_READ, EVFILT_SIGNAL, EVFILT_TIMER, EVFILT_USER, Kevent64,
-        NOTE_CRITICAL, NOTE_EXIT, NOTE_EXITSTATUS, NOTE_NSECONDS, NOTE_TRIGGER, barrier_fsync,
-        fallocate, full_fsync, kevent64, kqueue, net_accept, net_connect, open_fd_count,
-        posix_spawn_child, pread, pwrite, restore_signal_handler, set_signal_ignore,
+        DarwinSpawnSpec, EV_ERROR, EVFILT_PROC, EVFILT_SIGNAL, NOTE_EXIT, NOTE_EXITSTATUS,
+        open_fd_count, posix_spawn_child, restore_signal_handler, set_signal_ignore,
         signal_to_darwin_signo, waitpid_child,
+    };
+    use carbyne_sys::os::darwin::{
+        EV_ADD, EV_CLEAR, EV_DISPATCH, EV_ENABLE, EV_ONESHOT, EVFILT_READ, EVFILT_TIMER,
+        EVFILT_USER, Kevent64, NOTE_CRITICAL, NOTE_NSECONDS, NOTE_TRIGGER, barrier_fsync,
+        fallocate, full_fsync, kevent64, kqueue, net_accept, net_connect, pread, pwrite,
     };
     use carbyne_sys::os::fs::{
         FallocateMode, FileKind, LeafName, OpenFlags, RenameFlags, ResolveMode, UnlinkFlags, close,
@@ -40,16 +43,40 @@ mod darwin_probes {
     }
 
     fn make_temp_dir(tag: &[u8]) -> (Fd, Fd, [u8; 64], usize) {
-        let tmp = open_at(
-            None,
-            c"/tmp",
-            OpenFlags::READ
-                .union(OpenFlags::DIRECTORY)
-                .union(OpenFlags::CLOEXEC),
-            ResolveMode::NONE,
-            0,
-        )
-        .unwrap_or_else(|_| fail(10, b"open /tmp failed"));
+        let mut tmp_path = [0u8; 512];
+        let tmp = if let Ok(len) = carbyne_sys::os::paths::temp_dir(&mut tmp_path)
+            && len < tmp_path.len()
+        {
+            tmp_path[len] = 0;
+            core::ffi::CStr::from_bytes_until_nul(&tmp_path[..=len])
+                .ok()
+                .and_then(|c| {
+                    open_at(
+                        None,
+                        c,
+                        OpenFlags::READ
+                            .union(OpenFlags::DIRECTORY)
+                            .union(OpenFlags::CLOEXEC),
+                        ResolveMode::NONE,
+                        0,
+                    )
+                    .ok()
+                })
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            open_at(
+                None,
+                c"/tmp",
+                OpenFlags::READ
+                    .union(OpenFlags::DIRECTORY)
+                    .union(OpenFlags::CLOEXEC),
+                ResolveMode::NONE,
+                0,
+            )
+            .unwrap_or_else(|_| fail(10, b"open temp dir failed"))
+        });
 
         let ts = now_nanos(ClockId::Monotonic).unwrap_or(1) & 0xFFFF_FFFF;
         let mut raw = [MaybeUninit::<u8>::uninit(); 64];
@@ -520,37 +547,40 @@ mod darwin_probes {
 
         // E29: Batch an invalid EVFILT_PROC alongside a valid EVFILT_USER; `kevent64` must return
         // `EV_ERROR` in the output array with `data == ESRCH` (3) rather than failing the whole call.
-        let batch = [
-            Kevent64 {
-                ident: 999_999,
-                filter: EVFILT_PROC,
-                flags: EV_ADD | EV_ONESHOT,
-                fflags: NOTE_EXIT,
-                data: 0,
-                udata: 0xE29,
-                ext: [0; 2],
-            },
-            Kevent64 {
-                ident: 42,
-                filter: EVFILT_USER,
-                flags: EV_ADD | EV_CLEAR,
-                fflags: 0,
-                data: 0,
-                udata: 0x42,
-                ext: [0; 2],
-            },
-        ];
         let mut out = [Kevent64::default(); 4];
-        let n = kevent64(kq, &batch, &mut out, true, None)
-            .unwrap_or_else(|_| fail(101, b"E29 batched kevent64 failed"));
-        let saw_esrch = out[..n]
-            .iter()
-            .any(|ev| (ev.flags & EV_ERROR) != 0 && ev.udata == 0xE29 && ev.data == 3);
-        if !saw_esrch {
-            fail(
-                102,
-                b"E29 did not observe EV_ERROR with ESRCH in batched kevent64 output",
-            );
+        #[cfg(target_os = "macos")]
+        {
+            let batch = [
+                Kevent64 {
+                    ident: 999_999,
+                    filter: EVFILT_PROC,
+                    flags: EV_ADD | EV_ONESHOT,
+                    fflags: NOTE_EXIT,
+                    data: 0,
+                    udata: 0xE29,
+                    ext: [0; 2],
+                },
+                Kevent64 {
+                    ident: 42,
+                    filter: EVFILT_USER,
+                    flags: EV_ADD | EV_CLEAR,
+                    fflags: 0,
+                    data: 0,
+                    udata: 0x42,
+                    ext: [0; 2],
+                },
+            ];
+            let n = kevent64(kq, &batch, &mut out, true, None)
+                .unwrap_or_else(|_| fail(101, b"E29 batched kevent64 failed"));
+            let saw_esrch = out[..n]
+                .iter()
+                .any(|ev| (ev.flags & EV_ERROR) != 0 && ev.udata == 0xE29 && ev.data == 3);
+            if !saw_esrch {
+                fail(
+                    102,
+                    b"E29 did not observe EV_ERROR with ESRCH in batched kevent64 output",
+                );
+            }
         }
 
         // E28: 1 ms `EVFILT_TIMER` with `NOTE_NSECONDS | NOTE_CRITICAL` precision check.
@@ -689,6 +719,93 @@ mod darwin_probes {
         let _ = close(proc_kq);
     }
 
+    fn probe_m4_paths_budget_embed_and_suspension() {
+        use carbyne_io::ShardId;
+        use carbyne_rand::Seed;
+        use carbyne_runtime::{
+            KqueueReactor, KqueueReactorConfig, ShardConfig, TimerPrecision, detect_suspension_gap,
+        };
+        use carbyne_time::{Duration, OsClock};
+
+        // M4.2: embed::attach() is idempotent and marks the process attached.
+        carbyne_sys::os::embed::attach()
+            .unwrap_or_else(|_| fail(122, b"M4.2 embed::attach() #1 failed"));
+        carbyne_sys::os::embed::attach()
+            .unwrap_or_else(|_| fail(123, b"M4.2 embed::attach() #2 failed"));
+        if !carbyne_sys::os::embed::is_attached() {
+            fail(124, b"M4.2 embed::is_attached() false after attach()");
+        }
+
+        // M4.3: zero-heap sandbox temp_dir / cache_dir helpers.
+        let mut path_buf = [0u8; 512];
+        let tlen = carbyne_sys::os::paths::temp_dir(&mut path_buf)
+            .unwrap_or_else(|_| fail(125, b"M4.3 os::paths::temp_dir failed"));
+        if tlen == 0 || path_buf[..tlen].contains(&0) {
+            fail(
+                126,
+                b"M4.3 os::paths::temp_dir returned empty or NUL-containing path",
+            );
+        }
+        let clen = carbyne_sys::os::paths::cache_dir(&mut path_buf)
+            .unwrap_or_else(|_| fail(127, b"M4.3 os::paths::cache_dir failed"));
+        if clen == 0 || path_buf[..clen].contains(&0) {
+            fail(
+                128,
+                b"M4.3 os::paths::cache_dir returned empty or NUL-containing path",
+            );
+        }
+        let mut tiny = [0u8; 2];
+        if carbyne_sys::os::paths::temp_dir(&mut tiny).is_ok() {
+            fail(
+                129,
+                b"M4.3 os::paths::temp_dir succeeded into 2-byte buffer",
+            );
+        }
+
+        // M4.4: jetsam budget query returns None on macOS and Some(_) on iOS.
+        #[cfg(target_os = "macos")]
+        if carbyne_sys::os::mem::budget().is_some() {
+            fail(130, b"M4.4 os::mem::budget() expected None on macOS");
+        }
+        #[cfg(target_os = "ios")]
+        if carbyne_sys::os::mem::budget().is_none() {
+            fail(131, b"M4.4 os::mem::budget() expected Some(_) on iOS");
+        }
+
+        // M4.5: pure suspension-gap calculation & KqueueReactor lifecycle state.
+        let threshold_ns = 1_000_000_000u64;
+        if detect_suspension_gap(10_000, 10_000, 10_500_000_000, 10_500_000_000, threshold_ns)
+            .is_some()
+        {
+            fail(132, b"M4.5 false positive suspension gap when clocks track");
+        }
+        if detect_suspension_gap(10_000, 10_000, 100_010_000, 600_010_000, threshold_ns).is_some() {
+            fail(133, b"M4.5 false positive suspension gap below threshold");
+        }
+        let gap = detect_suspension_gap(10_000, 10_000, 10_010_000, 5_010_010_000, threshold_ns)
+            .unwrap_or_else(|| fail(134, b"M4.5 missed 5s suspension gap"));
+        if gap != Duration::from_nanos(5_000_000_000) {
+            fail(135, b"M4.5 wrong suspension gap duration");
+        }
+
+        let mut map = MemoryMap::with_config(
+            4 * 1024 * 1024,
+            MapConfig::for_page_size(carbyne_sys::os::mem::page_size()),
+        )
+        .unwrap_or_else(|_| fail(136, b"M4.5 mmap failed"));
+        let mut arena = map.arena();
+        let mut cfg = KqueueReactorConfig::new(
+            ShardConfig::new(ShardId::new(0), Seed::from_u64(1)),
+            TimerPrecision::Precise,
+        );
+        cfg.disk_workers = 0;
+        let kq = KqueueReactor::new_in(&mut arena, OsClock::syscall_only(), cfg)
+            .unwrap_or_else(|_| fail(137, b"M4.5 KqueueReactor::new_in failed"));
+        if kq.resume_epoch() != 0 || kq.take_lifecycle_event().is_some() {
+            fail(138, b"M4.5 fresh KqueueReactor has unexpected resume event");
+        }
+    }
+
     pub(crate) fn run(args: &ProcessArgs) -> i32 {
         #[cfg(target_os = "macos")]
         let fds_before = open_fd_count().ok();
@@ -697,6 +814,7 @@ mod darwin_probes {
         probe_e9_e13_kevent64_and_handoff();
         probe_e20_e27_e29_e30_e31_fs(args);
         probe_e28_e29_timer_and_ev_error();
+        probe_m4_paths_budget_embed_and_suspension();
         #[cfg(target_os = "macos")]
         probe_e10_e11_signal_and_proc();
 

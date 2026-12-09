@@ -109,7 +109,12 @@ pub fn exit(code: i32) -> ! {
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub use mem::__carbyne_mem_anchor;
-#[cfg(all(not(test), not(miri), not(feature = "hosted")))]
+#[cfg(all(
+    not(test),
+    not(miri),
+    not(feature = "hosted"),
+    not(all(target_os = "ios", not(target_abi = "sim")))
+))]
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub use sys::__carbyne_start;
@@ -144,7 +149,13 @@ macro_rules! isa_section {
 }
 
 /// Registers `$main: fn(carbyne_sys::ProcessArgs) -> i32` as the program entry point.
-#[cfg(not(feature = "hosted"))]
+///
+/// Omitted under `feature = "hosted"` and on `aarch64-apple-ios` device builds (where the host
+/// iOS app owns `main` and initializes `carbyne` via `os::embed::attach()`).
+#[cfg(all(
+    not(feature = "hosted"),
+    not(all(target_os = "ios", not(target_abi = "sim")))
+))]
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {
