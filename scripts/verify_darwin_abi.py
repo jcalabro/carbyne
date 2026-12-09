@@ -666,11 +666,17 @@ def _generate_c_probe() -> str:
             "    {",
             '        int dfd = openat(AT_FDCWD, "/tmp", O_RDONLY | O_DIRECTORY | O_CLOEXEC);',
             "        if (dfd < 0) return 98;",
+            '        int pfd = openat(dfd, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC);',
+            "        if (pfd < 0) { close(dfd); return 96; }",
+            "        close(pfd);",
             '        int efd = openat(dfd, "..", O_RDONLY | O_RESOLVE_BENEATH | O_CLOEXEC);',
             "        int err = errno;",
             "        close(dfd);",
             "        if (efd >= 0) { close(efd); return 97; }",
-            '        printf("const:ENOTCAPABLE=%d\\n", err);',
+            '        printf("live:beneath_escape_errno=%d\\n", err);',
+            "#ifdef ENOTCAPABLE",
+            '        printf("const:ENOTCAPABLE=%d\\n", (int)ENOTCAPABLE);',
+            "#endif",
             "    }",
             "    return 0;",
             "}",
@@ -894,8 +900,20 @@ def _verify_macos_sdk(clang: str, r_kv: dict[str, str]) -> None:
         c_out = run_cmd([str(c_bin)]).stdout
 
     c_kv = _parse_kv(c_out, "C SDK probe")
+    beneath_errno = c_kv.pop("live:beneath_escape_errno", None)
+    if beneath_errno not in {"13", "107"}:
+        raise ScriptError(
+            f"unexpected live XNU O_RESOLVE_BENEATH escape errno={beneath_errno!r} "
+            "(expected 13=EACCES on macOS 15.4-15.8 or 107=ENOTCAPABLE on macOS 26+)"
+        )
+
+    r_cmp = dict(r_kv)
+    # macOS 15.x SDKs stop at ELAST=106; verify Rust still classifies ENOTCAPABLE=107.
+    if "const:ENOTCAPABLE" not in c_kv and r_cmp.pop("const:ENOTCAPABLE", None) != "107":
+        raise ScriptError("Rust ABI probe missing expected const:ENOTCAPABLE=107")
+
     c_keys = set(c_kv.keys())
-    r_keys = set(r_kv.keys())
+    r_keys = set(r_cmp.keys())
     if c_keys != r_keys:
         raise ScriptError(
             f"ABI probe key mismatch: only_in_c={sorted(c_keys - r_keys)} "
@@ -903,7 +921,7 @@ def _verify_macos_sdk(clang: str, r_kv: dict[str, str]) -> None:
         )
 
     mismatches = [
-        f"{k}: sdk={c_kv[k]} rust={r_kv[k]}" for k in sorted(c_keys) if c_kv[k] != r_kv[k]
+        f"{k}: sdk={c_kv[k]} rust={r_cmp[k]}" for k in sorted(c_keys) if c_kv[k] != r_cmp[k]
     ]
     if mismatches:
         raise ScriptError("Darwin ABI mismatches:\n  " + "\n  ".join(mismatches))
@@ -911,7 +929,8 @@ def _verify_macos_sdk(clang: str, r_kv: dict[str, str]) -> None:
     macos_fns = sum(1 for f in FN_MANIFEST if not f.ios_only)
     print(
         f"verify_darwin_abi ok ({len(CONST_MANIFEST)} consts, {len(STRUCT_MANIFEST)} types, "
-        f"{macos_fns} prototypes incl. variadics, minos 15.4, live ENOTCAPABLE=107 verified)"
+        f"{macos_fns} prototypes incl. variadics, minos 15.4, "
+        f"live O_RESOLVE_BENEATH escape errno={beneath_errno} verified)"
     )
 
 

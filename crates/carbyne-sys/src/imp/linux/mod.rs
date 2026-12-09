@@ -1962,6 +1962,29 @@ pub fn bind_raw(fd: Fd, addr: &[u8]) -> Result<(), Errno> {
     Ok(())
 }
 
+/// Raw `SYS_CONNECT` wrapper.
+#[cfg(not(miri))]
+#[allow(unsafe_code)]
+pub fn connect_raw(fd: Fd, addr: &[u8]) -> Result<(), Errno> {
+    if fd.as_raw() < 0 {
+        return Err(Errno::EBADF);
+    }
+
+    let raw_fd = fd.as_raw().cast_unsigned() as usize;
+    // SAFETY: `addr` is readable for `addr.len()` bytes.
+    let ret = unsafe {
+        arch::syscall3_ro(
+            arch::SYS_CONNECT,
+            Arg::int(raw_fd),
+            Arg::ptr(addr.as_ptr()),
+            Arg::int(addr.len()),
+        )
+    };
+
+    let _ = decode(ret)?;
+    Ok(())
+}
+
 /// Raw `SYS_LISTEN` wrapper.
 #[cfg(not(miri))]
 #[allow(unsafe_code)]

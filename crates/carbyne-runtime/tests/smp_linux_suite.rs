@@ -1387,18 +1387,14 @@ mod linux_only {
             TimerPrecision::Precise,
         )
         .with_cap_mask(cap_mask);
-        let scfg =
+        let mut scfg =
             ShardedConfig::with_page_size(page_size, n_shards, base_seed, TimerPrecision::Precise)
                 .with_topology(use_topo)
                 .with_shard_arena_bytes(4 * 1024 * 1024)
                 .with_smp_capacity(128)
                 .with_io_pool(Some(IoPoolConfig::page_4k(32, 4096)))
                 .with_pinning(pin);
-
-        let scfg = ShardedConfig {
-            reactor: rcfg,
-            ..scfg
-        };
+        scfg.reactor = rcfg;
 
         let Ok(mut maps) = ShardedMaps::new_numa_local(2 * 1024 * 1024, &scfg) else {
             fail(120, b"ShardedMaps::new_numa_local failed");

@@ -108,6 +108,12 @@ pub fn bind(fd: Fd, addr: OsSockAddr) -> Result<(), OsError> {
     active::net_bind(fd, addr)
 }
 
+/// Connects `fd` to `addr`; returns `Ok(true)` if connected immediately or `Ok(false)` on `EINPROGRESS`.
+#[inline]
+pub fn connect(fd: Fd, addr: OsSockAddr) -> Result<bool, OsError> {
+    active::net_connect(fd, addr)
+}
+
 #[inline]
 pub fn listen(fd: Fd, backlog: u32) -> Result<(), OsError> {
     active::net_listen(fd, backlog)

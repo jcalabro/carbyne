@@ -201,6 +201,11 @@ pub(crate) fn mem_budget() -> Option<usize> {
     }
 }
 
+/// XNU 15.4–15.8 (Sequoia) reports `O_RESOLVE_BENEATH` escapes as `EACCES` (13), whereas
+/// XNU 26+ (Tahoe) reports `ENOTCAPABLE` (107). Set by `verify_beneath_confinement()`.
+static BENEATH_ESCAPE_USES_EACCES: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// Verifies the host XNU kernel enforces `O_RESOLVE_BENEATH` (macOS 15.4+ / iOS 18.4+) rather
 /// than silently ignoring unknown open flags on older kernels.
 #[allow(unsafe_code)]
@@ -296,13 +301,101 @@ pub(crate) fn verify_beneath_confinement() -> Result<(), OsError> {
         None
     };
 
+    let result = match escape_err {
+        Some(err) if err.kind() == ErrorKind::NotCapable => {
+            BENEATH_ESCAPE_USES_EACCES.store(false, Ordering::Release);
+            Ok(())
+        }
+        Some(err) if err.kind() == ErrorKind::PermissionDenied => {
+            // XNU 15.4–15.8 (Sequoia) returns `EACCES` on `O_RESOLVE_BENEATH` escapes; prove that
+            // plain `openat(dir_fd, "..")` succeeds so pre-15.4 permission failures cannot pass.
+            // SAFETY: Variadic `openat` without `O_CREAT` takes no mode argument.
+            let plain_fd = unsafe {
+                ffi::openat(
+                    dir_fd,
+                    c"..".as_ptr(),
+                    ffi::O_RDONLY | ffi::O_DIRECTORY | ffi::O_CLOEXEC,
+                )
+            };
+            if plain_fd >= 0 {
+                // SAFETY: Closing freshly opened probe descriptor.
+                let _ = unsafe { ffi::close(plain_fd) };
+                BENEATH_ESCAPE_USES_EACCES.store(true, Ordering::Release);
+                Ok(())
+            } else {
+                Err(OsError::from_carbyne(ErrorKind::Unsupported))
+            }
+        }
+        _ => Err(OsError::from_carbyne(ErrorKind::Unsupported)),
+    };
+
     // SAFETY: Closing freshly opened directory descriptor.
     let _ = unsafe { ffi::close(dir_fd) };
+    result
+}
 
-    match escape_err {
-        Some(err) if err.kind() == ErrorKind::NotCapable => Ok(()),
-        _ => Err(OsError::from_carbyne(ErrorKind::Unsupported)),
+/// On XNU 15.4–15.8 (where `O_RESOLVE_BENEATH` returns `EACCES`), distinguishes confinement
+/// escapes (absolute paths, `..`, or symlink components) from genuine `chmod 000` permissions.
+#[allow(unsafe_code)]
+fn is_sequoia_beneath_escape(dir_fd: c_int, path: &CStr) -> bool {
+    let bytes = path.to_bytes();
+    if bytes.is_empty() {
+        return false;
     }
+    if bytes.first() == Some(&b'/') {
+        return true;
+    }
+    if bytes.split(|&b| b == b'/').any(|comp| comp == b"..") {
+        return true;
+    }
+
+    let mut scratch = [0u8; 1024];
+    if bytes.len() >= scratch.len() {
+        return true;
+    }
+
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        while bytes.get(pos) == Some(&b'/') {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        while pos < bytes.len() && bytes.get(pos) != Some(&b'/') {
+            pos += 1;
+        }
+        let Some(dst) = scratch.get_mut(..pos) else {
+            return true;
+        };
+        let Some(src) = bytes.get(..pos) else {
+            return true;
+        };
+        dst.copy_from_slice(src);
+        if let Some(nul) = scratch.get_mut(pos) {
+            *nul = 0;
+        } else {
+            return true;
+        }
+        let mut st = zero_stat();
+        // SAFETY: `scratch[..=pos]` is NUL-terminated and `st` is a valid writable `struct stat`.
+        let rc = unsafe {
+            ffi::fstatat(
+                dir_fd,
+                scratch.as_ptr().cast(),
+                &raw mut st,
+                ffi::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return false;
+        }
+        if (st.st_mode & 0o170_000) == 0o120_000 {
+            return true;
+        }
+    }
+
+    false
 }
 
 #[allow(unsafe_code)]
@@ -541,7 +634,15 @@ pub(crate) fn os_open_at(
     };
 
     if raw < 0 {
-        return Err(last_os_error());
+        let code = last_raw_errno();
+        if (oflag & ffi::O_RESOLVE_BENEATH) != 0
+            && code == 13
+            && BENEATH_ESCAPE_USES_EACCES.load(Ordering::Acquire)
+            && is_sequoia_beneath_escape(dir_fd, path)
+        {
+            return Err(OsError::from_darwin_with_kind(code, ErrorKind::NotCapable));
+        }
+        return Err(OsError::from_darwin(code));
     }
 
     if flags.contains(OpenFlags::DIRECT) {

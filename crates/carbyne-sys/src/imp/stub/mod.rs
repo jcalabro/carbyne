@@ -350,6 +350,10 @@ pub(crate) fn net_bind(_fd: Fd, _addr: OsSockAddr) -> Result<(), OsError> {
     Err(OsError::unsupported())
 }
 
+pub(crate) fn net_connect(_fd: Fd, _addr: OsSockAddr) -> Result<bool, OsError> {
+    Err(OsError::unsupported())
+}
+
 pub(crate) fn net_listen(_fd: Fd, _backlog: u32) -> Result<(), OsError> {
     Err(OsError::unsupported())
 }

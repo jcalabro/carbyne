@@ -592,12 +592,11 @@ fn verify_portable_smp_mesh_multithread(args: &ProcessArgs) {
 #[cfg(all(any(target_os = "linux", target_vendor = "apple"), not(miri)))]
 #[allow(clippy::too_many_lines)]
 fn verify_sharded_runtime_smp_and_accept_balance(args: &ProcessArgs) {
-    use carbyne_io::{IoPool, IoPoolConfig, RawIoHandle};
+    use carbyne_io::IoPoolConfig;
     use carbyne_net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     use carbyne_rand::Seed;
     use carbyne_runtime::{
-        OsReactor, OsReactorConfig, ShardConfig, ShardedConfig, ShardedMaps, ShardedRuntime,
-        SharedTcpListener, TimerPrecision,
+        ShardedConfig, ShardedMaps, ShardedRuntime, SharedTcpListener, TimerPrecision,
     };
     use carbyne_sys::OsError;
     use carbyne_time::OsClock;
@@ -776,17 +775,7 @@ fn verify_sharded_runtime_smp_and_accept_balance(args: &ProcessArgs) {
                             continue;
                         };
                         let _ = carbyne_sys::os::net::set_linger(fd, Some(0));
-
-                        #[cfg(target_vendor = "apple")]
-                        let conn_res = carbyne_sys::os::darwin::net_connect(fd, target_os_addr);
-                        #[cfg(target_os = "linux")]
-                        let conn_res = {
-                            let mut raw = [0u8; 16];
-                            raw[0..2].copy_from_slice(&2u16.to_ne_bytes());
-                            raw[2..4].copy_from_slice(&bound.port().to_be_bytes());
-                            raw[4..8].copy_from_slice(&[127, 0, 0, 1]);
-                            carbyne_sys::os::linux::connect_raw(fd, &raw)
-                        };
+                        let conn_res = carbyne_sys::os::net::connect(fd, target_os_addr);
 
                         if conn_res.is_ok() {
                             // Wait briefly for server accept+close EOF so server definitely accepted it
@@ -898,6 +887,9 @@ fn verify_sharded_runtime_smp_and_accept_balance(args: &ProcessArgs) {
     // 3. Darwin `Zombie` disk-worker cancellation & multishot recv conservation.
     #[cfg(target_vendor = "apple")]
     {
+        use carbyne_io::{IoPool, RawIoHandle};
+        use carbyne_runtime::{OsReactor, OsReactorConfig, ShardConfig};
+
         let Ok(mut map) = MemoryMap::new(2 * 1024 * 1024, args) else {
             fail(72, b"zombie test map failed");
         };

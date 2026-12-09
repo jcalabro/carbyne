@@ -99,6 +99,9 @@ pub(super) const SYS_BIND: usize = 200;
 pub(super) const SYS_LISTEN: usize = 201;
 
 #[cfg(not(miri))]
+pub(super) const SYS_CONNECT: usize = 203;
+
+#[cfg(not(miri))]
 pub(super) const SYS_GETSOCKNAME: usize = 204;
 
 #[cfg(not(miri))]

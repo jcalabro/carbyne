@@ -1206,6 +1206,26 @@ pub(crate) fn net_bind(fd: Fd, addr: OsSockAddr) -> Result<(), OsError> {
     }
 }
 
+pub(crate) fn net_connect(fd: Fd, addr: OsSockAddr) -> Result<bool, OsError> {
+    #[cfg(not(miri))]
+    {
+        let mut raw = [0u8; 28];
+        let len = encode_linux_sockaddr(addr, &mut raw);
+        let slice = raw.get(..len).ok_or_else(OsError::invalid_input)?;
+        match super::connect_raw(fd, slice) {
+            Ok(()) => Ok(true),
+            Err(e) if e == Errno::EINPROGRESS => Ok(false),
+            Err(e) => Err(OsError::from(e)),
+        }
+    }
+
+    #[cfg(miri)]
+    {
+        let _ = (fd, addr);
+        Err(OsError::unsupported())
+    }
+}
+
 pub(crate) fn net_listen(fd: Fd, backlog: u32) -> Result<(), OsError> {
     #[cfg(not(miri))]
     {

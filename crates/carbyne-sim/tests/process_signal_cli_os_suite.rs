@@ -33,6 +33,7 @@ mod os_tests {
     use carbyne_sys::{ErrorKind, Fd, ProcessArgs};
     use carbyne_time::{Clock, Deadline, Duration, OsClock};
 
+    #[allow(clippy::missing_const_for_fn)]
     fn self_exe_path(args: &ProcessArgs) -> &'static [u8] {
         #[cfg(target_os = "linux")]
         {

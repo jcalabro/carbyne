@@ -36,6 +36,9 @@ pub(super) const SYS_GETPID: usize = 39;
 pub(super) const SYS_SOCKET: usize = 41;
 
 #[cfg(not(miri))]
+pub(super) const SYS_CONNECT: usize = 42;
+
+#[cfg(not(miri))]
 pub(super) const SYS_BIND: usize = 49;
 
 #[cfg(not(miri))]

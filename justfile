@@ -47,9 +47,10 @@ check-features:
     bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo check -p carbyne-http --no-default-features --target {{host_target}}
     bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo check -p carbyne-sim --no-default-features --target {{host_target}}
 
-# Cross-check all 25 workspace crates across all 7 target triples with warnings denied
+# Cross-check all 25 workspace crates across all 7 target triples (plus full Linux/macOS test targets) with warnings denied
 check-cross:
     bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo clippy --workspace --lib --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --target aarch64-apple-darwin --target aarch64-apple-ios-sim --target aarch64-apple-ios --target x86_64-pc-windows-msvc --target wasm32-unknown-unknown -- -D warnings
+    bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo clippy --workspace --lib --bins --tests --benches --examples --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --target aarch64-apple-darwin -- -D warnings
 
 # Build debug and release artifacts across supported host OS architectures
 build:
