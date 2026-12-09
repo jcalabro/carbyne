@@ -39,6 +39,8 @@ mod intrusive_list;
 mod ordered_table;
 #[forbid(unsafe_code)]
 mod prob;
+#[cfg(kani)]
+mod proofs;
 #[forbid(unsafe_code)]
 mod radix_tree;
 mod ring_buf;
