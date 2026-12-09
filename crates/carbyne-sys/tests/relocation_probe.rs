@@ -23,7 +23,7 @@ static TARGET_REF: &u8 = &TARGET;
 static NAMES: [&str; 3] = ["alpha", "beta", "gamma"];
 static OPS: [fn(u32) -> u32; 2] = [double, square];
 
-static mut SCRATCH: u8 = 0;
+static mut SCRATCH: u64 = 0;
 
 const fn double(x: u32) -> u32 {
     x.wrapping_mul(2)
@@ -35,20 +35,21 @@ const fn square(x: u32) -> u32 {
 
 const EFAULT: isize = -14;
 
-/// Asks the kernel to write one byte at `addr` (`getrandom`), which fails with `EFAULT`
-/// instead of crashing when the page is not writable.
-fn kernel_write_probe(addr: *mut u8) -> isize {
+/// Asks the kernel to store the 8-byte signal mask at `addr` (`rt_sigprocmask` with no new
+/// mask), which fails with `EFAULT` instead of crashing when the page is not writable.
+fn kernel_write_probe(addr: *mut u64) -> isize {
     let ret: isize;
 
     #[cfg(target_arch = "x86_64")]
-    // SAFETY: `getrandom(addr, 1, GRND_NONBLOCK)` only writes `addr` if it is writable.
+    // SAFETY: `rt_sigprocmask(SIG_BLOCK, NULL, addr, 8)` only writes `addr` if it is writable.
     unsafe {
         core::arch::asm!(
             "syscall",
-            inlateout("rax") 318isize => ret,
-            in("rdi") addr,
-            in("rsi") 1usize,
-            in("rdx") 1usize,
+            inlateout("rax") 14isize => ret,
+            in("rdi") 0usize,
+            in("rsi") 0usize,
+            in("rdx") addr,
+            in("r10") 8usize,
             lateout("rcx") _,
             lateout("r11") _,
             options(nostack),
@@ -56,14 +57,15 @@ fn kernel_write_probe(addr: *mut u8) -> isize {
     }
 
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: `getrandom(addr, 1, GRND_NONBLOCK)` only writes `addr` if it is writable.
+    // SAFETY: `rt_sigprocmask(SIG_BLOCK, NULL, addr, 8)` only writes `addr` if it is writable.
     unsafe {
         core::arch::asm!(
             "svc 0",
-            in("x8") 278usize,
-            inlateout("x0") addr => ret,
-            in("x1") 1usize,
-            in("x2") 1usize,
+            in("x8") 135usize,
+            inlateout("x0") 0isize => ret,
+            in("x1") 0usize,
+            in("x2") addr,
+            in("x3") 8usize,
             options(nostack),
         );
     }
@@ -115,14 +117,14 @@ fn run() -> Result<(), i32> {
 
     // Relocated pointer data must be read-only, while ordinary mutable statics stay writable.
     check(
-        kernel_write_probe((&raw const TARGET_REF).cast::<u8>().cast_mut()) == EFAULT,
+        kernel_write_probe((&raw const TARGET_REF).cast::<u64>().cast_mut()) == EFAULT,
         30,
     )?;
     check(
-        kernel_write_probe((&raw const OPS).cast::<u8>().cast_mut()) == EFAULT,
+        kernel_write_probe((&raw const OPS).cast::<u64>().cast_mut()) == EFAULT,
         31,
     )?;
-    check(kernel_write_probe(&raw mut SCRATCH) == 1, 32)?;
+    check(kernel_write_probe(&raw mut SCRATCH) == 0, 32)?;
 
     Ok(())
 }
@@ -133,7 +135,10 @@ fn main(args: ProcessArgs) -> i32 {
     }
 
     match run() {
-        Ok(()) => 0,
+        Ok(()) => {
+            let _ = carbyne_sys::write_stdout_all(b"relocation_probe ok\n");
+            0
+        }
         Err(code) => code,
     }
 }

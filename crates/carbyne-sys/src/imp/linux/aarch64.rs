@@ -214,34 +214,25 @@ global_asm!(
     "mov x29, #0",
     "mov x30, #0",
 
-    // Capture unmodified initial `sp` into `x0` before aligning `sp`.
-    "mov x0, sp",
+    // Keep the unmodified initial `sp` in callee-saved `x19` before aligning `sp`.
+    "mov x19, sp",
 
-    // Align `sp` down to a 16-byte boundary (`x0 & ~0xf`).
-    "and sp, x0, #-16",
-
-    // Keep the initial `sp` in callee-saved `x19` across the relocation call.
-    "mov x19, x0",
+    // Align `sp` down to a 16-byte boundary (`x19 & ~0xf`).
+    "and sp, x19, #-16",
 
     // A static-pie image has no loader, so apply its relocations before any Rust code
-    // runs: until then every stored pointer still holds its link-time value. Non-PIE
-    // images have no `_DYNAMIC`, so it resolves to 0 and the call returns at once.
-    // Relocating twice would corrupt every pointer, so a flag skips it on re-entry.
-    "adrp x9, .Lstart_relocated",
-    "ldrb w10, [x9, :lo12:.Lstart_relocated]",
-    "cbnz w10, .Lstart_enter",
+    // runs: until then every stored pointer still holds its link-time value. Relocating
+    // twice would corrupt those pointers, so a re-entered `_start` skips this.
+    "adrp x9, {image_ready}",
+    "ldrb w9, [x9, :lo12:{image_ready}]",
+    "cbnz w9, .Lstart_enter",
     "adrp x0, __ehdr_start",
     "add x0, x0, :lo12:__ehdr_start",
     "adrp x1, _end",
     "add x1, x1, :lo12:_end",
     "sub x1, x1, x0",
-    "adrp x2, _DYNAMIC",
-    "add x2, x2, :lo12:_DYNAMIC",
     "bl __carbyne_relocate",
     "cbnz x0, .Lstart_trap",
-    "adrp x9, .Lstart_relocated",
-    "mov w10, #1",
-    "strb w10, [x9, :lo12:.Lstart_relocated]",
 
     // Enter Rust startup code: `entry_trampoline(initial_sp: *const usize) -> !`.
     ".Lstart_enter:",
@@ -253,18 +244,15 @@ global_asm!(
     "udf #0",
     ".cfi_endproc",
     ".size _start, . - _start",
-    ".weak _DYNAMIC",
-    ".section .bss.__carbyne_relocated, \"aw\", @nobits",
-    ".Lstart_relocated:",
-    ".byte 0",
 
     // ------------------------------------------------------------------------
     // Self-relocation (`__carbyne_relocate`)
     // ------------------------------------------------------------------------
-    // x0 = image base, x1 = image length, x2 = `_DYNAMIC` (or null).
-    // Returns 0 on success. Every write is bounds-checked against the image, and
-    // anything a static-pie image should never contain is rejected with a nonzero code.
-    // Uses no stack and no memory outside the image, and calls nothing.
+    // `extern "C" fn(image: *mut u8, len: usize) -> usize`: applies the dynamic
+    // relocations of the ELF image mapped at `[image, image + len)` and returns 0, or
+    // returns a nonzero code for anything it cannot apply. An image without `PT_DYNAMIC`
+    // (non-PIE) has nothing to relocate. Reads only its own instructions and the image,
+    // and writes only the image.
     ".section .text.__carbyne_relocate, \"ax\", @progbits",
     ".globl __carbyne_relocate",
     ".type __carbyne_relocate, @function",
@@ -272,16 +260,67 @@ global_asm!(
     "__carbyne_relocate:",
     ".cfi_startproc",
     "hint #34",
-    "cbz x2, .Lreloc_ok",
 
-    // x3/x4 = RELA offset/size, x5/x6 = RELR offset/size. A missing table keeps
-    // offset `!0`, so a size without its table fails the bounds check below.
+    // Program headers: x3 = the `PT_LOAD` that maps the ELF header, x4 = `PT_DYNAMIC`.
+    "cmp x1, #64",
+    "b.lo .Lreloc_err_bounds",
+    "ldr x9, [x0, #32]",           // e_phoff
+    "ldrh w10, [x0, #56]",         // e_phnum
+    "mov w11, #56",
+    "mul x10, x10, x11",           // x10 = size of the headers
+    "cmp x9, x1",
+    "b.hi .Lreloc_err_bounds",
+    "sub x11, x1, x9",
+    "cmp x10, x11",
+    "b.hi .Lreloc_err_bounds",
+    "add x9, x9, x0",              // x9 = next header
+    "add x10, x10, x9",            // x10 = end of headers
+    "mov x3, #0",
+    "mov x4, #0",
+    ".Lreloc_phdr:",
+    "cmp x9, x10",
+    "b.hs .Lreloc_phdr_end",
+    "ldr w11, [x9]",               // p_type
+    "cmp w11, #3",                 // PT_INTERP: a dynamic loader already relocated the image
+    "b.eq .Lreloc_err_unsupported",
+    "cmp w11, #2",                 // PT_DYNAMIC
+    "csel x4, x9, x4, eq",
+    "cmp w11, #1",                 // PT_LOAD
+    "b.ne .Lreloc_phdr_next",
+    "ldr x11, [x9, #8]",           // p_offset
+    "cmp x11, #0",
+    "csel x3, x9, x3, eq",
+    ".Lreloc_phdr_next:",
+    "add x9, x9, #56",
+    "b .Lreloc_phdr",
+    ".Lreloc_phdr_end:",
+    "cbz x4, .Lreloc_ok",
+    "cbz x3, .Lreloc_err_bounds",
+
+    // The image is linked at that `PT_LOAD`'s `p_vaddr` (0 unless the linker was given
+    // an image base) and loaded at `image`. From here on:
+    //   x0  = load bias: link-time address + x0 = run-time address
+    //   x13 = link-time address + x13 = offset into the image
+    //   x12 = highest image offset the item being read or written fits at
+    "sub x12, x1, #16",
+    "ldr x2, [x4, #16]",           // x2 = next dynamic entry (`PT_DYNAMIC` p_vaddr)
+    "ldr x13, [x3, #16]",
+    "neg x13, x13",
+    "add x0, x0, x13",
+
+    // Dynamic table: x3/x4 = RELA address/size, x5/x6 = RELR address/size. A size
+    // without its table keeps address `!0`, which fails the bounds check below.
     "mov x3, #-1",
     "mov x4, #0",
     "mov x5, #-1",
     "mov x6, #0",
     ".Lreloc_dyn:",
-    "ldp x7, x8, [x2], #16",
+    "add x9, x2, x13",
+    "cmp x9, x12",
+    "b.hi .Lreloc_err_bounds",
+    "add x9, x0, x2",
+    "ldp x7, x8, [x9]",            // d_tag, d_val
+    "add x2, x2, #16",
     "cbz x7, .Lreloc_dyn_end",     // DT_NULL
     "cmp x7, #7",                  // DT_RELA
     "csel x3, x8, x3, eq",
@@ -301,51 +340,45 @@ global_asm!(
     "cmp x8, #8",
     "b.ne .Lreloc_err_ent",
     ".Lreloc_not_relrent:",
-    // Tags that need a dynamic loader: DT_NEEDED, DT_REL, DT_RELSZ, DT_TEXTREL, DT_JMPREL.
-    "cmp x7, #1",
-    "b.eq .Lreloc_err_tag",
+    // Relocation tables this routine does not apply: DT_REL, DT_JMPREL.
     "cmp x7, #17",
-    "b.eq .Lreloc_err_tag",
-    "cmp x7, #18",
-    "b.eq .Lreloc_err_tag",
-    "cmp x7, #22",
-    "b.eq .Lreloc_err_tag",
+    "b.eq .Lreloc_err_unsupported",
     "cmp x7, #23",
-    "b.eq .Lreloc_err_tag",
+    "b.eq .Lreloc_err_unsupported",
     "b .Lreloc_dyn",
     ".Lreloc_dyn_end:",
-    "cmp x1, #8",
-    "b.lo .Lreloc_err_bounds",
-    "sub x12, x1, #8",             // x12 = highest offset a pointer fits at
+    "add x12, x12, #8",            // x12 = highest image offset a pointer fits at
 
-    // RELA: `*(base + r_offset) = base + r_addend` for each 24-byte entry.
+    // RELA: `*(bias + r_offset) = bias + r_addend` for each 24-byte entry.
     "cbz x4, .Lreloc_relr",
+    "mov x9, #24",
+    "udiv x10, x4, x9",            // x10 = entry count
+    "msub x11, x10, x9, x4",       // x11 = remainder
+    "cbnz x11, .Lreloc_err_ent",
     "cmp x4, x1",
     "b.hi .Lreloc_err_bounds",
     "sub x9, x1, x4",
-    "cmp x3, x9",
+    "add x11, x3, x13",
+    "cmp x11, x9",
     "b.hi .Lreloc_err_bounds",
-    "mov x9, #24",
-    "udiv x10, x4, x9",            // x10 = entry count
-    "msub x11, x10, x9, x4",
-    "cbnz x11, .Lreloc_err_ent",
     "add x3, x3, x0",              // x3 = next entry
-    "mov x13, #1027",              // r_info: symbol 0, R_AARCH64_RELATIVE
+    "mov x14, #1027",              // r_info: symbol 0, R_AARCH64_RELATIVE
     ".Lreloc_rela:",
-    "ldp x7, x8, [x3]",
-    "ldr x9, [x3, #16]",
-    "add x3, x3, #24",
-    "cmp x8, x13",
+    "ldp x7, x8, [x3]",            // r_offset, r_info
+    "cmp x8, x14",
     "b.ne .Lreloc_err_type",
-    "cmp x7, x12",
+    "add x9, x7, x13",
+    "cmp x9, x12",
     "b.hi .Lreloc_err_target",
+    "ldr x9, [x3, #16]",           // r_addend
     "add x9, x9, x0",
     "str x9, [x0, x7]",
+    "add x3, x3, #24",
     "subs x10, x10, #1",
     "b.ne .Lreloc_rela",
 
-    // RELR: an even entry is an offset to relocate; an odd entry is a bitmap of the
-    // 63 words after the last one. Each relocated word gets `base` added in place.
+    // RELR: an even entry is the address of a word to relocate; an odd entry is a
+    // bitmap of the 63 words after the last one. Each such word gets the bias added.
     ".Lreloc_relr:",
     "cbz x6, .Lreloc_ok",
     "tst x6, #7",
@@ -353,17 +386,21 @@ global_asm!(
     "cmp x6, x1",
     "b.hi .Lreloc_err_bounds",
     "sub x9, x1, x6",
-    "cmp x5, x9",
+    "add x10, x5, x13",
+    "cmp x10, x9",
     "b.hi .Lreloc_err_bounds",
     "add x5, x5, x0",              // x5 = next entry
     "add x6, x6, x5",              // x6 = end of entries
-    "mov x10, #0",                 // x10 = offset the next bitmap covers
+    // x10 = address the next bitmap starts at: past the image until an address entry sets it.
+    "add x10, x12, #1",
+    "sub x10, x10, x13",
     ".Lreloc_relr_next:",
     "cmp x5, x6",
     "b.hs .Lreloc_ok",
     "ldr x7, [x5], #8",
     "tbnz x7, #0, .Lreloc_relr_bitmap",
-    "cmp x7, x12",
+    "add x9, x7, x13",
+    "cmp x9, x12",
     "b.hi .Lreloc_err_target",
     "ldr x8, [x0, x7]",
     "add x8, x8, x0",
@@ -371,11 +408,12 @@ global_asm!(
     "add x10, x7, #8",
     "b .Lreloc_relr_next",
     ".Lreloc_relr_bitmap:",
-    "mov x11, x10",
+    "mov x11, x10",                // x11 = address of the word for the lowest bit
     "lsr x7, x7, #1",
     ".Lreloc_relr_bit:",
     "tbz x7, #0, .Lreloc_relr_skip",
-    "cmp x11, x12",
+    "add x9, x11, x13",
+    "cmp x9, x12",
     "b.hi .Lreloc_err_target",
     "ldr x8, [x0, x11]",
     "add x8, x8, x0",
@@ -386,21 +424,27 @@ global_asm!(
     "cbnz x7, .Lreloc_relr_bit",
     "add x10, x10, #504",
     "b .Lreloc_relr_next",
+
     ".Lreloc_ok:",
     "mov x0, #0",
     "ret",
-    ".Lreloc_err_tag:",
+    // Needs a dynamic loader, or has a relocation table this routine does not apply.
+    ".Lreloc_err_unsupported:",
     "mov x0, #1",
     "ret",
+    // A relocation table's size or entry size is not what this routine expects.
     ".Lreloc_err_ent:",
     "mov x0, #2",
     "ret",
+    // Headers, the dynamic table, or a relocation table lie outside the image.
     ".Lreloc_err_bounds:",
     "mov x0, #3",
     "ret",
+    // A RELA entry is not `R_AARCH64_RELATIVE`.
     ".Lreloc_err_type:",
     "mov x0, #4",
     "ret",
+    // A relocation targets memory outside the image.
     ".Lreloc_err_target:",
     "mov x0, #5",
     "ret",
@@ -411,6 +455,7 @@ global_asm!(
     ".section .note.GNU-stack, \"\", @progbits",
     ".previous",
     entry = sym super::entry_trampoline,
+    image_ready = sym super::IMAGE_READY,
 );
 
 /// Raises an immediate architectural undefined-instruction trap (`SIGILL`).

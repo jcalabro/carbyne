@@ -47,6 +47,10 @@ harness = false
 name = "darwin_abi_probe"
 
 [[test]]
+name = "relocation_model"
+harness = false
+
+[[test]]
 name = "relocation_probe"
 harness = false
 

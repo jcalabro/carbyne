@@ -104,11 +104,12 @@ X86_START_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"endbr64"),
     re.compile(r"xor.*ebp, ebp"),
     re.compile(r"cld"),
-    re.compile(r"mov.*rdi, rsp"),
+    re.compile(r"mov.*rbx, rsp"),
     re.compile(r"and.*rsp, -0x10"),
-    # Self-relocation call: image length in `rsi`, `_DYNAMIC` in `rdx` (release is stripped).
+    # Self-relocation call: image length in `rsi`, then a nonzero result traps.
     re.compile(r"sub.*rsi, rdi"),
-    re.compile(r"lea.*rdx, \[rip"),
+    re.compile(r"test.*eax, eax"),
+    re.compile(r"mov.*rdi, rbx"),
     re.compile(r"ud2"),
 )
 
@@ -116,15 +117,17 @@ ARM64_START_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"bti.*c"),
     re.compile(r"mov.*x29, #0x0"),
     re.compile(r"mov.*x30, #0x0"),
-    re.compile(r"mov.*x0, sp"),
-    re.compile(r"and.*sp, x0, #0xfffffffffffffff0"),
+    re.compile(r"mov.*x19, sp"),
+    re.compile(r"and.*sp, x19, #0xfffffffffffffff0"),
     # Self-relocation call: image length in `x1`, then a nonzero result traps.
     re.compile(r"sub.*x1, x1, x0"),
     re.compile(r"cbnz.*x0"),
+    re.compile(r"mov.*x0, x19"),
     re.compile(r"udf.*#0x0"),
 )
 
-START_WINDOW_BYTES: Final[int] = 128
+# `_start` is 59 bytes on x86_64 and 72 on aarch64.
+START_WINDOW_BYTES: Final[int] = 72
 
 
 class Mode(Enum):
@@ -285,7 +288,7 @@ def _verify_readobj_invariants(tools: LlvmTools, binary: Path, arch: Arch, mode:
     ok_abi = f"OS: Linux, ABI: {arch.expected_linux_abi}" in output
     loader_tags = sorted(dyn.tags & LOADER_DYN_TAGS)
 
-    # A static-pie image carries only a `_DYNAMIC` table of relative relocations for `_start`;
+    # A static-pie image carries only a dynamic table of relative relocations for `_start`;
     # a non-PIE image carries none at all.
     if mode is Mode.PIE:
         ok_dyn = scan.has_dyn and "PIE" in dyn.flags_1.split() and not loader_tags

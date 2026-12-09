@@ -106,14 +106,19 @@ unsafe extern "Rust" {
 #[cfg(all(not(test), not(miri), not(feature = "hosted")))]
 #[allow(unsafe_code)]
 extern "C" fn entry_trampoline(initial_sp: *const usize) -> ! {
+    use core::sync::atomic::Ordering;
+
     // SAFETY: `initial_sp` is the unmodified stack pointer handed to `_start` by
     // the kernel ELF loader and remains valid for the entire lifetime of the process.
     let args = unsafe { crate::ProcessArgs::from_raw_stack(initial_sp) };
-    CACHED_PAGE_SIZE.store(args.page_size(), core::sync::atomic::Ordering::Relaxed);
+    CACHED_PAGE_SIZE.store(args.page_size(), Ordering::Relaxed);
+
+    if !IMAGE_READY.load(Ordering::Relaxed) {
+        protect_relro(args.page_size());
+        IMAGE_READY.store(true, Ordering::Relaxed);
+    }
 
     let start = args.start_info();
-    protect_relro(start);
-
     let hwcap = start.aux_value(crate::args::AuxKey::HWCAP).unwrap_or(0);
     let hwcap2 = start.aux_value(crate::args::AuxKey::HWCAP2).unwrap_or(0);
     crate::mem::init_auxv_hwcaps(hwcap, hwcap2);
@@ -126,19 +131,38 @@ extern "C" fn entry_trampoline(initial_sp: *const usize) -> ! {
     exit_group(code)
 }
 
+/// Set once this image is relocated and its `PT_GNU_RELRO` segment is read-only. `_start`
+/// reads it, so code that jumps back into `_start` repeats neither step.
+#[cfg(all(not(test), not(miri), not(feature = "hosted")))]
+static IMAGE_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Makes the image's `PT_GNU_RELRO` segment (vtables, function-pointer tables, `.got`)
 /// read-only now that `_start` has relocated it, the step a dynamic loader would take.
-/// Traps rather than run with that segment writable. Runs once per image: a forked child
-/// that re-enters `_start` already inherited the read-only mapping.
+/// Traps rather than run with that segment writable.
 #[cfg(all(not(test), not(miri), not(feature = "hosted")))]
 #[allow(unsafe_code)]
-fn protect_relro(start: crate::StartInfo) {
-    use core::sync::atomic::{AtomicBool, Ordering};
-
-    const PT_PHDR: u32 = 6;
+fn protect_relro(page_size: usize) {
+    const PT_LOAD: u32 = 1;
     const PT_GNU_RELRO: u32 = 0x6474_e552;
 
-    static SEALED: AtomicBool = AtomicBool::new(false);
+    #[repr(C)]
+    #[allow(clippy::struct_field_names, dead_code)]
+    struct Elf64Ehdr {
+        e_ident: [u8; 16],
+        e_type: u16,
+        e_machine: u16,
+        e_version: u32,
+        e_entry: usize,
+        e_phoff: usize,
+        e_shoff: usize,
+        e_flags: u32,
+        e_ehsize: u16,
+        e_phentsize: u16,
+        e_phnum: u16,
+        e_shentsize: u16,
+        e_shnum: u16,
+        e_shstrndx: u16,
+    }
 
     #[repr(C)]
     #[allow(clippy::struct_field_names, dead_code)]
@@ -153,35 +177,29 @@ fn protect_relro(start: crate::StartInfo) {
         p_align: usize,
     }
 
-    if SEALED.load(Ordering::Relaxed) {
-        return;
+    unsafe extern "C" {
+        // The linker places the ELF header at the first byte of the image.
+        static __ehdr_start: Elf64Ehdr;
     }
 
-    let aux = (
-        start.aux_ptr(crate::args::AuxKey::PHDR),
-        start.aux_value(crate::args::AuxKey::PHNUM),
-        start.aux_value(crate::args::AuxKey::PHENT),
-        start.aux_value(crate::args::AuxKey::PAGESZ),
-    );
-    let (Some(phdrs), Some(phnum), Some(phent), Some(page)) = aux else {
-        arch::trap()
-    };
-    // Alignment is checked on the next line before the table is read.
-    #[allow(clippy::cast_ptr_alignment)]
-    let phdrs = phdrs.cast::<Elf64Phdr>();
-    if phent != size_of::<Elf64Phdr>() || !phdrs.is_aligned() || !page.is_power_of_two() {
+    let ehdr = &raw const __ehdr_start;
+    // SAFETY: The kernel mapped the ELF header with the image, and nothing writes to it.
+    let header = unsafe { ehdr.read() };
+
+    let phdrs = ehdr.wrapping_byte_add(header.e_phoff).cast::<Elf64Phdr>();
+    if !phdrs.is_aligned() {
         arch::trap();
     }
 
-    // SAFETY: The kernel maps `AT_PHNUM` aligned program headers of `AT_PHENT` bytes at
-    // `AT_PHDR` as part of this image, which stays mapped and unmodified for the whole process.
-    let table = unsafe { core::slice::from_raw_parts(phdrs, phnum) };
+    // SAFETY: `__carbyne_relocate` checked that the `e_phnum` program headers at `e_phoff`
+    // lie inside the image, which stays mapped for the whole process. Nothing writes to them.
+    let table = unsafe { core::slice::from_raw_parts(phdrs, usize::from(header.e_phnum)) };
 
-    let mut phdr_vaddr = None;
+    let mut image_vaddr = None;
     let mut relro = None;
     for ph in table {
         match ph.p_type {
-            PT_PHDR => phdr_vaddr = Some(ph.p_vaddr),
+            PT_LOAD if ph.p_offset == 0 => image_vaddr = Some(ph.p_vaddr),
             PT_GNU_RELRO => relro = Some((ph.p_vaddr, ph.p_memsz)),
             _ => {}
         }
@@ -190,20 +208,20 @@ fn protect_relro(start: crate::StartInfo) {
     let Some((relro_vaddr, relro_len)) = relro else {
         return;
     };
-    let Some(phdr_vaddr) = phdr_vaddr else {
+    let Some(image_vaddr) = image_vaddr else {
         arch::trap()
     };
 
-    // Load bias is 0 for non-PIE images and the random load address for static-pie ones.
-    // Like glibc, round both ends down so pages shared with `.data` stay writable.
-    let bias = phdrs.addr().wrapping_sub(phdr_vaddr);
-    let start = bias.wrapping_add(relro_vaddr) & !(page - 1);
-    let end = bias.wrapping_add(relro_vaddr).wrapping_add(relro_len) & !(page - 1);
+    // The load bias is 0 for non-PIE images and the random load address for static-pie ones.
+    // Like glibc, round both ends down so a page shared with `.data` stays writable.
+    let bias = ehdr.addr().wrapping_sub(image_vaddr);
+    let start = bias.wrapping_add(relro_vaddr) & !(page_size - 1);
+    let end = bias.wrapping_add(relro_vaddr).wrapping_add(relro_len) & !(page_size - 1);
     if end <= start {
         return;
     }
 
-    let Some(ptr) = NonNull::new(phdrs.cast::<u8>().cast_mut().with_addr(start)) else {
+    let Some(ptr) = NonNull::new(ehdr.cast::<u8>().cast_mut().with_addr(start)) else {
         arch::trap()
     };
     // SAFETY: `[start, end)` is page-aligned and lies inside this image's own `PT_GNU_RELRO`
@@ -211,8 +229,6 @@ fn protect_relro(start: crate::StartInfo) {
     if unsafe { mprotect_region(ptr, end - start, PROT_READ) }.is_err() {
         arch::trap();
     }
-
-    SEALED.store(true, Ordering::Relaxed);
 }
 
 /// Miri entrypoint helper invoked by `carbyne::entry!`'s `miri_start`.

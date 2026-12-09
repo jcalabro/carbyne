@@ -109,6 +109,8 @@ CPU_FLAGS="$(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2- || true)"
 echo "GUEST_INFO kernel=$UNAME_R cpu=$CPU_MODEL"
 
 /opt/carbyne/minimal_entry
+[ "$(/opt/carbyne/relocation_probe)" = "relocation_probe ok" ]
+[ "$(/opt/carbyne/relocation_model)" = "relocation_model ok" ]
 [ "$(/opt/carbyne/startup_and_mem)" = "startup_and_mem ok" ]
 [ "$(/opt/carbyne/cpu_and_invariant_suite)" = "cpu_and_invariant_suite ok" ]
 [ "$(/opt/carbyne/alloc_suite)" = "alloc_suite ok" ]
@@ -238,6 +240,8 @@ if [[ -w /proc/sys/debug/exception-trace ]]; then
     echo 0 > /proc/sys/debug/exception-trace
 fi
 echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
+[[ "$(/opt/carbyne/relocation_probe)" == "relocation_probe ok" ]]
+[[ "$(/opt/carbyne/relocation_model)" == "relocation_model ok" ]]
 [[ "$(/opt/carbyne/startup_and_mem)" == "startup_and_mem ok" ]]
 [[ "$(/opt/carbyne/cpu_and_invariant_suite)" == "cpu_and_invariant_suite ok" ]]
 [[ "$(/opt/carbyne/alloc_suite)" == "alloc_suite ok" ]]
@@ -310,6 +314,8 @@ if [ -w /proc/sys/debug/exception-trace ]; then
 fi
 echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 /opt/carbyne/minimal_entry
+[ "$(/opt/carbyne/relocation_probe)" = "relocation_probe ok" ]
+[ "$(/opt/carbyne/relocation_model)" = "relocation_model ok" ]
 [ "$(/opt/carbyne/startup_and_mem)" = "startup_and_mem ok" ]
 [ "$(/opt/carbyne/cpu_and_invariant_suite)" = "cpu_and_invariant_suite ok" ]
 [ "$(/opt/carbyne/alloc_suite)" = "alloc_suite ok" ]
@@ -908,6 +914,8 @@ def _build_musl_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) -
     for suite in (
         "kernel_edge_runner",
         "minimal_entry",
+        "relocation_probe",
+        "relocation_model",
         "startup_and_mem",
         "cpu_and_invariant_suite",
         "alloc_suite",
@@ -1021,6 +1029,8 @@ def _build_gnu_x86_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path) ->
 
     for suite in (
         "kernel_edge_runner",
+        "relocation_probe",
+        "relocation_model",
         "startup_and_mem",
         "cpu_and_invariant_suite",
         "alloc_suite",
@@ -1099,6 +1109,8 @@ def _build_musl_arm64_initrd(qenv: QemuEnv, bins: BuiltBinaries, work_dir: Path)
     for suite in (
         "kernel_edge_runner",
         "minimal_entry",
+        "relocation_probe",
+        "relocation_model",
         "startup_and_mem",
         "cpu_and_invariant_suite",
         "alloc_suite",
@@ -1368,6 +1380,8 @@ def _run_user_arm64_check(
                 f"{name} ok",
             )
             for name in (
+                "relocation_probe",
+                "relocation_model",
                 "startup_and_mem",
                 "cpu_and_invariant_suite",
                 "alloc_suite",
