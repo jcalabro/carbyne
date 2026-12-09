@@ -163,6 +163,10 @@
               kani
               kaniToolchain
               pkgs.just
+              # For `just kani-mutants`.
+              python
+              pkgs.uv
+              pkgs.cargo-mutants
             ];
           } // pythonEnv);
 

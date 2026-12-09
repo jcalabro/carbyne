@@ -504,7 +504,8 @@
       <p>
         The first 12 harnesses found nothing, which was suspicious. We measured them by
         applying 120 random <code>cargo-mutants</code> mutations to the five target files and
-        running that file's proofs against each.
+        running that file's proofs against each. <code>just kani-mutants</code> repeats
+        this. It takes 20 to 35 minutes, so it is not in <code>just ci</code>.
       </p>
       <div class="table-wrap">
         <table>
