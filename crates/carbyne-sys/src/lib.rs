@@ -187,7 +187,8 @@ macro_rules! entry {
     };
 }
 
-#[cfg(all(not(test), not(feature = "hosted")))]
+// Kani links its own `std`, which already defines a panic handler.
+#[cfg(all(not(test), not(kani), not(feature = "hosted")))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     let _ = os::start::write_stderr_all(b"panic\n");

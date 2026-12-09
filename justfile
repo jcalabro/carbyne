@@ -10,6 +10,10 @@ check_targets := if os() == "macos" {
 } else {
     "--target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu"
 }
+kani_crates := "-p carbyne-alloc"
+# `--ignore-global-asm` skips the `global_asm!` startup code in carbyne-sys, which Kani cannot
+# translate and no harness reaches. It and `--harness-timeout` are unstable Kani flags.
+kani_flags := "-Z unstable-options --ignore-global-asm --harness-timeout 60s --jobs --output-format terse"
 
 # List available recipes
 default:
@@ -220,6 +224,10 @@ miri:
 # Fast workspace Miri pass (Stacked Borrows only across all crates, ~15-25s)
 miri-fast:
     bash ./scripts/with-nix-env.sh miri cargo-miri uv run --no-project --script ./scripts/run_miri.py --sb-only
+
+# Model-check the Kani harnesses (every input up to a small bound), for all crates that have them or just one
+kani crate="":
+    bash ./scripts/with-nix-env.sh kani cargo-kani cargo kani {{ if crate == "" { kani_crates } else { "-p " + crate } }} {{kani_flags}}
 
 # Run full release performance benchmarks across the workspace
 bench:
