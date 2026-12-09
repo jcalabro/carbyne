@@ -298,10 +298,12 @@ impl ResolverConfig {
         Self::from_resolv(resolv)
     }
 
-    /// Explicit opt-in to OS system DNS resolution (may perform OS-internal heap allocation on Darwin).
+    /// Explicit opt-in to OS system DNS resolution (`DNSServiceGetAddrInfo` on Darwin;
+    /// `/etc/resolv.conf` + `/etc/hosts` on Linux).
     #[must_use]
     pub fn system() -> Self {
-        let mut cfg = Self::from_resolv(ResolvConfig::new());
+        let resolv = crate::platform::linux_sys_dns::load_system_resolv_config();
+        let mut cfg = Self::from_resolv(resolv);
         cfg.mode = ResolverMode::System;
         cfg
     }
@@ -548,10 +550,6 @@ impl<'a> DnsResolver<'a> {
             return Err(DnsError::NoRecords);
         }
 
-        if self.cfg.mode == ResolverMode::System {
-            return Err(DnsError::Io(OsError::unsupported()));
-        }
-
         // 2. `/etc/hosts` short-circuit (zero network I/O).
         if !self.hosts_bytes.is_empty() {
             let mut tmp: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
@@ -572,6 +570,36 @@ impl<'a> DnsResolver<'a> {
             if added > 0 {
                 self.stats.borrow_mut().hosts_hits.inc();
                 return Ok(added);
+            }
+        }
+
+        if self.cfg.mode == ResolverMode::System {
+            if crate::platform::HAS_ASYNC_SYSTEM_DNS {
+                return self.resolve_system_async(io, hostname, qtype, out).await;
+            }
+            if crate::platform::HAS_LINUX_SYSTEM_DNS {
+                if self.hosts_bytes.is_empty() {
+                    let mut tmp: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
+                    let _ = crate::platform::linux_sys_dns::lookup_system_hosts(hostname, &mut tmp);
+                    let mut added = 0usize;
+                    for &ip in tmp.as_slice() {
+                        let matches = matches!(
+                            (ip, qtype),
+                            (IpAddr::V4(_), DnsRecordType::A)
+                                | (IpAddr::V6(_), DnsRecordType::Aaaa)
+                        );
+                        if matches && !out.as_slice().contains(&ip) && out.try_push(ip).is_ok() {
+                            added += 1;
+                        }
+                    }
+
+                    if added > 0 {
+                        self.stats.borrow_mut().hosts_hits.inc();
+                        return Ok(added);
+                    }
+                }
+            } else {
+                return Err(DnsError::Io(OsError::unsupported()));
             }
         }
 
@@ -602,6 +630,95 @@ impl<'a> DnsResolver<'a> {
         }
 
         Err(last_err)
+    }
+
+    async fn resolve_system_async<F: DnsSocketFactory + ?Sized>(
+        &self,
+        io: &DnsIo<'_, '_, F>,
+        hostname: &str,
+        qtype: DnsRecordType,
+        out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
+    ) -> Result<usize, DnsError> {
+        {
+            let name = DnsName::parse(hostname).map_err(DnsError::InvalidName)?;
+            if !name.is_query_domain() {
+                return Err(DnsError::InvalidName(DnsWireError::InvalidNameChar));
+            }
+
+            let now = io.ctx.now();
+            if let Some(hit) = self.cache.borrow_mut().lookup_into(&name, qtype, now, out) {
+                return match hit {
+                    DnsCacheHit::Addresses(added) => {
+                        self.stats.borrow_mut().cache_hits.inc();
+                        Ok(added)
+                    }
+                    DnsCacheHit::NxDomain => {
+                        self.stats.borrow_mut().cache_neg_hits.inc();
+                        Err(DnsError::NxDomain)
+                    }
+                    DnsCacheHit::NoData => {
+                        self.stats.borrow_mut().cache_neg_hits.inc();
+                        Err(DnsError::NoRecords)
+                    }
+                };
+            }
+        }
+
+        self.stats.borrow_mut().cache_misses.inc();
+
+        let start_len = out.len();
+        let res = crate::platform::sys_dns::resolve_system_record(
+            io.ctx,
+            hostname,
+            qtype,
+            self.cfg.per_attempt_timeout,
+            out,
+        )
+        .await;
+
+        self.record_system_dns_outcome(hostname, qtype, io.ctx.now(), start_len, out, res)
+    }
+
+    #[inline(never)]
+    fn record_system_dns_outcome(
+        &self,
+        hostname: &str,
+        qtype: DnsRecordType,
+        done_now: carbyne_time::Instant,
+        start_len: usize,
+        out: &InlineVec<IpAddr, MAX_CACHED_IPS>,
+        res: Result<(usize, u32), DnsError>,
+    ) -> Result<usize, DnsError> {
+        let Ok(name) = DnsName::parse(hostname) else {
+            return res.map(|(added, _)| added);
+        };
+        match res {
+            Ok((added, ttl)) => {
+                let mut ips: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
+                if let Some(slice) = out.as_slice().get(start_len..) {
+                    for &ip in slice {
+                        let _ = ips.try_push(ip);
+                    }
+                }
+                if !ips.is_empty() {
+                    self.cache.borrow_mut().put(
+                        &name,
+                        qtype,
+                        CachedOutcome::Addresses(ips),
+                        ttl,
+                        done_now,
+                    );
+                }
+                Ok(added)
+            }
+            Err(DnsError::NoRecords) => {
+                self.cache
+                    .borrow_mut()
+                    .put(&name, qtype, CachedOutcome::NoData, 30, done_now);
+                Err(DnsError::NoRecords)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn search_candidate_count(&self, hostname: &str) -> Result<usize, DnsError> {

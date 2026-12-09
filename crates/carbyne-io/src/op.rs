@@ -104,6 +104,28 @@ impl BitAnd for Interest {
     }
 }
 
+/// Safe function-pointer wrapper for blocking worker-pool offload ([`OpDescriptor::Offload`]).
+///
+/// Returns a non-negative status code (`0..=i32::MAX as u32`) delivered directly as the completion
+/// result value.
+#[derive(Clone, Copy)]
+pub struct BlockingWorkFn(pub fn(&[u8]) -> u32);
+
+impl fmt::Debug for BlockingWorkFn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BlockingWorkFn(..)")
+    }
+}
+
+impl PartialEq for BlockingWorkFn {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        core::ptr::fn_addr_eq(self.0, other.0)
+    }
+}
+
+impl Eq for BlockingWorkFn {}
+
 /// Compact operation opcode tag stored in [`InFlightTable`](super::InFlightTable) and debug metadata.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -132,6 +154,8 @@ pub enum OpCode {
     Shutdown = 21,
     AsyncCancel = 22,
     PollAdd = 23,
+    WaitPid = 24,
+    Offload = 25,
 }
 
 /// OS-neutral completion operation descriptor staged into [`InFlightTable`](super::InFlightTable).
@@ -276,6 +300,13 @@ pub enum OpDescriptor {
         handle: RawIoHandle,
         interest: Interest,
     },
+
+    /// Awaits process exit notification for OS process `pid` (Darwin `EVFILT_PROC`).
+    WaitPid { pid: u32 },
+
+    /// Offloads a blocking evaluation function operating on `WriteBuf[..len]` onto the reactor's
+    /// worker pool with `Zombie` buffer retention across cancellation.
+    Offload { func: BlockingWorkFn, len: u32 },
 }
 
 impl OpDescriptor {
@@ -313,6 +344,8 @@ impl OpDescriptor {
             Self::Shutdown { .. } => OpCode::Shutdown,
             Self::AsyncCancel { .. } => OpCode::AsyncCancel,
             Self::PollAdd { .. } => OpCode::PollAdd,
+            Self::WaitPid { .. } => OpCode::WaitPid,
+            Self::Offload { .. } => OpCode::Offload,
         }
     }
 
@@ -347,7 +380,8 @@ impl OpDescriptor {
     #[inline]
     pub fn primary_handle_debug_id(&self) -> i32 {
         match *self {
-            Self::Nop | Self::AsyncCancel { .. } => -1,
+            Self::Nop | Self::AsyncCancel { .. } | Self::Offload { .. } => -1,
+            Self::WaitPid { pid } => pid.cast_signed(),
             Self::ReadAt { handle, .. }
             | Self::WriteAt { handle, .. }
             | Self::Fsync { handle, .. }
@@ -403,6 +437,18 @@ impl Submission {
     #[inline]
     pub const fn poll_add(handle: RawIoHandle, interest: Interest) -> Self {
         Self::new(OpDescriptor::PollAdd { handle, interest })
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn wait_pid(pid: u32) -> Self {
+        Self::new(OpDescriptor::WaitPid { pid })
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn offload(func: BlockingWorkFn, len: u32) -> Self {
+        Self::new(OpDescriptor::Offload { func, len })
     }
 
     /// Constructs a validated file read submission, checking direct-I/O alignment synchronously.

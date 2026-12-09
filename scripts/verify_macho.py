@@ -39,11 +39,41 @@ from _lib import (
 
 DARWIN_TARGET: Final[str] = "aarch64-apple-darwin"
 ALLOWED_SYSTEM_DYLIB: Final[str] = "/usr/lib/libSystem.B.dylib"
+SECURITY_FRAMEWORK_DYLIB: Final[str] = (
+    "/System/Library/Frameworks/Security.framework/Versions/A/Security"
+)
+COREFOUNDATION_FRAMEWORK_DYLIB: Final[str] = (
+    "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+)
 SECURITY_DYLIBS: Final[frozenset[str]] = frozenset(
     {
         ALLOWED_SYSTEM_DYLIB,
-        "/System/Library/Frameworks/Security.framework/Versions/A/Security",
-        "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+        SECURITY_FRAMEWORK_DYLIB,
+        COREFOUNDATION_FRAMEWORK_DYLIB,
+    }
+)
+# Workspace binaries that explicitly opt into `TrustPolicy::System`. Every other binary must
+# dead-strip Security.framework and CoreFoundation.framework completely (E33).
+SYSTEM_TRUST_BINARIES: Final[frozenset[str]] = frozenset(
+    {
+        "tls_os_suite",
+        "tls_interop",
+        "http_interop",
+    }
+)
+ALLOWED_SECURITY_SYMBOLS: Final[frozenset[str]] = frozenset(
+    {
+        "_CFArrayCreate",
+        "_CFDataCreate",
+        "_CFDateCreate",
+        "_CFRelease",
+        "_CFStringCreateWithBytes",
+        "_SecCertificateCreateWithData",
+        "_SecPolicyCreateSSL",
+        "_SecTrustCreateWithCertificates",
+        "_SecTrustEvaluateWithError",
+        "_SecTrustSetVerifyDate",
+        "_kCFTypeArrayCallBacks",
     }
 )
 
@@ -60,6 +90,22 @@ ALLOWED_PUBLIC_SYMBOLS: Final[frozenset[str]] = frozenset(
         "_getppid",
         "_kill",
         "_waitpid",
+        "_posix_spawn",
+        "_posix_spawn_file_actions_init",
+        "_posix_spawn_file_actions_destroy",
+        "_posix_spawn_file_actions_adddup2",
+        "_posix_spawn_file_actions_addinherit_np",
+        "_posix_spawn_file_actions_addfchdir_np",
+        "_posix_spawnattr_init",
+        "_posix_spawnattr_destroy",
+        "_posix_spawnattr_setflags",
+        "_posix_spawnattr_setsigmask",
+        "_posix_spawnattr_setsigdefault",
+        "_sigaction",
+        "_DNSServiceGetAddrInfo",
+        "_DNSServiceRefSockFD",
+        "_DNSServiceProcessResult",
+        "_DNSServiceRefDeallocate",
         "_confstr",
         "_sysctlbyname",
         "_getrusage",
@@ -263,7 +309,12 @@ def _parse_macho_headers(out: str) -> MachoHeaderScan:
     )
 
 
-def _verify_headers(tools: MachoTools, binary: Path, spec: AuditSpec) -> None:
+def _is_system_trust_binary(binary: Path) -> bool:
+    stem = binary.name
+    return any(stem == name or stem.startswith(f"{name}-") for name in SYSTEM_TRUST_BINARIES)
+
+
+def _verify_headers(tools: MachoTools, binary: Path, spec: AuditSpec) -> tuple[str, ...]:
     out = run_cmd([str(tools.objdump), "--macho", "--private-headers", str(binary)]).stdout
     if "ARM64" not in out:
         raise ScriptError(f"{binary}: Mach-O header is not ARM64")
@@ -292,14 +343,20 @@ def _verify_headers(tools: MachoTools, binary: Path, spec: AuditSpec) -> None:
         raise ScriptError(f"{binary}: forbidden LC_LOAD_DYLIB entries: {unexpected}")
     if not scan.has_code_sig:
         raise ScriptError(f"{binary}: missing LC_CODE_SIGNATURE load command")
+    return scan.dylibs
 
 
-def _verify_imports(tools: MachoTools, binary: Path) -> None:
+def _verify_imports(tools: MachoTools, binary: Path, *, allow_security: bool) -> None:
+    allowed_syms = (
+        ALLOWED_PUBLIC_SYMBOLS | ALLOWED_SECURITY_SYMBOLS
+        if allow_security
+        else ALLOWED_PUBLIC_SYMBOLS
+    )
     out = run_cmd([str(tools.nm), "-u", str(binary)]).stdout
     bad_syms = [
         raw.strip().split()[-1]
         for raw in out.splitlines()
-        if raw.strip() and raw.strip().split()[-1] not in ALLOWED_PUBLIC_SYMBOLS
+        if raw.strip() and raw.strip().split()[-1] not in allowed_syms
     ]
     if bad_syms:
         raise ScriptError(
@@ -374,12 +431,52 @@ def _verify_codesign(tools: MachoTools, binary: Path) -> None:
     run_cmd([str(tools.codesign), "-v", "--strict", str(binary)])
 
 
-def audit_binary(tools: MachoTools, binary: Path, spec: AuditSpec) -> str:
-    _verify_headers(tools, binary, spec)
-    _verify_imports(tools, binary)
+def audit_binary(tools: MachoTools, binary: Path, spec: AuditSpec) -> tuple[str, tuple[str, ...]]:
+    dylibs = _verify_headers(tools, binary, spec)
+    _verify_imports(tools, binary, allow_security=spec.allow_security)
     _verify_disassembly(tools, binary, is_ios=spec.is_ios)
     _verify_codesign(tools, binary)
-    return binary.name
+    return binary.name, dylibs
+
+
+def _run_workspace_audit(
+    tools: MachoTools, binaries: list[Path], *, platform_name: str, minos: str, allow_security: bool
+) -> tuple[int, int]:
+    is_ios = platform_name in ("ios", "iossimulator")
+    libsystem_only_count = 0
+    system_trust_count = 0
+
+    def spec_for(binary: Path) -> AuditSpec:
+        return AuditSpec(
+            expected_platform=platform_name,
+            expected_minos=minos,
+            allow_security=allow_security or _is_system_trust_binary(binary),
+            is_ios=is_ios,
+        )
+
+    with ThreadPoolExecutor(max_workers=cpu_workers()) as pool:
+        futures = [(b, pool.submit(audit_binary, tools, b, spec_for(b))) for b in binaries]
+        for binary, fut in futures:
+            _, dylibs = fut.result()
+            if _is_system_trust_binary(binary):
+                if (
+                    SECURITY_FRAMEWORK_DYLIB not in dylibs
+                    or COREFOUNDATION_FRAMEWORK_DYLIB not in dylibs
+                ):
+                    raise ScriptError(
+                        f"{binary}: expected Security+CoreFoundation frameworks for "
+                        f"TrustPolicy::System binary, found {dylibs}"
+                    )
+                system_trust_count += 1
+            else:
+                libsystem_only_count += 1
+
+    if libsystem_only_count == 0 or system_trust_count == 0:
+        raise ScriptError(
+            f"dead-strip dual-binary check incomplete: "
+            f"libsystem_only={libsystem_only_count}, system_trust={system_trust_count}"
+        )
+    return libsystem_only_count, system_trust_count
 
 
 def main(argv: list[str]) -> int:
@@ -403,42 +500,54 @@ def main(argv: list[str]) -> int:
         return 0
 
     tools = resolve_macho_tools()
-    binaries: list[Path] = [Path(p) for p in args.binary]
-
-    if not binaries:
-        cargo = require_tool("cargo")
-        res = run_cmd(
-            [
-                cargo,
-                "build",
-                "--workspace",
-                "--release",
-                "--target",
-                DARWIN_TARGET,
-                "--bins",
-                "--tests",
-                "--message-format=json-render-diagnostics",
-            ]
+    if args.binary:
+        binaries = [Path(p) for p in args.binary]
+        spec = AuditSpec(
+            expected_platform=args.platform,
+            expected_minos=args.minos,
+            allow_security=args.allow_security,
+            is_ios=args.platform in ("ios", "iossimulator"),
         )
-        found = parse_cargo_binaries(res.stdout, target_triple=DARWIN_TARGET)
-        if not found:
-            raise ScriptError("no Mach-O binaries discovered from cargo build output")
-        binaries = sorted(found.values())
+        with ThreadPoolExecutor(max_workers=cpu_workers()) as pool:
+            for fut in [pool.submit(audit_binary, tools, b, spec) for b in binaries]:
+                fut.result()
+        print(
+            f"verify_macho ok ({len(binaries)} arm64 Mach-O binaries verified: "
+            f"platform={args.platform}, minos={args.minos}, "
+            f"public symbol allowlist, zero svc/x18/above-baseline ISA, valid codesign)"
+        )
+        return 0
 
-    spec = AuditSpec(
-        expected_platform=args.platform,
-        expected_minos=args.minos,
-        allow_security=args.allow_security,
-        is_ios=args.platform in ("ios", "iossimulator"),
+    cargo = require_tool("cargo")
+    res = run_cmd(
+        [
+            cargo,
+            "build",
+            "--workspace",
+            "--release",
+            "--target",
+            DARWIN_TARGET,
+            "--bins",
+            "--tests",
+            "--message-format=json-render-diagnostics",
+        ]
     )
-    with ThreadPoolExecutor(max_workers=cpu_workers()) as pool:
-        futures = [pool.submit(audit_binary, tools, b, spec) for b in binaries]
-        for fut in futures:
-            fut.result()
-
+    found = parse_cargo_binaries(res.stdout, target_triple=DARWIN_TARGET)
+    if not found:
+        raise ScriptError("no Mach-O binaries discovered from cargo build output")
+    binaries = sorted(found.values())
+    libsystem_only_count, system_trust_count = _run_workspace_audit(
+        tools,
+        binaries,
+        platform_name=args.platform,
+        minos=args.minos,
+        allow_security=args.allow_security,
+    )
     print(
         f"verify_macho ok ({len(binaries)} arm64 Mach-O binaries verified: "
-        f"platform={args.platform}, minos={args.minos}, libSystem-only, "
+        f"{libsystem_only_count} libSystem-only dead-stripped, "
+        f"{system_trust_count} TrustPolicy::System with Security+CoreFoundation, "
+        f"platform={args.platform}, minos={args.minos}, "
         f"public symbol allowlist, zero svc/x18/above-baseline ISA, valid codesign)"
     )
     return 0

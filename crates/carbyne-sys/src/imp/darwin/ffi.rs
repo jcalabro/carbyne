@@ -117,12 +117,66 @@ pub(super) const SHUT_RDWR: c_int = 2;
 pub(super) const WNOHANG: c_int = 1;
 #[cfg(not(target_os = "ios"))]
 pub(super) const PROC_PIDLISTFDS: c_int = 1;
+#[cfg(not(target_os = "ios"))]
+pub(super) const POSIX_SPAWN_SETSIGDEF: i16 = 0x0004;
+#[cfg(not(target_os = "ios"))]
+pub(super) const POSIX_SPAWN_SETSIGMASK: i16 = 0x0008;
+#[cfg(not(target_os = "ios"))]
+pub(super) const POSIX_SPAWN_CLOEXEC_DEFAULT: i16 = 0x4000;
+#[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+pub(super) const SA_RESTART: c_int = 0x0002;
+#[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+pub(super) const SIG_DFL: usize = 0;
+#[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+pub(super) const SIG_IGN: usize = 1;
+
+pub(super) const DNS_SERVICE_ERR_NO_ERROR: i32 = 0;
+pub(super) const DNS_SERVICE_ERR_NO_SUCH_RECORD: i32 = -65554;
+pub(super) const DNS_SERVICE_FLAGS_MORE_COMING: u32 = 0x1;
+pub(super) const DNS_SERVICE_FLAGS_ADD: u32 = 0x2;
+pub(super) const DNS_SERVICE_FLAGS_TIMEOUT: u32 = 0x1_0000;
+pub(super) const DNS_SERVICE_PROTOCOL_IPV4: u32 = 0x1;
+pub(super) const DNS_SERVICE_PROTOCOL_IPV6: u32 = 0x2;
 
 pub(super) const EPERM: c_int = 1;
 pub(super) const ENOENT: c_int = 2;
 pub(super) const EINPROGRESS: c_int = 36;
 
 pub(super) type PthreadT = *mut c_void;
+#[cfg(not(target_os = "ios"))]
+pub(super) type PosixSpawnFileActions = *mut c_void;
+#[cfg(not(target_os = "ios"))]
+pub(super) type PosixSpawnAttr = *mut c_void;
+pub(super) type DnsServiceRef = *mut c_void;
+pub(super) type DnsServiceGetAddrInfoReply = unsafe extern "C" fn(
+    sd_ref: DnsServiceRef,
+    flags: u32,
+    interface_index: u32,
+    error_code: i32,
+    hostname: *const c_char,
+    address: *const c_void,
+    ttl: u32,
+    context: *mut c_void,
+);
+
+#[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(clippy::struct_field_names)]
+pub(super) struct SigAction {
+    pub(super) sa_handler: usize,
+    pub(super) sa_mask: u32,
+    pub(super) sa_flags: c_int,
+}
+
+#[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+const _: () = {
+    assert!(size_of::<SigAction>() == 16);
+    assert!(align_of::<SigAction>() == 8);
+    assert!(core::mem::offset_of!(SigAction, sa_handler) == 0);
+    assert!(core::mem::offset_of!(SigAction, sa_mask) == 8);
+    assert!(core::mem::offset_of!(SigAction, sa_flags) == 12);
+};
 
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
@@ -463,6 +517,55 @@ unsafe extern "C" {
     #[cfg(not(target_os = "ios"))]
     pub(super) fn waitpid(pid: c_int, stat_loc: *mut c_int, options: c_int) -> c_int;
     #[cfg(not(target_os = "ios"))]
+    pub(super) fn posix_spawn(
+        pid: *mut c_int,
+        path: *const c_char,
+        file_actions: *const PosixSpawnFileActions,
+        attrp: *const PosixSpawnAttr,
+        argv: *const *mut c_char,
+        envp: *const *mut c_char,
+    ) -> c_int;
+    #[cfg(not(target_os = "ios"))]
+    pub(super) fn posix_spawn_file_actions_init(file_actions: *mut PosixSpawnFileActions) -> c_int;
+    #[cfg(not(target_os = "ios"))]
+    pub(super) fn posix_spawn_file_actions_destroy(
+        file_actions: *mut PosixSpawnFileActions,
+    ) -> c_int;
+    #[cfg(not(target_os = "ios"))]
+    pub(super) fn posix_spawn_file_actions_adddup2(
+        file_actions: *mut PosixSpawnFileActions,
+        filedes: c_int,
+        newfiledes: c_int,
+    ) -> c_int;
+    #[cfg(not(target_os = "ios"))]
+    pub(super) fn posix_spawn_file_actions_addinherit_np(
+        file_actions: *mut PosixSpawnFileActions,
+        filedes: c_int,
+    ) -> c_int;
+    #[cfg(not(target_os = "ios"))]
+    pub(super) fn posix_spawn_file_actions_addfchdir_np(
+        file_actions: *mut PosixSpawnFileActions,
+        filedes: c_int,
+    ) -> c_int;
+    #[cfg(not(target_os = "ios"))]
+    pub(super) fn posix_spawnattr_init(attr: *mut PosixSpawnAttr) -> c_int;
+    #[cfg(not(target_os = "ios"))]
+    pub(super) fn posix_spawnattr_destroy(attr: *mut PosixSpawnAttr) -> c_int;
+    #[cfg(not(target_os = "ios"))]
+    pub(super) fn posix_spawnattr_setflags(attr: *mut PosixSpawnAttr, flags: i16) -> c_int;
+    #[cfg(not(target_os = "ios"))]
+    pub(super) fn posix_spawnattr_setsigmask(
+        attr: *mut PosixSpawnAttr,
+        sigmask: *const u32,
+    ) -> c_int;
+    #[cfg(not(target_os = "ios"))]
+    pub(super) fn posix_spawnattr_setsigdefault(
+        attr: *mut PosixSpawnAttr,
+        sigdefault: *const u32,
+    ) -> c_int;
+    #[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+    pub(super) fn sigaction(sig: c_int, act: *const SigAction, oact: *mut SigAction) -> c_int;
+    #[cfg(not(target_os = "ios"))]
     pub(super) fn proc_pidinfo(
         pid: c_int,
         flavor: c_int,
@@ -470,6 +573,18 @@ unsafe extern "C" {
         buffer: *mut c_void,
         buffersize: c_int,
     ) -> c_int;
+    pub(super) fn DNSServiceGetAddrInfo(
+        sd_ref: *mut DnsServiceRef,
+        flags: u32,
+        interface_index: u32,
+        protocol: u32,
+        hostname: *const c_char,
+        callback: DnsServiceGetAddrInfoReply,
+        context: *mut c_void,
+    ) -> i32;
+    pub(super) fn DNSServiceRefSockFD(sd_ref: DnsServiceRef) -> c_int;
+    pub(super) fn DNSServiceProcessResult(sd_ref: DnsServiceRef) -> i32;
+    pub(super) fn DNSServiceRefDeallocate(sd_ref: DnsServiceRef);
     pub(super) fn __error() -> *mut c_int;
 }
 
@@ -591,10 +706,94 @@ pub(crate) const fn abi_probe_entries() -> &'static [(&'static str, i64)] {
         ("const:WNOHANG", WNOHANG as i64),
         #[cfg(not(target_os = "ios"))]
         ("const:PROC_PIDLISTFDS", PROC_PIDLISTFDS as i64),
+        #[cfg(not(target_os = "ios"))]
+        ("const:POSIX_SPAWN_SETSIGDEF", POSIX_SPAWN_SETSIGDEF as i64),
+        #[cfg(not(target_os = "ios"))]
+        (
+            "const:POSIX_SPAWN_SETSIGMASK",
+            POSIX_SPAWN_SETSIGMASK as i64,
+        ),
+        #[cfg(not(target_os = "ios"))]
+        (
+            "const:POSIX_SPAWN_CLOEXEC_DEFAULT",
+            POSIX_SPAWN_CLOEXEC_DEFAULT as i64,
+        ),
+        #[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+        ("const:SA_RESTART", SA_RESTART as i64),
+        #[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+        ("const:SIG_DFL", SIG_DFL as i64),
+        #[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+        ("const:SIG_IGN", SIG_IGN as i64),
+        (
+            "const:DNS_SERVICE_ERR_NO_ERROR",
+            DNS_SERVICE_ERR_NO_ERROR as i64,
+        ),
+        (
+            "const:DNS_SERVICE_ERR_NO_SUCH_RECORD",
+            DNS_SERVICE_ERR_NO_SUCH_RECORD as i64,
+        ),
+        (
+            "const:DNS_SERVICE_FLAGS_MORE_COMING",
+            DNS_SERVICE_FLAGS_MORE_COMING as i64,
+        ),
+        ("const:DNS_SERVICE_FLAGS_ADD", DNS_SERVICE_FLAGS_ADD as i64),
+        (
+            "const:DNS_SERVICE_FLAGS_TIMEOUT",
+            DNS_SERVICE_FLAGS_TIMEOUT as i64,
+        ),
+        (
+            "const:DNS_SERVICE_PROTOCOL_IPV4",
+            DNS_SERVICE_PROTOCOL_IPV4 as i64,
+        ),
+        (
+            "const:DNS_SERVICE_PROTOCOL_IPV6",
+            DNS_SERVICE_PROTOCOL_IPV6 as i64,
+        ),
         ("const:EPERM", EPERM as i64),
         ("const:ENOENT", ENOENT as i64),
         ("const:EINPROGRESS", EINPROGRESS as i64),
         ("const:ENOTCAPABLE", 107),
+        #[cfg(not(target_os = "ios"))]
+        (
+            "size:posix_spawn_file_actions_t",
+            size_of::<PosixSpawnFileActions>() as i64,
+        ),
+        #[cfg(not(target_os = "ios"))]
+        (
+            "align:posix_spawn_file_actions_t",
+            align_of::<PosixSpawnFileActions>() as i64,
+        ),
+        #[cfg(not(target_os = "ios"))]
+        ("size:posix_spawnattr_t", size_of::<PosixSpawnAttr>() as i64),
+        #[cfg(not(target_os = "ios"))]
+        (
+            "align:posix_spawnattr_t",
+            align_of::<PosixSpawnAttr>() as i64,
+        ),
+        ("size:DNSServiceRef", size_of::<DnsServiceRef>() as i64),
+        ("align:DNSServiceRef", align_of::<DnsServiceRef>() as i64),
+        (
+            "size:DNSServiceGetAddrInfoReply",
+            size_of::<DnsServiceGetAddrInfoReply>() as i64,
+        ),
+        (
+            "align:DNSServiceGetAddrInfoReply",
+            align_of::<DnsServiceGetAddrInfoReply>() as i64,
+        ),
+        #[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+        ("size:sigaction", size_of::<SigAction>() as i64),
+        #[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+        ("align:sigaction", align_of::<SigAction>() as i64),
+        #[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+        (
+            "offset:sigaction.sa_mask",
+            core::mem::offset_of!(SigAction, sa_mask) as i64,
+        ),
+        #[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+        (
+            "offset:sigaction.sa_flags",
+            core::mem::offset_of!(SigAction, sa_flags) as i64,
+        ),
         ("size:pthread_t", size_of::<PthreadT>() as i64),
         ("align:pthread_t", align_of::<PthreadT>() as i64),
         ("size:pthread_attr_t", size_of::<PthreadAttr>() as i64),

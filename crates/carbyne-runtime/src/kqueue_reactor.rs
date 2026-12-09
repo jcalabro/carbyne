@@ -49,6 +49,9 @@ const UDATA_TIMER: u64 = 2;
 const UDATA_DELETE: u64 = 3;
 const UDATA_FD_READ: u64 = 4;
 const UDATA_FD_WRITE: u64 = 5;
+const UDATA_PROC_TAG: u64 = 1u64 << 63;
+
+const DARWIN_ESRCH: i64 = 3;
 
 const MAX_DISK_WORKERS: usize = 8;
 const DISK_WORKER_STACK_BYTES: usize = 128 * 1024;
@@ -943,6 +946,15 @@ fn execute_disk_work_item(item: DiskWorkItem) -> Completion {
                 }
             }
         }
+        OpDescriptor::Offload { func, len } => {
+            if item.dma_ptr.0.is_null() || len > item.dma_len {
+                Err(OsError::invalid_input())
+            } else {
+                // SAFETY: `Submission::offload` pinned readable `WriteBuf[..len]` through `Zombie`.
+                let slice = unsafe { core::slice::from_raw_parts(item.dma_ptr.0, len as usize) };
+                Ok((func.0)(slice) & 0x7FFF_FFFF)
+            }
+        }
         OpDescriptor::UnlinkAt {
             dir,
             path_len,
@@ -1268,6 +1280,7 @@ enum WaitKindSlot {
     Write,
     Poll,
     Disk,
+    Proc,
 }
 
 #[derive(Clone, Copy)]
@@ -2101,6 +2114,22 @@ impl<'a> KqueueReactor<'a> {
                 continue;
             }
 
+            if ev.filter == os_darwin::EVFILT_PROC && (ev.udata & UDATA_PROC_TAG) != 0 {
+                let slot_idx = (ev.udata & !UDATA_PROC_TAG) as usize;
+                if let Some(ws) = self.wait_slots.get(slot_idx).copied()
+                    && ws.kind == WaitKindSlot::Proc
+                    && let Some(key) = ws.key
+                {
+                    self.clear_wait_slot(slot_idx);
+                    let _ = self.synthetic_cqes.try_push(Completion::for_key(
+                        key,
+                        Ok(ev.data.cast_unsigned() as u32),
+                        CompletionFlags::NONE,
+                    ));
+                }
+                continue;
+            }
+
             let fd = ev.ident as i32;
             if ev.filter == EVFILT_READ {
                 self.on_fd_readable(fd, ev.flags, ev.fflags);
@@ -2117,6 +2146,30 @@ impl<'a> KqueueReactor<'a> {
             || ev.udata == UDATA_TIMER
             || ev.udata == UDATA_WAKE
         {
+            return;
+        }
+
+        if ev.filter == os_darwin::EVFILT_PROC && (ev.udata & UDATA_PROC_TAG) != 0 {
+            let slot_idx = (ev.udata & !UDATA_PROC_TAG) as usize;
+            if let Some(ws) = self.wait_slots.get(slot_idx).copied()
+                && ws.kind == WaitKindSlot::Proc
+                && let Some(key) = ws.key
+            {
+                self.clear_wait_slot(slot_idx);
+                // XNU reports `EV_ERROR` with `data == ESRCH` when registering `EVFILT_PROC` on an
+                // already-exited zombie child (E11, E29); wake the waiter so `waitpid(WNOHANG)`
+                // reaps it immediately.
+                let res = if ev.data == DARWIN_ESRCH {
+                    Ok(0)
+                } else {
+                    Err(OsError::from_darwin(ev.data as i32))
+                };
+                let _ = self.synthetic_cqes.try_push(Completion::for_key(
+                    key,
+                    res,
+                    CompletionFlags::NONE,
+                ));
+            }
             return;
         }
 
@@ -3302,6 +3355,35 @@ impl<'a> KqueueReactor<'a> {
 
                 self.park_poll_op(slot_idx, key, sub.op, fd.as_raw_fd(), interest)
             }
+            OpDescriptor::WaitPid { pid } => {
+                if let Some(ws) = self.wait_slots.get_mut(slot_idx) {
+                    *ws = WaitSlot {
+                        kind: WaitKindSlot::Proc,
+                        key: Some(key),
+                        op: sub.op,
+                        dma_ptr: ptr::null_mut(),
+                        dma_len: 0,
+                        fd: pid.cast_signed(),
+                        in_read_q: false,
+                        in_write_q: false,
+                        read_prev: NONE_U32,
+                        read_next: NONE_U32,
+                        write_prev: NONE_U32,
+                        write_next: NONE_U32,
+                    };
+                }
+                self.push_change(Kevent64 {
+                    ident: u64::from(pid),
+                    filter: os_darwin::EVFILT_PROC,
+                    flags: EV_ADD | EV_ONESHOT,
+                    fflags: os_darwin::NOTE_EXIT | os_darwin::NOTE_EXITSTATUS,
+                    data: 0,
+                    udata: UDATA_PROC_TAG | (slot_idx as u64),
+                    ext: [0; 2],
+                });
+                true
+            }
+            OpDescriptor::Offload { .. } => self.submit_disk_op(key, sub.op, dma_ptr, dma_len),
             OpDescriptor::AsyncCancel { target_key } => {
                 let cancelled = self.cancel_wait_slot(target_key);
                 let _ = self.synthetic_cqes.try_push(Completion::for_key(
@@ -3574,6 +3656,25 @@ impl<'a> KqueueReactor<'a> {
         // `Zombie` state until the worker posts its completion.
         if ws.kind == WaitKindSlot::Disk {
             return false;
+        }
+
+        if ws.kind == WaitKindSlot::Proc {
+            self.push_change(Kevent64 {
+                ident: u64::from(ws.fd.cast_unsigned()),
+                filter: os_darwin::EVFILT_PROC,
+                flags: EV_DELETE,
+                fflags: 0,
+                data: 0,
+                udata: UDATA_DELETE,
+                ext: [0; 2],
+            });
+            self.clear_wait_slot(slot_idx);
+            let _ = self.synthetic_cqes.try_push(Completion::for_key(
+                target_key,
+                Err(OsError::canceled()),
+                CompletionFlags::NONE,
+            ));
+            return true;
         }
 
         if let Some(fd_idx) = self.fd_table.find_idx(ws.fd) {

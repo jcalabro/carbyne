@@ -159,6 +159,43 @@ CONST_MANIFEST: Final[tuple[ConstEntry, ...]] = (
     ConstEntry("SHUT_RDWR", "(int64_t)SHUT_RDWR", (10, 0), (2, 0)),
     ConstEntry("WNOHANG", "(int64_t)WNOHANG", (10, 0), (2, 0), macos_only=True),
     ConstEntry("PROC_PIDLISTFDS", "(int64_t)PROC_PIDLISTFDS", (10, 5), (2, 0), macos_only=True),
+    ConstEntry(
+        "POSIX_SPAWN_SETSIGDEF", "(int64_t)POSIX_SPAWN_SETSIGDEF", (10, 5), (2, 0), macos_only=True
+    ),
+    ConstEntry(
+        "POSIX_SPAWN_SETSIGMASK",
+        "(int64_t)POSIX_SPAWN_SETSIGMASK",
+        (10, 5),
+        (2, 0),
+        macos_only=True,
+    ),
+    ConstEntry(
+        "POSIX_SPAWN_CLOEXEC_DEFAULT",
+        "(int64_t)POSIX_SPAWN_CLOEXEC_DEFAULT",
+        (10, 7),
+        (2, 0),
+        macos_only=True,
+    ),
+    ConstEntry("SA_RESTART", "(int64_t)SA_RESTART", (10, 0), (2, 0), macos_only=True),
+    ConstEntry("SIG_DFL", "(int64_t)(uintptr_t)SIG_DFL", (10, 0), (2, 0), macos_only=True),
+    ConstEntry("SIG_IGN", "(int64_t)(uintptr_t)SIG_IGN", (10, 0), (2, 0), macos_only=True),
+    ConstEntry("DNS_SERVICE_ERR_NO_ERROR", "(int64_t)kDNSServiceErr_NoError", (10, 3), (2, 0)),
+    ConstEntry(
+        "DNS_SERVICE_ERR_NO_SUCH_RECORD",
+        "(int64_t)kDNSServiceErr_NoSuchRecord",
+        (10, 3),
+        (2, 0),
+    ),
+    ConstEntry(
+        "DNS_SERVICE_FLAGS_MORE_COMING",
+        "(int64_t)kDNSServiceFlagsMoreComing",
+        (10, 3),
+        (2, 0),
+    ),
+    ConstEntry("DNS_SERVICE_FLAGS_ADD", "(int64_t)kDNSServiceFlagsAdd", (10, 3), (2, 0)),
+    ConstEntry("DNS_SERVICE_FLAGS_TIMEOUT", "(int64_t)kDNSServiceFlagsTimeout", (10, 7), (5, 0)),
+    ConstEntry("DNS_SERVICE_PROTOCOL_IPV4", "(int64_t)kDNSServiceProtocol_IPv4", (10, 6), (4, 0)),
+    ConstEntry("DNS_SERVICE_PROTOCOL_IPV6", "(int64_t)kDNSServiceProtocol_IPv6", (10, 6), (4, 0)),
     ConstEntry("EPERM", "(int64_t)EPERM", (10, 0), (2, 0)),
     ConstEntry("ENOENT", "(int64_t)ENOENT", (10, 0), (2, 0)),
     ConstEntry("EINPROGRESS", "(int64_t)EINPROGRESS", (10, 0), (2, 0)),
@@ -219,6 +256,11 @@ STRUCT_MANIFEST: Final[tuple[StructEntry, ...]] = (
         (12, 0),
     ),
     StructEntry("Iovec", "struct iovec", ("iov_base", "iov_len"), (10, 0), (2, 0)),
+    StructEntry("PosixSpawnFileActions", "posix_spawn_file_actions_t", (), (10, 5), (2, 0)),
+    StructEntry("PosixSpawnAttr", "posix_spawnattr_t", (), (10, 5), (2, 0)),
+    StructEntry("DnsServiceRef", "DNSServiceRef", (), (10, 3), (2, 0)),
+    StructEntry("DnsServiceGetAddrInfoReply", "DNSServiceGetAddrInfoReply", (), (10, 6), (4, 0)),
+    StructEntry("SigAction", "struct sigaction", ("sa_mask", "sa_flags"), (10, 0), (2, 0)),
 )
 
 FN_MANIFEST: Final[tuple[FnEntry, ...]] = (
@@ -360,7 +402,79 @@ FN_MANIFEST: Final[tuple[FnEntry, ...]] = (
     FnEntry("getppid", "pid_t (*)(void)", (10, 0), (2, 0)),
     FnEntry("kill", "int (*)(pid_t, int)", (10, 0), (2, 0)),
     FnEntry("waitpid", "pid_t (*)(pid_t, int *, int)", (10, 0), (2, 0)),
+    FnEntry(
+        "posix_spawn",
+        (
+            "int (*)(pid_t *, const char *, const posix_spawn_file_actions_t *, "
+            "const posix_spawnattr_t *, char *const[], char *const[])"
+        ),
+        (10, 5),
+        (2, 0),
+    ),
+    FnEntry(
+        "posix_spawn_file_actions_init",
+        "int (*)(posix_spawn_file_actions_t *)",
+        (10, 5),
+        (2, 0),
+    ),
+    FnEntry(
+        "posix_spawn_file_actions_destroy",
+        "int (*)(posix_spawn_file_actions_t *)",
+        (10, 5),
+        (2, 0),
+    ),
+    FnEntry(
+        "posix_spawn_file_actions_adddup2",
+        "int (*)(posix_spawn_file_actions_t *, int, int)",
+        (10, 5),
+        (2, 0),
+    ),
+    FnEntry(
+        "posix_spawn_file_actions_addinherit_np",
+        "int (*)(posix_spawn_file_actions_t *, int)",
+        (10, 7),
+        (2, 0),
+    ),
+    FnEntry(
+        "posix_spawn_file_actions_addfchdir_np",
+        "int (*)(posix_spawn_file_actions_t *, int)",
+        (10, 15),
+        (13, 0),
+    ),
+    FnEntry("posix_spawnattr_init", "int (*)(posix_spawnattr_t *)", (10, 5), (2, 0)),
+    FnEntry("posix_spawnattr_destroy", "int (*)(posix_spawnattr_t *)", (10, 5), (2, 0)),
+    FnEntry("posix_spawnattr_setflags", "int (*)(posix_spawnattr_t *, short)", (10, 5), (2, 0)),
+    FnEntry(
+        "posix_spawnattr_setsigmask",
+        "int (*)(posix_spawnattr_t *, const sigset_t *)",
+        (10, 5),
+        (2, 0),
+    ),
+    FnEntry(
+        "posix_spawnattr_setsigdefault",
+        "int (*)(posix_spawnattr_t *, const sigset_t *)",
+        (10, 5),
+        (2, 0),
+    ),
+    FnEntry(
+        "sigaction",
+        "int (*)(int, const struct sigaction *, struct sigaction *)",
+        (10, 0),
+        (2, 0),
+    ),
     FnEntry("proc_pidinfo", "int (*)(int, int, uint64_t, void *, int)", (10, 5), (2, 0)),
+    FnEntry(
+        "DNSServiceGetAddrInfo",
+        (
+            "DNSServiceErrorType (*)(DNSServiceRef *, DNSServiceFlags, uint32_t, "
+            "DNSServiceProtocol, const char *, DNSServiceGetAddrInfoReply, void *)"
+        ),
+        (10, 6),
+        (4, 0),
+    ),
+    FnEntry("DNSServiceRefSockFD", "int (*)(DNSServiceRef)", (10, 3), (2, 0)),
+    FnEntry("DNSServiceProcessResult", "DNSServiceErrorType (*)(DNSServiceRef)", (10, 3), (2, 0)),
+    FnEntry("DNSServiceRefDeallocate", "void (*)(DNSServiceRef)", (10, 3), (2, 0)),
     FnEntry("__error", "int *(*)(void)", (10, 0), (2, 0)),
 )
 
@@ -428,6 +542,7 @@ def _check_manifest_coverage_and_floor() -> None:
 def _generate_c_probe() -> str:
     lines: list[str] = [
         "#define _DARWIN_C_SOURCE 1",
+        "#include <dns_sd.h>",
         "#include <errno.h>",
         "#include <fcntl.h>",
         "#include <libproc.h>",
@@ -438,6 +553,7 @@ def _generate_c_probe() -> str:
         "#include <pthread/qos.h>",
         "#include <sched.h>",
         "#include <signal.h>",
+        "#include <spawn.h>",
         "#include <stdalign.h>",
         "#include <stddef.h>",
         "#include <stdint.h>",

@@ -132,40 +132,62 @@ mod os_driver {
         out
     }
 
-    fn run_h1_or_h2(args: ProcessArgs, is_h2: bool, port: u16, ca_path: Option<&[u8]>) -> i32 {
+    fn run_h1_or_h2(
+        args: ProcessArgs,
+        is_h2: bool,
+        port: u16,
+        ca_path: Option<&[u8]>,
+        system_dns: bool,
+        system_trust: bool,
+    ) -> i32 {
         let mut mem = map_arena_mem(24 * 1024 * 1024, args.page_size());
         let mut arena = mem.arena();
 
-        let trust_opt = ca_path.map(|p| {
-            let ca_der = load_ca_der(&mut arena, p);
-            let mut ts = TrustStore::new();
-            ts.add_der(ca_der).unwrap_or_else(|_| die("bad CA DER"));
-            &*arena.alloc_val(ts).unwrap()
-        });
+        let alpn: &'static [&'static str] = if is_h2 {
+            &["h2", "http/1.1"]
+        } else {
+            &["http/1.1"]
+        };
 
-        let tls_cfg_opt = trust_opt.map(|ts| {
-            let alpn: &'static [&'static str] = if is_h2 {
-                &["h2", "http/1.1"]
-            } else {
-                &["http/1.1"]
-            };
-
-            &*arena
-                .alloc_val(
-                    TlsClientConfig::new(carbyne_tls::TrustPolicy::Custom(ts)).with_alpn(alpn),
-                )
-                .unwrap()
-        });
+        let tls_cfg_opt = if system_trust {
+            Some(
+                &*arena
+                    .alloc_val(
+                        TlsClientConfig::new(carbyne_tls::TrustPolicy::System).with_alpn(alpn),
+                    )
+                    .unwrap(),
+            )
+        } else {
+            ca_path.map(|p| {
+                let ca_der = load_ca_der(&mut arena, p);
+                let mut ts = TrustStore::new();
+                ts.add_der(ca_der).unwrap_or_else(|_| die("bad CA DER"));
+                let ts_ref = &*arena.alloc_val(ts).unwrap();
+                &*arena
+                    .alloc_val(
+                        TlsClientConfig::new(carbyne_tls::TrustPolicy::Custom(ts_ref))
+                            .with_alpn(alpn),
+                    )
+                    .unwrap()
+            })
+        };
 
         let clock = arena.alloc_val(OsClock::from_args(args)).unwrap();
         let mut rng = os_rng();
-        let mut resolv = ResolvConfig::new();
-        let _ = resolv
-            .nameservers
-            .try_push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53));
-        let dcfg = ResolverConfig::from_resolv(resolv);
+        let (dcfg, hosts_bytes): (ResolverConfig, &[u8]) = if system_dns {
+            (ResolverConfig::system(), b"")
+        } else {
+            let mut resolv = ResolvConfig::new();
+            let _ = resolv
+                .nameservers
+                .try_push(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53));
+            (
+                ResolverConfig::from_resolv(resolv),
+                b"127.0.0.1 localhost\n",
+            )
+        };
         let resolver_val = arena
-            .carve_dns_resolver(dcfg, b"127.0.0.1 localhost\n", 8, &mut rng)
+            .carve_dns_resolver(dcfg, hosts_bytes, 8, &mut rng)
             .unwrap();
         let resolver = arena.alloc_val(resolver_val).unwrap();
         let cp_val = arena.carve_conn_pool(ConnPoolConfig::default()).unwrap();
@@ -538,6 +560,8 @@ mod os_driver {
         let mut port: Option<u16> = None;
         let mut ca_path: Option<&[u8]> = None;
         let mut subproto: Option<&'static str> = None;
+        let mut system_dns = false;
+        let mut system_trust = false;
 
         let mut i = 1usize;
         while i < slice.len() {
@@ -563,6 +587,8 @@ mod os_driver {
                     i += 1;
                     subproto = slice.get(i).and_then(|b| core::str::from_utf8(b).ok());
                 }
+                "--system-dns" => system_dns = true,
+                "--system-trust" => system_trust = true,
                 _ => die("unknown argument"),
             }
 
@@ -574,11 +600,11 @@ mod os_driver {
         };
 
         match mode {
-            Some("h1") => run_h1_or_h2(args, false, p, ca_path),
-            Some("h2") => run_h1_or_h2(args, true, p, ca_path),
+            Some("h1") => run_h1_or_h2(args, false, p, ca_path, system_dns, system_trust),
+            Some("h2") => run_h1_or_h2(args, true, p, ca_path, system_dns, system_trust),
             Some("ws") => run_ws(args, p, ca_path, subproto),
             _ => die(
-                "usage: http_interop --mode (h1|h2|ws) --port PORT [--ca CA_PEM] [--subproto P]",
+                "usage: http_interop --mode (h1|h2|ws) --port PORT [--ca CA_PEM] [--system-dns] [--system-trust] [--subproto P]",
             ),
         }
     }

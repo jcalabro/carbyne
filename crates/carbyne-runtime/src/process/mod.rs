@@ -422,13 +422,21 @@ pub struct SpawnedChild {
 pub struct ChildProcess {
     pub(crate) pid: u32,
     pub(crate) pidfd: RawIoHandle,
+    pub(crate) os_pid_only: bool,
+    pub(crate) reaped: bool,
     pub(crate) reaped_status: Option<ExitStatus>,
 }
 
 impl Drop for ChildProcess {
     fn drop(&mut self) {
-        if let RawIoHandle::OsFd(fd) = self.pidfd {
-            crate::platform::drop_os_child_fd(fd, self.reaped_status.is_some());
+        if self.os_pid_only {
+            crate::platform::drop_os_child_pid(
+                self.pid,
+                &mut self.reaped,
+                self.reaped_status.is_some(),
+            );
+        } else if let RawIoHandle::OsFd(fd) = self.pidfd {
+            crate::platform::drop_os_child_fd(fd, self.reaped || self.reaped_status.is_some());
         }
     }
 }
@@ -441,6 +449,24 @@ impl ChildProcess {
         Self {
             pid,
             pidfd,
+            os_pid_only: false,
+            reaped: false,
+            reaped_status: None,
+        }
+    }
+
+    #[allow(dead_code)]
+    #[must_use]
+    #[inline]
+    pub(crate) const fn from_os_pid(pid: u32) -> Self {
+        Self {
+            pid,
+            pidfd: RawIoHandle::DirectSlot {
+                slot: 0,
+                generation: 0,
+            },
+            os_pid_only: true,
+            reaped: false,
             reaped_status: None,
         }
     }
@@ -467,10 +493,19 @@ impl ChildProcess {
             return Ok(status);
         }
 
+        if self.os_pid_only {
+            let status =
+                crate::platform::wait_os_pid(self.pid, &mut self.reaped, ctx, deadline).await?;
+            self.reaped_status = Some(status);
+            self.reaped = true;
+            return Ok(status);
+        }
+
         match self.pidfd {
             RawIoHandle::OsFd(fd) => {
                 let status = crate::platform::wait_os_child(fd, ctx, deadline).await?;
                 self.reaped_status = Some(status);
+                self.reaped = true;
                 Ok(status)
             }
             RawIoHandle::Virtual { .. } => {
@@ -479,6 +514,7 @@ impl ChildProcess {
                     .await?;
                 let status = decode_virtual_exit_status(packed);
                 self.reaped_status = Some(status);
+                self.reaped = true;
                 Ok(status)
             }
             RawIoHandle::DirectSlot { .. } => Err(OsError::bad_handle()),

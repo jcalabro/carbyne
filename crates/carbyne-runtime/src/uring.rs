@@ -2963,6 +2963,14 @@ impl<'a> LinuxUring<'a> {
                 sqe.flags = fl;
                 sqe.op_flags = translate_interest(interest);
             }
+            OpDescriptor::WaitPid { .. } | OpDescriptor::Offload { .. } => {
+                let _ = self.push_synthetic_cqe(Completion::for_key(
+                    key,
+                    Err(OsError::unsupported()),
+                    CompletionFlags::NONE,
+                ));
+                return true;
+            }
             OpDescriptor::AsyncCancel { target_key } => {
                 if self.active_rearms != 0 {
                     let t_idx = target_key.index() as usize;

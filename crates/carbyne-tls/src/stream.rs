@@ -224,6 +224,51 @@ fn init_client_borrowed<'t, C: CryptoProvider>(
     }
 }
 
+/// Ensures an owned [`TcpConn`] is closed if an in-flight TLS handshake future is dropped
+/// mid-flight (cancelled) before returning `Ok(stream)` or reaching its explicit error close path.
+struct HandshakeGuard<'rt, 't, C: CryptoProvider> {
+    ctx: ShardCtx<'rt>,
+    stream: Option<TlsStreamWith<'t, C>>,
+}
+
+impl<'rt, 't, C: CryptoProvider> HandshakeGuard<'rt, 't, C> {
+    #[inline]
+    const fn new(ctx: ShardCtx<'rt>, stream: TlsStreamWith<'t, C>) -> Self {
+        Self {
+            ctx,
+            stream: Some(stream),
+        }
+    }
+
+    #[inline]
+    const fn stream_mut(&mut self) -> Option<&mut TlsStreamWith<'t, C>> {
+        self.stream.as_mut()
+    }
+
+    #[inline]
+    fn take(mut self) -> Option<TlsStreamWith<'t, C>> {
+        self.stream.take()
+    }
+}
+
+impl<C: CryptoProvider> Drop for HandshakeGuard<'_, '_, C> {
+    fn drop(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            let (raw_conn, _) = stream.into_inner();
+            let raw = raw_conn.into_raw();
+            let ctx = self.ctx;
+            if ctx
+                .spawn(async move {
+                    let _ = ctx.close_raw(raw, None).await;
+                })
+                .is_err()
+            {
+                crate::platform::close_os_fd_fallback(raw);
+            }
+        }
+    }
+}
+
 /// Async TLS 1.3 stream pairing a [`TcpConn`] with a compact [`TlsConnWith`],
 /// parameterized by [`CryptoProvider`].
 #[derive(Debug)]
@@ -241,7 +286,7 @@ pub type TlsStream<'t> = TlsStreamWith<'t, NativeCrypto>;
 impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
     /// Drives a full PQ-first TLS 1.3 client handshake leasing transient scratch from `pools`
     /// and releasing + zeroizing it immediately upon handshake completion.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub async fn connect_pooled<'rt>(
         ctx: ShardCtx<'rt>,
         io_pool: &'rt IoPool<'rt>,
@@ -254,10 +299,16 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         rng: &mut Rng,
         deadline: Option<Deadline>,
     ) -> Result<Self, TlsStreamError> {
-        let mut stream = init_client_pooled(conn, tls, &pools.rx_scratch, cfg, now);
+        let mut guard = HandshakeGuard::new(
+            ctx,
+            init_client_pooled(conn, tls, &pools.rx_scratch, cfg, now),
+        );
         let fail_err = match acquire_hs_lease(&pools.handshakes) {
             Err(e) => e,
             Ok(mut hs) => {
+                let Some(stream) = guard.stream_mut() else {
+                    return Err(TlsStreamError::Tls(TlsError::Internal));
+                };
                 if let Err(e) = stream
                     .tls
                     .reset_client_at(&mut hs, cfg, server_name, now, rng)
@@ -284,7 +335,50 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
 
                         if stream.tls.is_connected() {
                             drop(hs);
-                            return Ok(stream);
+                            if let Some(stream) = guard.take() {
+                                return Ok(stream);
+                            }
+                            return Err(TlsStreamError::Tls(TlsError::Internal));
+                        }
+
+                        if stream.tls.needs_system_trust_verify() {
+                            let res = match Self::prepare_system_trust_dispatch(
+                                &hs,
+                                io_pool,
+                                cfg,
+                                server_name,
+                                now,
+                            ) {
+                                Ok(crate::platform::SystemTrustDispatch::Offload(eval_fn, buf)) => {
+                                    let (offload_res, _buf) =
+                                        ctx.offload_blocking(eval_fn, buf, deadline).await;
+                                    stream.finish_system_trust_offload(
+                                        &mut hs,
+                                        offload_res,
+                                        cfg,
+                                        server_name,
+                                        now,
+                                        rng,
+                                    )
+                                }
+                                Ok(crate::platform::SystemTrustDispatch::Done(verify_res)) => {
+                                    stream
+                                        .tls
+                                        .complete_system_trust_verify(&mut hs, verify_res, cfg, rng)
+                                        .map_err(TlsStreamError::Tls)
+                                }
+                                Err(err) => Err(err),
+                            };
+                            if let Err(err) = res {
+                                if !hs.pending_tx().is_empty()
+                                    || stream.tls.has_pending_control_tx()
+                                {
+                                    pending_err = Some(err);
+                                } else {
+                                    break 'hs err;
+                                }
+                            }
+                            continue 'hs;
                         }
 
                         let (buf, max_rx) = match Self::prepare_hs_rx_buf(&hs, io_pool) {
@@ -307,8 +401,10 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
             }
         };
 
-        let (raw_conn, _) = stream.into_inner();
-        let _ = ctx.close_raw(raw_conn.into_raw(), None).await;
+        if let Some(stream) = guard.take() {
+            let (raw_conn, _) = stream.into_inner();
+            let _ = ctx.close_raw(raw_conn.into_raw(), None).await;
+        }
         Err(fail_err)
     }
 
@@ -401,7 +497,10 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         rng: &mut Rng,
         deadline: Option<Deadline>,
     ) -> Result<Self, TlsStreamError> {
-        let mut stream = init_client_borrowed(conn, tls, rx, cfg, now);
+        let mut guard = HandshakeGuard::new(ctx, init_client_borrowed(conn, tls, rx, cfg, now));
+        let Some(stream) = guard.stream_mut() else {
+            return Err(TlsStreamError::Tls(TlsError::Internal));
+        };
         let fail_err = if let Err(e) = stream.tls.reset_client_at(hs, cfg, server_name, now, rng) {
             TlsStreamError::Tls(e)
         } else {
@@ -423,7 +522,46 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
 
                 if stream.tls.is_connected() {
                     carbyne_crypto::secret::Zeroize::zeroize(hs);
-                    return Ok(stream);
+                    if let Some(stream) = guard.take() {
+                        return Ok(stream);
+                    }
+                    return Err(TlsStreamError::Tls(TlsError::Internal));
+                }
+
+                if stream.tls.needs_system_trust_verify() {
+                    let res = match Self::prepare_system_trust_dispatch(
+                        hs,
+                        io_pool,
+                        cfg,
+                        server_name,
+                        now,
+                    ) {
+                        Ok(crate::platform::SystemTrustDispatch::Offload(eval_fn, buf)) => {
+                            let (offload_res, _buf) =
+                                ctx.offload_blocking(eval_fn, buf, deadline).await;
+                            stream.finish_system_trust_offload(
+                                hs,
+                                offload_res,
+                                cfg,
+                                server_name,
+                                now,
+                                rng,
+                            )
+                        }
+                        Ok(crate::platform::SystemTrustDispatch::Done(verify_res)) => stream
+                            .tls
+                            .complete_system_trust_verify(hs, verify_res, cfg, rng)
+                            .map_err(TlsStreamError::Tls),
+                        Err(err) => Err(err),
+                    };
+                    if let Err(err) = res {
+                        if !hs.pending_tx().is_empty() || stream.tls.has_pending_control_tx() {
+                            pending_err = Some(err);
+                        } else {
+                            break 'hs err;
+                        }
+                    }
+                    continue 'hs;
                 }
 
                 let (buf, max_rx) = match Self::prepare_hs_rx_buf(hs, io_pool) {
@@ -443,8 +581,10 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         };
 
         carbyne_crypto::secret::Zeroize::zeroize(hs);
-        let (raw_conn, _) = stream.into_inner();
-        let _ = ctx.close_raw(raw_conn.into_raw(), None).await;
+        if let Some(stream) = guard.take() {
+            let (raw_conn, _) = stream.into_inner();
+            let _ = ctx.close_raw(raw_conn.into_raw(), None).await;
+        }
         Err(fail_err)
     }
 
@@ -573,7 +713,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
 
         let incoming = buf.as_slice().get(..n).unwrap_or(&[]);
         let consumed = self.tls.feed_client(hs, incoming, cfg, now, rng)?;
-        if self.tls.is_connected() && consumed < n {
+        if (self.tls.is_connected() || self.tls.needs_system_trust_verify()) && consumed < n {
             let tail = incoming.get(consumed..).unwrap_or(&[]);
             self.buffer_coalesced_tail(tail)?;
         } else if consumed < n {
@@ -581,6 +721,55 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         }
 
         Ok(())
+    }
+
+    #[inline(never)]
+    fn prepare_system_trust_dispatch<'rt>(
+        hs: &TlsHandshakeScratchWith<C>,
+        io_pool: &'rt IoPool<'rt>,
+        cfg: &ClientConfig<'_>,
+        server_name: &ServerName,
+        now: UnixTimestamp,
+    ) -> Result<crate::platform::SystemTrustDispatch<'rt>, TlsStreamError> {
+        let mut chain = [&[][..]; crate::x509::MAX_CHAIN_DEPTH];
+        let count = hs.pending_system_cert_slices(&mut chain);
+        crate::platform::prepare_system_trust::<C>(
+            chain.get(..count).unwrap_or(&[]),
+            io_pool,
+            cfg,
+            server_name,
+            now,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn finish_system_trust_offload(
+        &mut self,
+        hs: &mut TlsHandshakeScratchWith<C>,
+        offload_res: Result<u32, OsError>,
+        cfg: &ClientConfig<'_>,
+        server_name: &ServerName,
+        now: UnixTimestamp,
+        rng: &mut Rng,
+    ) -> Result<(), TlsStreamError> {
+        let rc = match offload_res {
+            Ok(code) => code,
+            Err(io_err) => return Err(TlsStreamError::Io(io_err)),
+        };
+        let verify_res = {
+            let mut chain = [&[][..]; crate::x509::MAX_CHAIN_DEPTH];
+            let count = hs.pending_system_cert_slices(&mut chain);
+            let leaf_der = chain
+                .get(..count)
+                .and_then(|s| s.first())
+                .copied()
+                .unwrap_or(&[]);
+            crate::platform::classify_system_trust_offload(rc, leaf_der, server_name, now)
+        };
+        self.tls
+            .complete_system_trust_verify(hs, verify_res, cfg, rng)
+            .map_err(TlsStreamError::Tls)
     }
 
     #[inline(never)]

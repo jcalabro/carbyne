@@ -152,7 +152,7 @@ mod os_driver {
     fn run_query(
         args: ProcessArgs,
         host: &str,
-        ns: SocketAddr,
+        ns: Option<SocketAddr>,
         aaaa: bool,
         force_tcp: bool,
     ) -> i32 {
@@ -164,12 +164,14 @@ mod os_driver {
             bind_udp_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), false).unwrap();
         let udp_ref: &_ = arena.alloc_val(udp).unwrap();
 
-        let mut resolv = ResolvConfig::new();
-        let _ = resolv.nameservers.try_push(ns).unwrap();
-        resolv.attempts = 2;
-        resolv.timeout_secs = 2;
-        resolv.use_vc = force_tcp;
-        let mut rcfg = ResolverConfig::from_resolv(resolv);
+        let mut rcfg = ns.map_or_else(ResolverConfig::system, |ns_addr| {
+            let mut resolv = ResolvConfig::new();
+            let _ = resolv.nameservers.try_push(ns_addr).unwrap();
+            resolv.attempts = 2;
+            resolv.timeout_secs = 2;
+            resolv.use_vc = force_tcp;
+            ResolverConfig::from_resolv(resolv)
+        });
         rcfg.per_attempt_timeout = Duration::from_secs_saturating(2);
         let mut rng = Rng::from_seed(Seed::from_u64(0xD15E_0001));
         let resolver_val = DnsResolver::new_in(&mut arena, rcfg, &[], 32, &mut rng).unwrap();
@@ -266,6 +268,7 @@ mod os_driver {
         let mut port = 0u16;
         let mut query_host: Option<&str> = None;
         let mut ns_addr: Option<SocketAddr> = None;
+        let mut use_system = false;
         let mut aaaa = false;
         let mut force_tcp = false;
 
@@ -298,6 +301,7 @@ mod os_driver {
                         .unwrap_or_else(|| die("missing --ns"));
                     ns_addr = Some(SocketAddr::parse_str(s).unwrap_or_else(|_| die("bad --ns")));
                 }
+                "--system" => use_system = true,
                 "--aaaa" => aaaa = true,
                 "--tcp" => force_tcp = true,
                 _ => die("unknown argument"),
@@ -310,11 +314,18 @@ mod os_driver {
             return run_serve(args, port);
         }
 
-        if let (Some(host), Some(ns)) = (query_host, ns_addr) {
-            return run_query(args, host, ns, aaaa, force_tcp);
+        if let Some(host) = query_host {
+            if use_system {
+                return run_query(args, host, None, aaaa, force_tcp);
+            }
+            if let Some(ns) = ns_addr {
+                return run_query(args, host, Some(ns), aaaa, force_tcp);
+            }
         }
 
-        die("usage: dns_interop (--serve [--port N] | --query HOST --ns IP:PORT [--aaaa] [--tcp])")
+        die(
+            "usage: dns_interop (--serve [--port N] | --query HOST (--ns IP:PORT | --system) [--aaaa] [--tcp])",
+        )
     }
 }
 

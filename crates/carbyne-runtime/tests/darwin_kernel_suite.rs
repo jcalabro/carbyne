@@ -14,10 +14,12 @@ mod darwin_probes {
     use carbyne_alloc::{Align, MapConfig, MemoryMap};
     use carbyne_bytes::{ByteBuf, InlineStr};
     use carbyne_sys::os::darwin::{
-        EV_ADD, EV_CLEAR, EV_DISPATCH, EV_ENABLE, EV_ERROR, EV_ONESHOT, EVFILT_PROC, EVFILT_READ,
-        EVFILT_TIMER, EVFILT_USER, Kevent64, NOTE_CRITICAL, NOTE_EXIT, NOTE_NSECONDS, NOTE_TRIGGER,
-        barrier_fsync, fallocate, full_fsync, kevent64, kqueue, net_accept, net_connect,
-        open_fd_count, pread, pwrite,
+        DarwinSpawnSpec, EV_ADD, EV_CLEAR, EV_DISPATCH, EV_ENABLE, EV_ERROR, EV_ONESHOT,
+        EVFILT_PROC, EVFILT_READ, EVFILT_SIGNAL, EVFILT_TIMER, EVFILT_USER, Kevent64,
+        NOTE_CRITICAL, NOTE_EXIT, NOTE_EXITSTATUS, NOTE_NSECONDS, NOTE_TRIGGER, barrier_fsync,
+        fallocate, full_fsync, kevent64, kqueue, net_accept, net_connect, open_fd_count,
+        posix_spawn_child, pread, pwrite, restore_signal_handler, set_signal_ignore,
+        signal_to_darwin_signo, waitpid_child,
     };
     use carbyne_sys::os::fs::{
         FallocateMode, FileKind, LeafName, OpenFlags, RenameFlags, ResolveMode, UnlinkFlags, close,
@@ -594,6 +596,99 @@ mod darwin_probes {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn probe_e10_e11_signal_and_proc() {
+        use carbyne_sys::process::{CStrPtr, ChildExitStatus};
+        use carbyne_sys::signal::{Signal, SignalSet};
+
+        // E10: EVFILT_SIGNAL with SIG_IGN delivers coalesced count (3) with 0 handler invocations.
+        let prev = set_signal_ignore(Signal::Usr1)
+            .unwrap_or_else(|_| fail(106, b"E10 set_signal_ignore(SIGUSR1) failed"));
+        let sig_kq = kqueue().unwrap_or_else(|_| fail(107, b"E10 kqueue failed"));
+        let signo = signal_to_darwin_signo(Signal::Usr1);
+        let reg = [Kevent64 {
+            ident: u64::from(signo.cast_unsigned()),
+            filter: EVFILT_SIGNAL,
+            flags: EV_ADD | EV_CLEAR,
+            fflags: 0,
+            data: 0,
+            udata: 0xE10,
+            ext: [0; 2],
+        }];
+        let mut out = [Kevent64::default(); 4];
+        let _ = kevent64(sig_kq, &reg, &mut out, true, None)
+            .unwrap_or_else(|_| fail(108, b"E10 register EVFILT_SIGNAL failed"));
+
+        let my_pid = carbyne_sys::os::process::current_pid();
+        for _ in 0..3u8 {
+            carbyne_sys::os::signal::send_to_process(my_pid, Signal::Usr1)
+                .unwrap_or_else(|_| fail(109, b"E10 kill(self, SIGUSR1) failed"));
+        }
+
+        let n = kevent64(sig_kq, &[], &mut out, false, Some(1_000_000_000))
+            .unwrap_or_else(|_| fail(111, b"E10 kevent64 wait failed"));
+        if n == 0 || out[0].filter != EVFILT_SIGNAL || out[0].data != 3 {
+            fail(112, b"E10 EVFILT_SIGNAL did not report count == 3");
+        }
+        let _ = close(sig_kq);
+        restore_signal_handler(Signal::Usr1, prev)
+            .unwrap_or_else(|_| fail(113, b"E10 restore_signal_handler failed"));
+
+        // E11: EVFILT_PROC on live child + already-exited zombie (ESRCH via EV_ERROR) + SIGCHLD=SIG_DFL.
+        let argv = [CStrPtr::from_cstr(c"/usr/bin/true"), CStrPtr::NULL];
+        let envp = [CStrPtr::NULL];
+        let spec = DarwinSpawnSpec {
+            path: c"/usr/bin/true",
+            argv: &argv,
+            envp: &envp,
+            cwd_fd: None,
+            stdin_fd: None,
+            stdout_fd: None,
+            stderr_fd: None,
+            child_sigmask: SignalSet::empty(),
+        };
+        let pid_live = posix_spawn_child(&spec)
+            .unwrap_or_else(|_| fail(114, b"E11 posix_spawn /usr/bin/true failed"));
+        let proc_kq = kqueue().unwrap_or_else(|_| fail(115, b"E11 kqueue failed"));
+        let reg_live = [Kevent64 {
+            ident: u64::from(pid_live),
+            filter: EVFILT_PROC,
+            flags: EV_ADD | EV_ONESHOT,
+            fflags: NOTE_EXIT | NOTE_EXITSTATUS,
+            data: 0,
+            udata: 0xE11,
+            ext: [0; 2],
+        }];
+        let mut pevs = [Kevent64::default(); 4];
+        let n_live = kevent64(proc_kq, &reg_live, &mut pevs, false, Some(2_000_000_000))
+            .unwrap_or_else(|_| fail(116, b"E11 kevent64 live child failed"));
+        if n_live == 0 {
+            fail(117, b"E11 EVFILT_PROC live child timed out");
+        }
+        let status = waitpid_child(pid_live, false)
+            .unwrap_or_else(|_| fail(118, b"E11 waitpid(live) failed"));
+        if status != Some(ChildExitStatus::Exited(0)) {
+            fail(119, b"E11 child exit status != 0");
+        }
+
+        // Now test already-reaped / non-existent PID batched EV_ERROR(ESRCH = 3).
+        let reg_esrch = [Kevent64 {
+            ident: u64::from(pid_live),
+            filter: EVFILT_PROC,
+            flags: EV_ADD | EV_ONESHOT,
+            fflags: NOTE_EXIT | NOTE_EXITSTATUS,
+            data: 0,
+            udata: 0xE112,
+            ext: [0; 2],
+        }];
+        let n_err = kevent64(proc_kq, &reg_esrch, &mut pevs, true, None)
+            .unwrap_or_else(|_| fail(120, b"E11 batched ESRCH kevent64 failed"));
+        if n_err == 0 || (pevs[0].flags & EV_ERROR) == 0 || pevs[0].data != 3 {
+            fail(121, b"E11 expected batched EV_ERROR with ESRCH (3)");
+        }
+        let _ = close(proc_kq);
+    }
+
     pub(crate) fn run(args: &ProcessArgs) -> i32 {
         #[cfg(target_os = "macos")]
         let fds_before = open_fd_count().ok();
@@ -602,6 +697,8 @@ mod darwin_probes {
         probe_e9_e13_kevent64_and_handoff();
         probe_e20_e27_e29_e30_e31_fs(args);
         probe_e28_e29_timer_and_ev_error();
+        #[cfg(target_os = "macos")]
+        probe_e10_e11_signal_and_proc();
 
         #[cfg(target_os = "macos")]
         if let (Some(before), Ok(after)) = (fds_before, open_fd_count())

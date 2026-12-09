@@ -163,10 +163,168 @@ mod os_reactor_tests {
         let _ = ByteBuf::from_uninit_slice(&mut raw);
     }
 
+    #[cfg(all(not(miri), target_vendor = "apple"))]
+    fn test_dns_system_resolver_and_cancel_1000(args: &ProcessArgs) {
+        use core::future::Future;
+        use core::pin::Pin;
+        use core::task::{Context, Poll};
+
+        struct PollOnceThenCancel<F> {
+            inner: Option<F>,
+            polled_once: bool,
+        }
+
+        impl<F: Future> Future for PollOnceThenCancel<F> {
+            type Output = ();
+
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                // SAFETY: `PollOnceThenCancel` is only polled pinned; we project `inner` pinned
+                // and drop it in place before returning `Ready`.
+                #[allow(unsafe_code)]
+                let this = unsafe { self.get_unchecked_mut() };
+                if !this.polled_once {
+                    this.polled_once = true;
+                    if let Some(fut) = this.inner.as_mut() {
+                        // SAFETY: `this` is pinned so `inner` never moves while alive.
+                        #[allow(unsafe_code)]
+                        let pinned = unsafe { Pin::new_unchecked(fut) };
+                        let _ = pinned.poll(cx);
+                    }
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+
+                // Drop the in-flight query mid-flight (triggers `IoFuture::drop` + `DNSServiceRefDeallocate`).
+                this.inner = None;
+                Poll::Ready(())
+            }
+        }
+
+        let Ok(mut map) = MemoryMap::with_config(
+            2 * 1024 * 1024,
+            MapConfig {
+                guard: GuardPolicy::None,
+                huge_pages: HugePagePolicy::None,
+                ..MapConfig::for_page_size(args.page_size())
+            },
+        ) else {
+            carbyne_sys::exit(70);
+        };
+
+        let mut arena = map.arena();
+        let pool_val = IoPool::new_in(&mut arena, IoPoolConfig::page_4k(16, 4096)).unwrap();
+        let pool: &IoPool<'_> = arena.alloc_val(pool_val).unwrap();
+        let mut shard_cfg = ShardConfig::new(ShardId::new(0), Seed::from_u64(0xD15_5757));
+        shard_cfg.max_tasks = 32;
+        shard_cfg.max_timers = 32;
+        shard_cfg.max_inflight_io = 64;
+        let rcfg_u = OsReactorConfig::new(shard_cfg, TimerPrecision::Precise);
+        let mut reactor = OsReactor::new_in(&mut arena, OsClock::from_args(*args), rcfg_u).unwrap();
+
+        let loop_any = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        let (cli_udp, _) = bind_udp_socket(loop_any, false).unwrap();
+        let cli_udp_ref: &_ = arena.alloc_val(cli_udp).unwrap();
+
+        let mut rcfg = ResolverConfig::system();
+        rcfg.per_attempt_timeout = Duration::from_secs_saturating(3);
+        let mut rng = Rng::from_seed(Seed::from_u64(0xD15_5758));
+        let resolver_val = arena.carve_dns_resolver(rcfg, b"", 16, &mut rng).unwrap();
+        let resolver: &_ = arena.alloc_val(resolver_val).unwrap();
+
+        // Warmup mDNSResponder IPC once before recording the open fd baseline so any
+        // libSystem internal lazy fd (if any) is accounted for.
+        let done_warm: &_ = arena.alloc_val(Cell::new(false)).unwrap();
+        let ok_sys: &_ = arena.alloc_val(Cell::new(false)).unwrap();
+        let ctx = reactor.ctx();
+        let _ = ctx.spawn(async move {
+            let io = DnsIo::new(ctx, cli_udp_ref, &carbyne_dns::OsSocketFactory, pool);
+            let mut out1: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
+            let r1 = resolver
+                .resolve_a(&io, &mut rng, "localhost", &mut out1)
+                .await;
+            let s1 = resolver.stats();
+            let mut out2: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
+            let r2 = resolver
+                .resolve_a(&io, &mut rng, "localhost", &mut out2)
+                .await;
+            let s2 = resolver.stats();
+            let has_lo = out1.as_slice().contains(&IpAddr::V4(Ipv4Addr::LOCALHOST));
+            if r1.is_ok()
+                && r2.is_ok()
+                && has_lo
+                && out1.as_slice() == out2.as_slice()
+                && s1.cache_misses == 1
+                && s1.cache_hits == 0
+                && s2.cache_hits == 1
+            {
+                ok_sys.set(true);
+            }
+            done_warm.set(true);
+        });
+
+        for _ in 0..500 {
+            if done_warm.get() {
+                break;
+            }
+            let _ = reactor.tick(true);
+        }
+        check(ok_sys.get(), 71);
+
+        // Drain any remaining synthetic completions before capturing fd baseline.
+        for _ in 0..4 {
+            let _ = reactor.tick(false);
+        }
+        let baseline_fds = carbyne_sys::os::darwin::open_fd_count().unwrap();
+
+        // Cancel 1,000 in-flight `ResolverConfig::system()` queries mid-flight and verify
+        // zero descriptor leaks and full IoPool conservation.
+        let cancel_done: &_ = arena.alloc_val(Cell::new(false)).unwrap();
+        let cancelled_count: &_ = arena.alloc_val(Cell::new(0u32)).unwrap();
+        let mut cancel_rng = Rng::from_seed(Seed::from_u64(0xCA1C_E100));
+        let _ = ctx.spawn(async move {
+            let io = DnsIo::new(ctx, cli_udp_ref, &carbyne_dns::OsSocketFactory, pool);
+            for _ in 0..1_000u32 {
+                let mut out: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
+                let fut = resolver.resolve_a(
+                    &io,
+                    &mut cancel_rng,
+                    "cancel-inflight.carbyne.invalid",
+                    &mut out,
+                );
+                PollOnceThenCancel {
+                    inner: Some(fut),
+                    polled_once: false,
+                }
+                .await;
+                cancelled_count.set(cancelled_count.get() + 1);
+            }
+            cancel_done.set(true);
+        });
+
+        for _ in 0..5_000 {
+            if cancel_done.get() {
+                break;
+            }
+            let _ = reactor.tick(false);
+        }
+        check(cancel_done.get(), 72);
+        check(cancelled_count.get() == 1_000, 73);
+
+        // Flush any queued EV_DELETE changes and verify exact fd & pool conservation.
+        for _ in 0..8 {
+            let _ = reactor.tick(false);
+        }
+        let after_fds = carbyne_sys::os::darwin::open_fd_count().unwrap();
+        check(after_fds == baseline_fds, 74);
+        check(pool.available() == pool.capacity(), 75);
+    }
+
     fn main(args: ProcessArgs) -> i32 {
         let allow_enosys = args.args().any(|a| a == b"--allow-enosys");
         #[cfg(not(miri))]
         test_dns_real_linux_uring_e2e(&args, allow_enosys);
+        #[cfg(all(not(miri), target_vendor = "apple"))]
+        test_dns_system_resolver_and_cancel_1000(&args);
         let _ = allow_enosys;
         let _ = carbyne_sys::write_stdout_all(b"dns_os_suite ok\n");
         0

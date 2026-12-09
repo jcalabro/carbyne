@@ -42,8 +42,8 @@ pub use cap::{
 };
 pub use carbyne_sys::ShardId;
 pub use op::{
-    Completion, CompletionFlags, FILE_STAT_WIRE_BYTES, FileKind, FileStat, Interest, OpCode,
-    OpDescriptor, STAT_PATH_OFFSET, SendAllError, Submission,
+    BlockingWorkFn, Completion, CompletionFlags, FILE_STAT_WIRE_BYTES, FileKind, FileStat,
+    Interest, OpCode, OpDescriptor, STAT_PATH_OFFSET, SendAllError, Submission,
 };
 pub use os::{
     bind_tcp_listener, bind_udp_socket, mkdir_at_sync, open_dir_sync, open_tcp_socket,

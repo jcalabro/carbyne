@@ -42,7 +42,7 @@ mod os_server {
     use carbyne_net::{IpAddr, IpNet, IpPrefixTrie, Ipv4Addr, SocketAddr, SocketAddrV4};
     use carbyne_rand::{Rng, Seed};
     use carbyne_runtime::ops::{Counter, OpenMetricsWriter};
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "ios"))]
     use carbyne_runtime::signal::{Signal, SignalCap, SignalSet};
     use carbyne_runtime::{
         InlineSlabConfig, ShardedConfig, ShardedMaps, ShardedRuntime, SharedTcpListener,
@@ -891,7 +891,7 @@ mod os_server {
                 let ctx = shard.reactor().ctx();
 
                 // Watch SIGINT / SIGTERM on shard 0 for graceful drain across all shards.
-                #[cfg(target_os = "linux")]
+                #[cfg(not(target_os = "ios"))]
                 {
                     let mut term_set = SignalSet::empty();
                     let _ = term_set.insert(Signal::SIGINT);

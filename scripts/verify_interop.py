@@ -632,6 +632,30 @@ h1.listen(0, '127.0.0.1', () => {
 
         if "HTTP_INTEROP_OK mode=h2 hits=1 tls_hs=1" not in r_h2.stdout:
             raise ScriptError(f"carbyne-http H2 client -> Node.js failed: {r_h2.stdout}")
+
+        r_h1_sys = run_cmd(
+            [str(tools.http_interop), "--mode", "h1", "--port", h1_port, "--system-dns"]
+        )
+        if "HTTP_INTEROP_OK mode=h1 hits=1" not in r_h1_sys.stdout:
+            raise ScriptError(
+                f"carbyne-http H1 client (--system-dns) -> Node.js failed: {r_h1_sys.stdout}"
+            )
+
+        # Negative TrustPolicy::System check: ephemeral self-signed OpenSSL CA must be rejected.
+        r_h2_sys_reject = run_cmd(
+            [
+                str(tools.http_interop),
+                "--mode",
+                "h2",
+                "--port",
+                h2_port,
+                "--system-trust",
+                "--system-dns",
+            ],
+            check_rc=False,
+        )
+        if r_h2_sys_reject.returncode == 0:
+            raise ScriptError("http_interop --system-trust unexpectedly accepted untrusted CA")
     finally:
         _stop_proc(node_srv)
 
@@ -1620,6 +1644,12 @@ def _group_d_dns(tools: InteropTools) -> list[str]:
         _stop_proc(dns_srv)
 
     results.append(_check_dns_resolver_vs_py_oracle(tools))
+
+    # Group D3: ResolverConfig::system() (`DNSServiceGetAddrInfo` / `/etc/hosts`).
+    q_sys_a = run_cmd([str(tools.dns_interop), "--query", "localhost", "--system"])
+    if "ips=127.0.0.1" not in q_sys_a.stdout:
+        raise ScriptError(f"dns_interop --system A localhost mismatch: {q_sys_a.stdout!r}")
+    results.append("Group D3: dns_interop --system (ResolverConfig::system() localhost A)")
     return results
 
 

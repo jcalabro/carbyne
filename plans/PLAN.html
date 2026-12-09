@@ -1182,7 +1182,7 @@
             <h4>Platform-Specific Strategy</h4>
             <ul>
               <li><strong><code>wasm32-unknown-unknown</code>:</strong> Linear memory pages back <code>MemoryMap</code>/<code>Arena</code> directly; host imports satisfy the completion ring and <code>Clock</code>/<code>Seed</code> capabilities, enabling identical deterministic execution in browsers, edge runtimes, and Wasmtime.</li>
-              <li><strong><code>macOS</code> (<code>aarch64-apple-darwin</code>):</strong> Links solely against <code>libSystem.B.dylib</code> (Apple's stable kernel ABI contract, as raw XNU syscall numbers are unsupported across macOS point releases); uses <code>mach_vm_map</code> with guard pages, <code>mach_continuous_time</code>, and a <code>kqueue</code> completion adapter over owned <code>Lease</code>s.</li>
+              <li><strong><code>macOS</code> (<code>aarch64-apple-darwin</code>) [COMPLETE]:</strong> Links solely against <code>libSystem.B.dylib</code> (with <code>Security.framework</code> / <code>CoreFoundation.framework</code> dead-stripped unless <code>TrustPolicy::System</code> is referenced); uses <code>mmap</code>/<code>mprotect</code> with 16 KiB guard pages, <code>clock_gettime_nsec_np</code>, <code>KqueueReactor</code> over <code>kevent64</code> + <code>EVFILT_USER</code> wakeups + arena-backed disk workers (<code>F_NOCACHE</code>, <code>F_FULLFSYNC</code>, <code>O_RESOLVE_BENEATH</code>), <code>posix_spawn</code> + <code>EVFILT_PROC</code>, <code>EVFILT_SIGNAL</code>, <code>DNSServiceGetAddrInfo</code>, and worker-pool <code>SecTrustEvaluateWithError</code>.</li>
               <li><strong><code>Windows</code> (<code>x86_64</code> &amp; <code>aarch64</code>):</strong> Zero-CRT PE binaries linking only <code>ntdll.dll</code> / <code>kernel32.dll</code>; uses <code>VirtualAlloc2</code> placeholder splitting for guard pages and native <strong><code>IoRing</code> / <code>IOCP</code></strong>—which is natively completion-based just like <code>io_uring</code>!</li>
             </ul>
           </div>
@@ -1190,7 +1190,7 @@
             <h4>Deliverables &amp; Verification</h4>
             <ul class="checklist">
               <li><span class="tick tick-todo">TODO</span><span><code>wasm32</code> linear-memory <code>MemoryMap</code> &amp; host completion bridge + Wasmtime CI</span></li>
-              <li><span class="tick tick-todo">TODO</span><span><code>aarch64-apple-darwin</code> entrypoint, <code>mach_vm_map</code>, &amp; <code>kqueue</code> completion backend</span></li>
+              <li><span class="tick tick-done">DONE</span><span><code>aarch64-apple-darwin</code> entrypoint, <code>os::*</code> contract, <code>KqueueReactor</code>, processes/signals, &amp; system DNS/TLS integration</span></li>
               <li><span class="tick tick-todo">TODO</span><span>Zero-CRT Windows PE entrypoint, <code>VirtualAlloc2</code>, &amp; <code>IoRing</code>/<code>IOCP</code> backend</span></li>
               <li><span class="tick tick-todo">TODO</span><span>Cross-platform Nix build + CI matrix verifying identical suite pass across all targets</span></li>
             </ul>

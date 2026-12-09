@@ -7,7 +7,12 @@ use crate::os::fs::FallocateMode;
 use crate::os::net::OsSockAddr;
 use crate::sys::Fd;
 
-pub use darwin::Kevent64;
+#[cfg(not(target_os = "ios"))]
+pub use darwin::DarwinSpawnSpec;
+pub use darwin::{
+    Kevent64, MAX_SYSTEM_DNS_ADDRS, SystemDnsAddr, SystemDnsQuery, SystemDnsResult,
+    SystemTrustError,
+};
 
 pub const EVFILT_READ: i16 = darwin::EVFILT_READ;
 pub const EVFILT_WRITE: i16 = darwin::EVFILT_WRITE;
@@ -187,6 +192,86 @@ pub fn net_shutdown(fd: Fd, how: u8) -> Result<(), OsError> {
 #[inline]
 pub fn open_fd_count() -> Result<usize, OsError> {
     darwin::open_fd_count()
+}
+
+/// Spawns a child process via `posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT`, explicit stdio
+/// actions, optional `addfchdir_np`, and reset signal dispositions.
+#[cfg(not(target_os = "ios"))]
+#[inline]
+pub fn posix_spawn_child(spec: &DarwinSpawnSpec<'_>) -> Result<u32, OsError> {
+    darwin::posix_spawn_child(spec)
+}
+
+/// Reaps child `pid` via `waitpid`, returning `Ok(None)` when `nohang` is set and still running.
+#[cfg(not(target_os = "ios"))]
+#[inline]
+pub fn waitpid_child(
+    pid: u32,
+    nohang: bool,
+) -> Result<Option<crate::process::ChildExitStatus>, OsError> {
+    darwin::waitpid_child(pid, nohang)
+}
+
+#[cfg(not(target_os = "ios"))]
+#[must_use]
+#[inline]
+pub const fn signal_to_darwin_signo(signal: crate::signal::Signal) -> i32 {
+    darwin::signal_to_darwin_signo(signal)
+}
+
+#[cfg(not(target_os = "ios"))]
+#[must_use]
+#[inline]
+pub const fn signal_from_darwin_signo(signo: i32) -> Option<crate::signal::Signal> {
+    darwin::signal_from_darwin_signo(signo)
+}
+
+/// Sets process disposition of `signal` to `SIG_IGN` (used by `EVFILT_SIGNAL`), returning the
+/// previous handler value for restoration.
+#[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+#[inline]
+pub fn set_signal_ignore(signal: crate::signal::Signal) -> Result<usize, OsError> {
+    darwin::set_signal_ignore(signal)
+}
+
+/// Restores a previously captured signal handler disposition for `signal`.
+#[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+#[inline]
+pub fn restore_signal_handler(
+    signal: crate::signal::Signal,
+    prev_handler: usize,
+) -> Result<(), OsError> {
+    darwin::restore_signal_handler(signal, prev_handler)
+}
+
+/// Verifies a DER certificate chain against Apple's system trust store (`SecTrustEvaluateWithError`).
+#[inline]
+pub fn verify_system_tls_chain(
+    chain_ders: &[&[u8]],
+    server_name: &str,
+    now_unix_secs: i64,
+) -> Result<(), SystemTrustError> {
+    darwin::verify_system_tls_chain(chain_ders, server_name, now_unix_secs)
+}
+
+/// Encodes a system TLS trust verification request into `dst` for worker-pool offloading.
+#[must_use]
+#[inline]
+pub fn encode_system_trust_request(
+    chain_ders: &[&[u8]],
+    server_name: &str,
+    now_unix_secs: i64,
+    dst: &mut [u8],
+) -> Option<usize> {
+    darwin::encode_system_trust_request(chain_ders, server_name, now_unix_secs, dst)
+}
+
+/// Worker-pool evaluator decoding a request from [`encode_system_trust_request`] and calling
+/// `SecTrustEvaluateWithError`. Returns `0` on success or a non-zero [`SystemTrustError`] code.
+#[must_use]
+#[inline]
+pub fn eval_system_tls_chain_buf(payload: &[u8]) -> u32 {
+    darwin::eval_system_tls_chain_buf(payload)
 }
 
 /// Verifies that the host XNU kernel enforces `O_RESOLVE_BENEATH` (macOS 15.4+ / iOS 18.4+)

@@ -545,11 +545,20 @@ pub struct ClientConfig<'a> {
     pub revocation: RevocationPolicy<'a>,
     pub request_ocsp_staple: bool,
     pub cert_compression: &'a [CertificateCompressionAlgorithm],
+    #[allow(dead_code)]
+    pub(crate) system_eval: Option<carbyne_io::BlockingWorkFn>,
 }
 
 impl<'a> ClientConfig<'a> {
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     #[must_use]
     pub const fn new(trust_policy: TrustPolicy<'a>) -> Self {
+        let system_eval = match trust_policy {
+            TrustPolicy::Custom(_) => None,
+            TrustPolicy::System => crate::platform::system_trust_eval_fn(),
+        };
+
         Self {
             trust_policy,
             kex: KeyExchangePolicy::PqFirst,
@@ -564,12 +573,20 @@ impl<'a> ClientConfig<'a> {
             revocation: RevocationPolicy::OptionalStaple,
             request_ocsp_staple: true,
             cert_compression: &CertificateCompressionAlgorithm::DEFAULTS,
+            system_eval,
         }
     }
 
     /// Creates a strict CNSA 2.0 configuration (`MLKEM1024` + `TLS_AES_256_GCM_SHA384`).
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     #[must_use]
     pub const fn cnsa20(trust_policy: TrustPolicy<'a>) -> Self {
+        let system_eval = match trust_policy {
+            TrustPolicy::Custom(_) => None,
+            TrustPolicy::System => crate::platform::system_trust_eval_fn(),
+        };
+
         Self {
             trust_policy,
             kex: KeyExchangePolicy::Cnsa20,
@@ -584,6 +601,7 @@ impl<'a> ClientConfig<'a> {
             revocation: RevocationPolicy::OptionalStaple,
             request_ocsp_staple: true,
             cert_compression: &CertificateCompressionAlgorithm::DEFAULTS,
+            system_eval,
         }
     }
 
@@ -1134,6 +1152,7 @@ enum Phase {
     ServerWaitClientFinished = 11,
     Connected = 12,
     Failed = 13,
+    ClientWaitSystemTrust = 14,
 }
 
 #[repr(u8)]
@@ -1201,6 +1220,10 @@ pub struct TlsHandshakeScratchWith<C: CryptoProvider> {
     client_auth_requested: bool,
     client_enable_psk: bool,
     sent_ccs: bool,
+    /// When `true`, `tx_wire` temporarily stages the peer's DER certificate chain (whose element
+    /// lengths are in `pending_system_cert_lens`) awaiting out-of-band `TrustPolicy::System`
+    /// verification; `pending_tx()` returns `&[]` until cleared.
+    pending_system_trust_needed: bool,
     client_random: [u8; 32],
     legacy_session_id: [u8; 32],
     legacy_session_id_len: usize,
@@ -1218,6 +1241,7 @@ pub struct TlsHandshakeScratchWith<C: CryptoProvider> {
     tx_wire_pos: usize,
     hs_buf: InlineVec<u8, MAX_HANDSHAKE_MSG_LEN>,
     hs_hi: usize,
+    pending_system_cert_lens: InlineVec<u32, MAX_CHAIN_DEPTH>,
 }
 
 /// Default transient handshake workspace backed by [`NativeCrypto`].
@@ -1278,6 +1302,8 @@ impl<C: CryptoProvider> Zeroize for TlsHandshakeScratchWith<C> {
         self.client_auth_requested = false;
         self.client_enable_psk = false;
         self.sent_ccs = false;
+        self.pending_system_trust_needed = false;
+        self.pending_system_cert_lens.clear();
     }
 }
 
@@ -1308,6 +1334,7 @@ impl<C: CryptoProvider> TlsHandshakeScratchWith<C> {
             client_auth_requested: false,
             client_enable_psk: false,
             sent_ccs: false,
+            pending_system_trust_needed: false,
             client_random: [0u8; 32],
             legacy_session_id: [0u8; 32],
             legacy_session_id_len: 0,
@@ -1325,13 +1352,56 @@ impl<C: CryptoProvider> TlsHandshakeScratchWith<C> {
             tx_wire_pos: 0,
             hs_buf: InlineVec::new(),
             hs_hi: 0,
+            pending_system_cert_lens: InlineVec::new(),
         }
+    }
+
+    fn clear_pending_system_certs(&mut self) {
+        if self.pending_system_trust_needed {
+            self.pending_system_trust_needed = false;
+            self.pending_system_cert_lens.clear();
+            self.tx_wire.clear();
+            self.tx_wire_pos = 0;
+        }
+    }
+
+    /// Populates `out` with zero-copy slices to each staged peer DER certificate (`[leaf, ...]`)
+    /// awaiting async `TrustPolicy::System` verification, returning the certificate count.
+    #[must_use]
+    pub fn pending_system_cert_slices<'s>(
+        &'s self,
+        out: &mut [&'s [u8]; MAX_CHAIN_DEPTH],
+    ) -> usize {
+        if !self.pending_system_trust_needed {
+            return 0;
+        }
+        let mut off = 0usize;
+        let mut count = 0usize;
+        let raw = self.tx_wire.as_slice();
+        for &len_u32 in self.pending_system_cert_lens.as_slice() {
+            let len = len_u32 as usize;
+            let Some(end) = off.checked_add(len) else {
+                break;
+            };
+            let Some(der) = raw.get(off..end) else {
+                break;
+            };
+            if let Some(slot) = out.get_mut(count) {
+                *slot = der;
+                count += 1;
+            }
+            off = end;
+        }
+        count
     }
 
     /// Pending handshake / alert wire bytes ready to transmit to the peer socket.
     #[must_use]
     #[inline]
     pub fn pending_tx(&self) -> &[u8] {
+        if self.pending_system_trust_needed {
+            return &[];
+        }
         self.tx_wire
             .as_slice()
             .get(self.tx_wire_pos..)
@@ -1341,6 +1411,9 @@ impl<C: CryptoProvider> TlsHandshakeScratchWith<C> {
     /// Marks `n` bytes of [`Self::pending_tx`] as transmitted on the wire.
     #[inline]
     pub fn advance_tx(&mut self, n: usize) {
+        if self.pending_system_trust_needed {
+            return;
+        }
         let avail = self.tx_wire.len().saturating_sub(self.tx_wire_pos);
         let take = n.min(avail);
         self.tx_wire_pos += take;
@@ -2247,8 +2320,50 @@ impl<C: CryptoProvider> TlsConnWith<C> {
     /// Feeds incoming raw TCP wire bytes into the client handshake state machine.
     ///
     /// Stops at the exact TLS record boundary where `is_connected()` becomes `true`, returning
-    /// the number of bytes consumed so any coalesced post-handshake records can be processed by
-    /// [`Self::open_connected_record`] or [`Self::feed_connected`] after releasing `hs`.
+    /// Returns `true` when the client handshake has verified the peer's `CertificateVerify` and
+    /// `Finished` messages and is waiting for an out-of-band `TrustPolicy::System` evaluation
+    /// before emitting client `Finished` and transitioning to [`Self::is_connected`].
+    #[must_use]
+    #[inline]
+    pub const fn needs_system_trust_verify(&self) -> bool {
+        matches!(self.phase, Phase::ClientWaitSystemTrust)
+    }
+
+    /// Completes a pending `TrustPolicy::System` certificate verification step.
+    ///
+    /// On `Ok(())`, marks the peer authenticated, derives application traffic keys, emits client
+    /// `Finished`, and transitions to [`Self::is_connected`]. On `Err(err)`, queues the matching
+    /// encrypted fatal TLS alert into `hs.pending_tx()`, marks the connection failed, and returns
+    /// `Err(TlsError::X509(err))`.
+    pub fn complete_system_trust_verify(
+        &mut self,
+        hs: &mut TlsHandshakeScratchWith<C>,
+        result: Result<(), X509Error>,
+        cfg: &ClientConfig<'_>,
+        rng: &mut Rng,
+    ) -> Result<(), TlsError> {
+        if self.phase != Phase::ClientWaitSystemTrust {
+            return Err(TlsError::Internal);
+        }
+
+        hs.clear_pending_system_certs();
+
+        if let Err(err) = result {
+            let alert = x509_error_to_alert(err);
+            let _ = self.queue_fatal_alert_hs(hs, alert);
+            return Err(TlsError::X509(err));
+        }
+
+        self.set_flag(FLAG_PEER_AUTHENTICATED, true);
+        self.client_finish_after_trust(hs, cfg, rng)
+    }
+
+    /// Feeds incoming raw TCP wire bytes into the client handshake state machine.
+    ///
+    /// Stops at the exact TLS record boundary where `is_connected()` or
+    /// `needs_system_trust_verify()` becomes `true`, returning the number of bytes consumed so
+    /// any coalesced post-handshake records can be processed by [`Self::open_connected_record`]
+    /// or [`Self::feed_connected`] after releasing `hs`.
     pub fn feed_client(
         &mut self,
         hs: &mut TlsHandshakeScratchWith<C>,
@@ -2262,12 +2377,16 @@ impl<C: CryptoProvider> TlsConnWith<C> {
             return Err(TlsError::Closed);
         }
 
+        if self.needs_system_trust_verify() {
+            return Err(TlsError::UnsupportedSystemTrust);
+        }
+
         let Some(server_name) = hs.expected_server_name else {
             return Err(TlsError::HandshakeNotComplete);
         };
 
         let mut consumed = 0usize;
-        while !self.is_connected() {
+        while !self.is_connected() && !self.needs_system_trust_verify() {
             let step = hs.fill_next_record(wire_in.get(consumed..).unwrap_or(&[]));
             consumed += step;
             let progressed = self.step_one_client_record(hs, cfg, &server_name, now, rng)?;
@@ -3301,6 +3420,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         hs: &mut TlsHandshakeScratchWith<C>,
         desc: AlertDescription,
     ) -> TlsError {
+        hs.clear_pending_system_certs();
         self.phase = Phase::Failed;
         let alert = [AlertLevel::Fatal as u8, desc as u8];
         if self.write_cipher.is_some() {
@@ -4349,8 +4469,51 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         let trust_store = match cfg.trust_policy {
             TrustPolicy::Custom(store) => store,
             TrustPolicy::System => {
-                let _ = self.queue_fatal_alert_hs(hs, AlertDescription::InternalError);
-                return Err(TlsError::UnsupportedSystemTrust);
+                if leaf_ocsp.is_none()
+                    && matches!(cfg.revocation, RevocationPolicy::RequireValidOcspStaple)
+                {
+                    return Err(self
+                        .queue_fatal_alert_hs(hs, AlertDescription::BadCertificateStatusResponse));
+                }
+
+                let leaf_der = chain.as_slice().first().copied().unwrap_or(&[]);
+                let leaf = match parse_cert_der(leaf_der) {
+                    Ok(cert) => cert,
+                    Err(e) => {
+                        let alert = x509_error_to_alert(e);
+                        let _ = self.queue_fatal_alert_hs(hs, alert);
+                        return Err(TlsError::X509(e));
+                    }
+                };
+                let pk = match CertPublicKeyWith::<C>::from_spki_der(leaf.spki_raw) {
+                    Ok(pk) => pk,
+                    Err(e) => {
+                        let alert = x509_error_to_alert(e);
+                        let _ = self.queue_fatal_alert_hs(hs, alert);
+                        return Err(TlsError::X509(e));
+                    }
+                };
+
+                if !hs.tx_wire.is_empty() {
+                    return Err(self.queue_fatal_alert_hs(hs, AlertDescription::InternalError));
+                }
+                hs.tx_wire_pos = 0;
+                hs.pending_system_cert_lens.clear();
+                for &der in chain.as_slice() {
+                    let Ok(dlen) = u32::try_from(der.len()) else {
+                        hs.tx_wire.clear();
+                        return Err(self.queue_fatal_alert_hs(hs, AlertDescription::BadCertificate));
+                    };
+                    if hs.tx_wire.try_extend_copied(der).is_err()
+                        || hs.pending_system_cert_lens.try_push(dlen).is_err()
+                    {
+                        hs.tx_wire.clear();
+                        hs.pending_system_cert_lens.clear();
+                        return Err(self.queue_fatal_alert_hs(hs, AlertDescription::BadCertificate));
+                    }
+                }
+                hs.pending_system_trust_needed = true;
+                return Ok(pk);
             }
         };
 
@@ -4466,6 +4629,21 @@ impl<C: CryptoProvider> TlsConnWith<C> {
 
         hs.transcript.update(full_msg);
 
+        if hs.pending_system_trust_needed {
+            self.phase = Phase::ClientWaitSystemTrust;
+            return Ok(());
+        }
+
+        self.client_finish_after_trust(hs, cfg, rng)
+    }
+
+    fn client_finish_after_trust(
+        &mut self,
+        hs: &mut TlsHandshakeScratchWith<C>,
+        cfg: &ClientConfig<'_>,
+        rng: &mut Rng,
+    ) -> Result<(), TlsError> {
+        let suite = self.suite.ok_or(TlsError::Internal)?;
         let th_srv_fin = hs.transcript.current_hash(suite);
         let Some(mut ks) = hs.key_schedule.take() else {
             return Err(TlsError::Internal);

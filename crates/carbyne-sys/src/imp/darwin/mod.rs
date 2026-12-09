@@ -1,8 +1,10 @@
 //! Apple Darwin backend over public `libSystem.B.dylib` APIs (macOS 15.4+ / iOS 18.4+).
 
 mod ffi;
+mod security_ffi;
 
 use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use core::marker::PhantomData;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -15,6 +17,10 @@ use crate::os::fs::{
 };
 
 pub use ffi::Kevent64;
+pub use security_ffi::SystemTrustError;
+pub(crate) use security_ffi::{
+    encode_system_trust_request, eval_system_tls_chain_buf, verify_system_tls_chain,
+};
 pub(crate) const EVFILT_READ: i16 = ffi::EVFILT_READ;
 pub(crate) const EVFILT_WRITE: i16 = ffi::EVFILT_WRITE;
 pub(crate) const EVFILT_PROC: i16 = ffi::EVFILT_PROC;
@@ -41,9 +47,9 @@ use crate::os::net::{OsSockAddr, SocketDomain, SocketFlags, SocketProtocol, Sock
 use crate::os::thread::ThreadStart;
 use crate::os::time::ClockId;
 #[cfg(not(target_os = "ios"))]
-use crate::process::ChildExitStatus;
+use crate::process::{CStrPtr, ChildExitStatus};
 #[cfg(not(target_os = "ios"))]
-use crate::signal::Signal;
+use crate::signal::{Signal, SignalSet};
 use crate::sys::{Fd, PageFaults};
 use crate::topology::{CoreInfo, MAX_SHARDS, SINGLE_SHARD_TOPOLOGY, TopologyConfig, TopologyMap};
 
@@ -2135,6 +2141,475 @@ pub(crate) fn process_current_pid() -> u32 {
 pub(crate) fn process_parent_pid() -> u32 {
     // SAFETY: `getppid` never fails and returns the parent process ID.
     u32::try_from(unsafe { ffi::getppid() }).unwrap_or(0)
+}
+
+#[cfg(not(target_os = "ios"))]
+#[derive(Debug, Clone, Copy)]
+pub struct DarwinSpawnSpec<'a> {
+    pub path: &'a CStr,
+    pub argv: &'a [CStrPtr<'a>],
+    pub envp: &'a [CStrPtr<'a>],
+    pub stdin_fd: Option<Fd>,
+    pub stdout_fd: Option<Fd>,
+    pub stderr_fd: Option<Fd>,
+    pub cwd_fd: Option<Fd>,
+    pub child_sigmask: SignalSet,
+}
+
+#[cfg(not(target_os = "ios"))]
+#[allow(unsafe_code, clippy::too_many_lines)]
+pub(crate) fn posix_spawn_child(spec: &DarwinSpawnSpec<'_>) -> Result<u32, OsError> {
+    struct ActionsGuard {
+        raw: ffi::PosixSpawnFileActions,
+    }
+
+    impl Drop for ActionsGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.raw` was initialized by `posix_spawn_file_actions_init`.
+            let _ = unsafe { ffi::posix_spawn_file_actions_destroy(&raw mut self.raw) };
+        }
+    }
+
+    struct AttrGuard {
+        raw: ffi::PosixSpawnAttr,
+    }
+
+    impl Drop for AttrGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.raw` was initialized by `posix_spawnattr_init`.
+            let _ = unsafe { ffi::posix_spawnattr_destroy(&raw mut self.raw) };
+        }
+    }
+
+    if spec.argv.last().is_none_or(|p| !p.is_null())
+        || spec.envp.last().is_none_or(|p| !p.is_null())
+    {
+        return Err(OsError::invalid_input());
+    }
+
+    let mut actions_raw: ffi::PosixSpawnFileActions = core::ptr::null_mut();
+    // SAFETY: `actions_raw` is a valid out-pointer.
+    let rc = unsafe { ffi::posix_spawn_file_actions_init(&raw mut actions_raw) };
+    if rc != 0 {
+        return Err(OsError::from_darwin(rc));
+    }
+    let mut actions = ActionsGuard { raw: actions_raw };
+
+    let mut attr_raw: ffi::PosixSpawnAttr = core::ptr::null_mut();
+    // SAFETY: `attr_raw` is a valid out-pointer.
+    let rc = unsafe { ffi::posix_spawnattr_init(&raw mut attr_raw) };
+    if rc != 0 {
+        return Err(OsError::from_darwin(rc));
+    }
+    let mut attr = AttrGuard { raw: attr_raw };
+
+    let spawn_flags =
+        ffi::POSIX_SPAWN_CLOEXEC_DEFAULT | ffi::POSIX_SPAWN_SETSIGMASK | ffi::POSIX_SPAWN_SETSIGDEF;
+    // SAFETY: `attr.raw` is initialized.
+    let rc = unsafe { ffi::posix_spawnattr_setflags(&raw mut attr.raw, spawn_flags) };
+    if rc != 0 {
+        return Err(OsError::from_darwin(rc));
+    }
+
+    let mut sigmask: u32 = 0;
+    for sig in Signal::ALL {
+        if spec.child_sigmask.contains(*sig) {
+            let signo = sig.to_darwin_signo();
+            if (1..=32).contains(&signo) {
+                sigmask |= 1u32 << (signo - 1);
+            }
+        }
+    }
+    // SAFETY: `attr.raw` is initialized; `sigmask` is a valid `sigset_t`.
+    let rc = unsafe { ffi::posix_spawnattr_setsigmask(&raw mut attr.raw, &raw const sigmask) };
+    if rc != 0 {
+        return Err(OsError::from_darwin(rc));
+    }
+
+    // Reset all maskable signals to `SIG_DFL` in the child (undoing any parent `SIG_IGN`).
+    let sigdefault: u32 = !0u32;
+    // SAFETY: `attr.raw` is initialized; `sigdefault` is a valid `sigset_t`.
+    let rc =
+        unsafe { ffi::posix_spawnattr_setsigdefault(&raw mut attr.raw, &raw const sigdefault) };
+    if rc != 0 {
+        return Err(OsError::from_darwin(rc));
+    }
+
+    for (target_fd, opt_src) in [
+        (0i32, spec.stdin_fd),
+        (1i32, spec.stdout_fd),
+        (2i32, spec.stderr_fd),
+    ] {
+        let rc = match opt_src {
+            None => {
+                // SAFETY: `actions.raw` is initialized; inherit parent stdio descriptor.
+                unsafe {
+                    ffi::posix_spawn_file_actions_addinherit_np(&raw mut actions.raw, target_fd)
+                }
+            }
+            Some(src) if src.raw_inner() == target_fd => {
+                // SAFETY: `actions.raw` is initialized; keep descriptor across `CLOEXEC_DEFAULT`.
+                unsafe {
+                    ffi::posix_spawn_file_actions_addinherit_np(&raw mut actions.raw, target_fd)
+                }
+            }
+            Some(src) => {
+                // SAFETY: `actions.raw` is initialized; `dup2` clears `FD_CLOEXEC` on `target_fd`.
+                unsafe {
+                    ffi::posix_spawn_file_actions_adddup2(
+                        &raw mut actions.raw,
+                        src.raw_inner(),
+                        target_fd,
+                    )
+                }
+            }
+        };
+        if rc != 0 {
+            return Err(OsError::from_darwin(rc));
+        }
+    }
+
+    if let Some(dir_fd) = spec.cwd_fd {
+        // SAFETY: `actions.raw` is initialized; `dir_fd` is a valid open directory descriptor.
+        let rc = unsafe {
+            ffi::posix_spawn_file_actions_addfchdir_np(&raw mut actions.raw, dir_fd.raw_inner())
+        };
+        if rc != 0 {
+            return Err(OsError::from_darwin(rc));
+        }
+    }
+
+    let mut pid: c_int = 0;
+    // SAFETY: `spec.path` is NUL-terminated; `spec.argv` and `spec.envp` are NULL-terminated
+    // pointer tables of NUL-terminated strings; `actions.raw` and `attr.raw` are initialized.
+    let rc = unsafe {
+        ffi::posix_spawn(
+            &raw mut pid,
+            spec.path.as_ptr(),
+            &raw const actions.raw,
+            &raw const attr.raw,
+            spec.argv.as_ptr().cast::<*mut c_char>(),
+            spec.envp.as_ptr().cast::<*mut c_char>(),
+        )
+    };
+    if rc != 0 {
+        return Err(OsError::from_darwin(rc));
+    }
+
+    u32::try_from(pid).map_err(|_| OsError::protocol())
+}
+
+#[cfg(not(target_os = "ios"))]
+#[allow(unsafe_code)]
+pub(crate) fn waitpid_child(pid: u32, nohang: bool) -> Result<Option<ChildExitStatus>, OsError> {
+    let pid_i32 = c_int::try_from(pid).map_err(|_| OsError::invalid_input())?;
+    if pid_i32 <= 0 {
+        return Err(OsError::invalid_input());
+    }
+
+    let flags = if nohang { ffi::WNOHANG } else { 0 };
+    loop {
+        let mut status: c_int = 0;
+        // SAFETY: `pid_i32` is a positive owned child PID; `status` is a writable stack slot.
+        let ret = unsafe { ffi::waitpid(pid_i32, &raw mut status, flags) };
+        if ret < 0 {
+            let err = last_os_error();
+            if !nohang && err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+
+        if ret == 0 {
+            return Ok(None);
+        }
+
+        return Ok(Some(decode_darwin_wait_status(status)));
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+#[must_use]
+#[inline]
+pub(crate) const fn signal_to_darwin_signo(signal: Signal) -> i32 {
+    signal.to_darwin_signo()
+}
+
+#[cfg(not(target_os = "ios"))]
+#[must_use]
+#[inline]
+pub(crate) const fn signal_from_darwin_signo(signo: i32) -> Option<Signal> {
+    Signal::from_darwin_signo(signo)
+}
+
+#[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+#[allow(unsafe_code)]
+pub(crate) fn set_signal_ignore(signal: Signal) -> Result<usize, OsError> {
+    let act = ffi::SigAction {
+        sa_handler: ffi::SIG_IGN,
+        sa_mask: 0,
+        sa_flags: 0,
+    };
+    let mut old = ffi::SigAction {
+        sa_handler: ffi::SIG_DFL,
+        sa_mask: 0,
+        sa_flags: 0,
+    };
+    // SAFETY: `act` and `old` are valid `struct sigaction` values on Darwin.
+    let rc = unsafe { ffi::sigaction(signal.to_darwin_signo(), &raw const act, &raw mut old) };
+    if rc != 0 {
+        return Err(last_os_error());
+    }
+
+    Ok(old.sa_handler)
+}
+
+#[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+#[allow(unsafe_code)]
+pub(crate) fn restore_signal_handler(signal: Signal, prev_handler: usize) -> Result<(), OsError> {
+    let act = ffi::SigAction {
+        sa_handler: prev_handler,
+        sa_mask: 0,
+        sa_flags: 0,
+    };
+    // SAFETY: `act` restores a previously captured `sa_handler` value.
+    let rc = unsafe {
+        ffi::sigaction(
+            signal.to_darwin_signo(),
+            &raw const act,
+            core::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return Err(last_os_error());
+    }
+
+    Ok(())
+}
+
+/// Maximum IP addresses captured from a single Apple `DNSServiceGetAddrInfo` lookup.
+pub const MAX_SYSTEM_DNS_ADDRS: usize = 16;
+
+/// Single IP address returned by [`SystemDnsQuery`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemDnsAddr {
+    V4([u8; 4]),
+    V6([u8; 16]),
+}
+
+/// Caller-pinned result buffer populated by [`SystemDnsQuery::process_result`].
+#[derive(Debug, Clone, Copy)]
+pub struct SystemDnsResult {
+    pub addrs: [Option<SystemDnsAddr>; MAX_SYSTEM_DNS_ADDRS],
+    pub count: usize,
+    pub min_ttl: u32,
+    pub done: bool,
+    pub saw_no_such_record: bool,
+    pub error_code: i32,
+}
+
+impl SystemDnsResult {
+    #[must_use]
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            addrs: [None; MAX_SYSTEM_DNS_ADDRS],
+            count: 0,
+            min_ttl: u32::MAX,
+            done: false,
+            saw_no_such_record: false,
+            error_code: 0,
+        }
+    }
+}
+
+impl Default for SystemDnsResult {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C" fn dns_getaddrinfo_reply(
+    _sd_ref: ffi::DnsServiceRef,
+    flags: u32,
+    _interface_index: u32,
+    error_code: i32,
+    _hostname: *const c_char,
+    address: *const c_void,
+    ttl: u32,
+    context: *mut c_void,
+) {
+    if context.is_null() {
+        return;
+    }
+
+    // SAFETY: `context` was passed by `SystemDnsQuery::start` and points to a live, exclusively
+    // borrowed `SystemDnsResult` for the duration of `DNSServiceProcessResult`.
+    let out = unsafe { &mut *context.cast::<SystemDnsResult>() };
+
+    if error_code == ffi::DNS_SERVICE_ERR_NO_ERROR {
+        if (flags & ffi::DNS_SERVICE_FLAGS_ADD) != 0 && !address.is_null() {
+            // SAFETY: Apple `DNSServiceGetAddrInfo` passes a valid `struct sockaddr` with
+            // `sa_len` at offset 0 and `sa_family` at offset 1.
+            let hdr = unsafe { core::slice::from_raw_parts(address.cast::<u8>(), 2) };
+            let sa_len = usize::from(hdr.first().copied().unwrap_or(0));
+            let sa_family = c_int::from(hdr.get(1).copied().unwrap_or(0));
+            let parsed = if sa_family == ffi::AF_INET && sa_len >= 16 {
+                // SAFETY: `sa_len >= 16` guarantees bytes `0..16` are readable.
+                let raw = unsafe { core::slice::from_raw_parts(address.cast::<u8>(), 16) };
+                raw.get(4..8)
+                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                    .map(SystemDnsAddr::V4)
+            } else if sa_family == ffi::AF_INET6 && sa_len >= 28 {
+                // SAFETY: `sa_len >= 28` guarantees bytes `0..28` are readable.
+                let raw = unsafe { core::slice::from_raw_parts(address.cast::<u8>(), 28) };
+                raw.get(8..24)
+                    .and_then(|s| <[u8; 16]>::try_from(s).ok())
+                    .map(SystemDnsAddr::V6)
+            } else {
+                None
+            };
+
+            if let Some(addr) = parsed {
+                let dup = out
+                    .addrs
+                    .get(..out.count)
+                    .is_some_and(|s| s.contains(&Some(addr)));
+                if !dup && let Some(slot) = out.addrs.get_mut(out.count) {
+                    *slot = Some(addr);
+                    out.count += 1;
+                }
+                if ttl > 0 && ttl < out.min_ttl {
+                    out.min_ttl = ttl;
+                }
+            }
+        }
+    } else if error_code == ffi::DNS_SERVICE_ERR_NO_SUCH_RECORD {
+        out.saw_no_such_record = true;
+    } else if out.error_code == 0 {
+        out.error_code = error_code;
+    }
+
+    if (flags & ffi::DNS_SERVICE_FLAGS_MORE_COMING) == 0 {
+        out.done = true;
+    }
+}
+
+/// Safe RAII handle to an in-flight Apple `DNSServiceGetAddrInfo` query.
+///
+/// Guarantees `DNSServiceRefDeallocate` runs on completion, timeout, or future drop, and statically
+/// pins the caller's [`SystemDnsResult`] via lifetime `'s` so the FFI callback context can never
+/// dangle.
+pub struct SystemDnsQuery<'s> {
+    sd_ref: NonNull<c_void>,
+    sock_fd: Fd,
+    result_ptr: *mut SystemDnsResult,
+    _borrow: PhantomData<&'s mut SystemDnsResult>,
+}
+
+impl core::fmt::Debug for SystemDnsQuery<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SystemDnsQuery")
+            .field("sock_fd", &self.sock_fd)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for SystemDnsQuery<'_> {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: `self.sd_ref` is an owned `DNSServiceRef` returned by `DNSServiceGetAddrInfo`;
+        // deallocating closes its `mDNSResponder` socket and cancels the query before `'s` ends.
+        unsafe {
+            ffi::DNSServiceRefDeallocate(self.sd_ref.as_ptr());
+        }
+    }
+}
+
+impl<'s> SystemDnsQuery<'s> {
+    /// Starts an asynchronous `DNSServiceGetAddrInfo` query for `hostname`, writing results into
+    /// `result` when [`Self::process_result`] is driven upon socket readiness.
+    #[allow(unsafe_code)]
+    pub fn start(
+        hostname: &CStr,
+        want_v4: bool,
+        want_v6: bool,
+        result: &'s mut SystemDnsResult,
+    ) -> Result<Self, OsError> {
+        let mut protocol = 0u32;
+        if want_v4 {
+            protocol |= ffi::DNS_SERVICE_PROTOCOL_IPV4;
+        }
+        if want_v6 {
+            protocol |= ffi::DNS_SERVICE_PROTOCOL_IPV6;
+        }
+        if protocol == 0 {
+            return Err(OsError::invalid_input());
+        }
+
+        *result = SystemDnsResult::new();
+        let result_ptr: *mut SystemDnsResult = result;
+        let mut sd_raw: ffi::DnsServiceRef = core::ptr::null_mut();
+
+        // SAFETY: `hostname` is NUL-terminated; `result_ptr` remains valid and exclusively
+        // borrowed for `'s` until `Self::drop` calls `DNSServiceRefDeallocate`.
+        let err = unsafe {
+            ffi::DNSServiceGetAddrInfo(
+                &raw mut sd_raw,
+                ffi::DNS_SERVICE_FLAGS_TIMEOUT,
+                0,
+                protocol,
+                hostname.as_ptr(),
+                dns_getaddrinfo_reply,
+                result_ptr.cast::<c_void>(),
+            )
+        };
+        if err != ffi::DNS_SERVICE_ERR_NO_ERROR {
+            return Err(OsError::from_carbyne(ErrorKind::Io));
+        }
+
+        let Some(sd_ref) = NonNull::new(sd_raw) else {
+            return Err(OsError::from_carbyne(ErrorKind::Io));
+        };
+
+        // SAFETY: `sd_ref` is a live `DNSServiceRef`.
+        let raw_fd = unsafe { ffi::DNSServiceRefSockFD(sd_ref.as_ptr()) };
+        if raw_fd < 0 {
+            // SAFETY: Release `sd_ref` on socket acquisition failure.
+            unsafe {
+                ffi::DNSServiceRefDeallocate(sd_ref.as_ptr());
+            }
+            return Err(OsError::bad_handle());
+        }
+
+        Ok(Self {
+            sd_ref,
+            sock_fd: Fd::from_raw_inner(raw_fd),
+            result_ptr,
+            _borrow: PhantomData,
+        })
+    }
+
+    /// Returns the `mDNSResponder` Unix-domain socket fd to poll for `READABLE` on `KqueueReactor`.
+    #[must_use]
+    #[inline]
+    pub const fn sock_fd(&self) -> Fd {
+        self.sock_fd
+    }
+
+    /// Reads and dispatches one ready message from `mDNSResponder`, invoking the internal callback.
+    #[allow(unsafe_code)]
+    pub fn process_result(&mut self) -> Result<SystemDnsResult, OsError> {
+        // SAFETY: `self.sd_ref` is live and `self.result_ptr` is uniquely borrowed by `self`.
+        let err = unsafe { ffi::DNSServiceProcessResult(self.sd_ref.as_ptr()) };
+        if err != ffi::DNS_SERVICE_ERR_NO_ERROR {
+            return Err(OsError::from_carbyne(ErrorKind::Io));
+        }
+
+        // SAFETY: `self.result_ptr` is valid and initialized; no active callback runs now.
+        Ok(unsafe { *self.result_ptr })
+    }
 }
 
 #[cfg(target_arch = "aarch64")]

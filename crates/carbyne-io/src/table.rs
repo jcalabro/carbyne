@@ -388,6 +388,9 @@ fn validate_submission_dma(sub: &Submission, dma: &DmaResource<'_>) -> bool {
         | OpDescriptor::MkdirAt { path_len, .. } => dma
             .readable_len()
             .is_some_and(|avail| (path_len as usize).saturating_add(1) <= avail),
+        OpDescriptor::Offload { len, .. } => dma
+            .readable_len()
+            .is_some_and(|avail| (len as usize) <= avail),
         OpDescriptor::RenameAt {
             old_len,
             new_offset,
@@ -415,7 +418,8 @@ fn validate_submission_dma(sub: &Submission, dma: &DmaResource<'_>) -> bool {
         | OpDescriptor::Connect { .. }
         | OpDescriptor::Shutdown { .. }
         | OpDescriptor::AsyncCancel { .. }
-        | OpDescriptor::PollAdd { .. } => dma.is_none(),
+        | OpDescriptor::PollAdd { .. }
+        | OpDescriptor::WaitPid { .. } => dma.is_none(),
     }
 }
 
@@ -431,7 +435,8 @@ const fn clamp_view_dma_len(sub: &Submission, span_len: u32) -> u32 {
         }
         | OpDescriptor::Send { len, .. }
         | OpDescriptor::SendTo { len, .. }
-        | OpDescriptor::RecvFrom { len, .. } => {
+        | OpDescriptor::RecvFrom { len, .. }
+        | OpDescriptor::Offload { len, .. } => {
             if len < span_len {
                 len
             } else {
@@ -2705,9 +2710,11 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
             OpDescriptor::Recv { len, .. }
             | OpDescriptor::Send { len, .. }
             | OpDescriptor::SendTo { len, .. }
-            | OpDescriptor::RecvFrom { len, .. } => (0, len),
+            | OpDescriptor::RecvFrom { len, .. }
+            | OpDescriptor::Offload { len, .. } => (0, len),
             OpDescriptor::AsyncCancel { target_key } => (target_key.to_u64(), 0),
             OpDescriptor::PollAdd { interest, .. } => (u64::from(interest.bits()), 0),
+            OpDescriptor::WaitPid { pid } => (u64::from(pid), 0),
             OpDescriptor::Nop
             | OpDescriptor::Fsync { .. }
             | OpDescriptor::OpenAt2 { .. }

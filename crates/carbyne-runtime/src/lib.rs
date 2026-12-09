@@ -2770,6 +2770,43 @@ impl<'a> ShardCtx<'a> {
         res
     }
 
+    /// Awaits OS process exit notification for `pid` on backends supporting `EVFILT_PROC`.
+    #[allow(dead_code)]
+    pub(crate) async fn wait_pid(
+        self,
+        pid: u32,
+        deadline: Option<Deadline>,
+    ) -> Result<u32, OsError> {
+        let (res, _) = self
+            .submit_io(Submission::wait_pid(pid), DmaResource::None, deadline)
+            .await;
+        res
+    }
+
+    /// Offloads a blocking worker-pool evaluation over `buf[..buf.len()]`, keeping `buf` pinned
+    /// through `Zombie` cancellation until the worker completes.
+    #[allow(clippy::cast_possible_truncation)]
+    pub async fn offload_blocking(
+        self,
+        func: carbyne_io::BlockingWorkFn,
+        buf: IoBuf<'a>,
+        deadline: Option<Deadline>,
+    ) -> (Result<u32, OsError>, Option<IoBuf<'a>>) {
+        let len = buf.len() as u32;
+        let (res, dma) = self
+            .submit_io(
+                Submission::offload(func, len),
+                DmaResource::WriteBuf(buf),
+                deadline,
+            )
+            .await;
+        let returned = match dma {
+            DmaResource::WriteBuf(b) | DmaResource::ReadBuf(b) => Some(b),
+            _ => None,
+        };
+        (res, returned)
+    }
+
     /// Reads `1..=max_len` bytes from a non-seekable stream descriptor (`pipe`, `signalfd`) at
     /// `offset = u64::MAX` into `buf`.
     pub async fn read_stream(

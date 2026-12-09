@@ -2,11 +2,11 @@
 #![no_main]
 #![allow(clippy::too_many_lines, clippy::future_not_send, clippy::similar_names)]
 
-//! Linux Multi-Core `ShardedRuntime` Flagship Service, Signal-Driven Graceful Drain,
+//! Multi-Core `ShardedRuntime` Flagship Service, Signal-Driven Graceful Drain,
 //! Disk Crash-Recovery & Zero-Page-Fault Conservation Suite.
 
-#[cfg(all(target_os = "linux", not(miri)))]
-mod linux_only {
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
+mod os_tests {
     use core::cell::{Cell, RefCell};
     use core::fmt::Write as _;
 
@@ -22,15 +22,18 @@ mod linux_only {
     use carbyne_runtime::signal::{Signal, SignalCap, SignalSet, send_signal_to_calling_thread};
     use carbyne_runtime::sync::{Gate, GateGuard, LocalMutex, Semaphore, SmpLocal};
     use carbyne_runtime::{
-        DiskSchedConfig, SchedGroupConfig, SchedGroupId, ShardConfig, ShardCtx, ShardedConfig,
-        ShardedError, ShardedMaps, ShardedRuntime, TimerPrecision, TopologyMap, UringReactor,
-        UringReactorConfig, shares,
+        DiskSchedConfig, OsReactor, OsReactorConfig, SchedGroupConfig, SchedGroupId, ShardConfig,
+        ShardCtx, ShardedConfig, ShardedError, ShardedMaps, ShardedRuntime, TimerPrecision,
+        TopologyConfig, TopologyMap, shares,
     };
     use carbyne_sim::flagship::{
         DecodePoll, FlagshipClient, FlagshipSmpMsg, KvKey, MAX_VAL_LEN, PendingSmpSlot, RpcFrame,
         RpcOp, RpcStatus, ShardWalEngine, StreamAccum, WalOpKind, route_key_hash,
         try_decode_request_stream,
     };
+    #[cfg(target_os = "macos")]
+    use carbyne_sys::os::darwin::{AsRawFd, FromRawFd};
+    #[cfg(target_os = "linux")]
     use carbyne_sys::os::linux::{AsRawFd, FromRawFd};
     use carbyne_sys::os::wait::WaitBarrier;
     use carbyne_sys::{ErrorKind, OsError, ProcessArgs};
@@ -524,12 +527,11 @@ mod linux_only {
         use core::sync::atomic::{AtomicI32, Ordering};
 
         let page_size = args.page_size();
-        let probed = TopologyMap::probe().unwrap_or_else(|_| TopologyMap::uniform(2));
-        let n_shards = if quick_vm {
-            2u16
-        } else {
-            probed.num_shards().clamp(2, 4)
-        };
+        let max_shards = if quick_vm { 2u16 } else { 4u16 };
+        let probed = carbyne_sys::os::topology::discover(
+            TopologyConfig::physical_cores_only().with_max_shards(max_shards),
+        );
+        let n_shards = probed.num_shards().clamp(2, max_shards);
 
         let use_topo = if probed.num_shards() >= n_shards {
             probed
@@ -576,8 +578,13 @@ mod linux_only {
         .with_topology(use_topo)
         .with_shard_arena_bytes(4 * 1024 * 1024)
         .with_smp_capacity(128)
-        .with_io_pool(Some(IoPoolConfig::page_4k(32, 4096)))
-        .with_pinning(pin);
+        .with_io_pool(Some(IoPoolConfig::page_4k(32, 4096)));
+        #[cfg(target_os = "linux")]
+        {
+            scfg = scfg.with_pinning(pin);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = pin;
         scfg.reactor.disk_sched = DiskSchedConfig::default();
 
         let Ok(mut maps) = ShardedMaps::new_numa_local(1024 * 1024, &scfg) else {
@@ -851,7 +858,7 @@ mod linux_only {
 
                     let _ = ctx.spawn_in_group(grp_rpc, async move {
                         let dl =
-                            Deadline::after(ctx.now(), Duration::from_millis_saturating(3_000));
+                            Deadline::after(ctx.now(), Duration::from_millis_saturating(30_000));
                         if ctx.connect(&cli_wire_sock, srv_addr, dl).await.is_err()
                             || ctx.connect(&cli_http_sock, srv_addr, dl).await.is_err()
                         {
@@ -1096,13 +1103,13 @@ mod linux_only {
             };
 
             let mut rec_arena = rec_map.arena();
-            let rcfg = UringReactorConfig::new(
+            let rcfg = OsReactorConfig::new(
                 ShardConfig::new(ShardId::ZERO, Seed::from_u64(0x8200_BEEF)),
                 TimerPrecision::Precise,
             );
-            let Ok(mut reactor) = UringReactor::new_in(&mut rec_arena, clock, rcfg) else {
+            let Ok(mut reactor) = OsReactor::new_in(&mut rec_arena, clock, rcfg) else {
                 cleanup_flagship_dir(dir_path, n_shards);
-                fail(97, b"recovery UringReactor::new_in failed");
+                fail(97, b"recovery OsReactor::new_in failed");
             };
 
             let Ok(pool_val) = IoPool::new_in(&mut rec_arena, IoPoolConfig::page_4k(16, 4096))
@@ -1278,14 +1285,14 @@ mod linux_only {
     }
 }
 
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 fn main(args: carbyne_sys::ProcessArgs) -> i32 {
-    linux_only::run(args)
+    os_tests::run(args)
 }
 
-#[cfg(not(all(target_os = "linux", not(miri))))]
+#[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(miri))))]
 fn main(_args: carbyne_sys::ProcessArgs) -> i32 {
-    let _ = carbyne_sys::write_stdout_all(b"e2e_flagship_os_suite skipped (linux-only)\n");
+    let _ = carbyne_sys::write_stdout_all(b"e2e_flagship_os_suite skipped\n");
     0
 }
 

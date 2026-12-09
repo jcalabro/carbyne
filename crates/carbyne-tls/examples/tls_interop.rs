@@ -707,28 +707,34 @@ mod os_driver {
             let sni_str =
                 core::str::from_utf8(get_opt(b"--sni").unwrap_or(b"localhost")).expect("sni");
             let sni = ServerName::parse(sni_str).expect("server name");
-            let ca_path = get_opt(b"--ca").expect("--ca required");
+            let use_system_trust = has_flag(b"--system-trust");
+            let trust_policy = if use_system_trust {
+                TrustPolicy::System
+            } else {
+                let ca_path = get_opt(b"--ca").expect("--ca or --system-trust required");
 
-            let Ok(ca_certs) = load_pem_certs_into_arena(ca_path, &mut arena) else {
-                let _ = write_stderr_all(b"failed to load --ca\n");
-                return 10;
-            };
+                let Ok(ca_certs) = load_pem_certs_into_arena(ca_path, &mut arena) else {
+                    let _ = write_stderr_all(b"failed to load --ca\n");
+                    return 10;
+                };
 
-            let mut trust_val = TrustStore::new();
-            for &c in ca_certs.as_slice() {
-                if trust_val.add_der(c).is_err() {
-                    let _ = write_stderr_all(b"invalid CA cert\n");
-                    return 11;
+                let mut trust_val = TrustStore::new();
+                for &c in ca_certs.as_slice() {
+                    if trust_val.add_der(c).is_err() {
+                        let _ = write_stderr_all(b"invalid CA cert\n");
+                        return 11;
+                    }
                 }
-            }
 
-            let trust: &_ = arena.alloc_val(trust_val).expect("trust");
+                let trust: &_ = arena.alloc_val(trust_val).expect("trust");
+                TrustPolicy::Custom(trust)
+            };
 
             let do_resume = has_flag(b"--resume");
             let sess_cache_val = TlsSessionCache::new_in(&mut arena, 8).expect("sess_cache");
             let sess_cache: &_ = arena.alloc_val(RefCell::new(sess_cache_val)).expect("sc");
 
-            let mut ccfg_val = ClientConfig::new(TrustPolicy::Custom(trust))
+            let mut ccfg_val = ClientConfig::new(trust_policy)
                 .with_kex(kex)
                 .with_ciphers(ciphers)
                 .with_alpn(alpn_list.as_slice());

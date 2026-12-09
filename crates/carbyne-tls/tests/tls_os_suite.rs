@@ -229,9 +229,385 @@ mod os_reactor_tests {
         invariant!(ok_flag.get());
     }
 
+    #[cfg(target_vendor = "apple")]
+    fn test_darwin_system_trust_and_cancel_1000(args: &ProcessArgs) {
+        use core::future::Future;
+        use core::pin::Pin;
+        use core::task::{Context, Poll};
+
+        use carbyne_crypto::EcdsaP256SigningKey;
+        use carbyne_time::Duration;
+        use carbyne_tls::{KeyExchangePolicy, TlsConn, TlsError, TlsStreamError, X509Error};
+
+        struct CancelMidHandshake<F> {
+            inner: Option<F>,
+            polls: u8,
+            cancel_at: u8,
+        }
+
+        impl<F: Future> Future for CancelMidHandshake<F> {
+            type Output = ();
+
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                // SAFETY: `CancelMidHandshake` is pinned; we project `inner` pinned and drop it
+                // in place when `polls >= cancel_at`.
+                #[allow(unsafe_code)]
+                let this = unsafe { self.get_unchecked_mut() };
+                if this.polls >= this.cancel_at {
+                    this.inner = None;
+                    return Poll::Ready(());
+                }
+                this.polls += 1;
+                if let Some(fut) = this.inner.as_mut() {
+                    // SAFETY: `this` is pinned so `inner` never moves while alive.
+                    #[allow(unsafe_code)]
+                    let pinned = unsafe { Pin::new_unchecked(fut) };
+                    if pinned.poll(cx).is_ready() {
+                        this.inner = None;
+                        return Poll::Ready(());
+                    }
+                }
+                Poll::Pending
+            }
+        }
+
+        invariant!(size_of::<TlsConn>() <= 1024);
+
+        let mut map = MemoryMap::with_config(
+            16 * 1024 * 1024,
+            MapConfig {
+                guard: GuardPolicy::None,
+                huge_pages: HugePagePolicy::None,
+                ..MapConfig::for_args(args)
+            },
+        )
+        .expect("darwin sys trust map");
+        let mut arena = map.arena();
+        let pool_val =
+            IoPool::new_in(&mut arena, IoPoolConfig::page_4k(32, 16 * 1024)).expect("16k io pool");
+        let pool: &IoPool<'_> = arena.alloc_val(pool_val).expect("pool ref");
+        let pools_val = arena.carve_tls_pools(4, 4, 4).expect("tls pools");
+        let pools: &_ = arena.alloc_val(pools_val).expect("tls pools ref");
+
+        let mut shard_cfg = ShardConfig::new(ShardId::new(0), Seed::from_u64(0xDA71_7150));
+        shard_cfg.max_tasks = 64;
+        shard_cfg.max_timers = 64;
+        shard_cfg.max_inflight_io = 128;
+        let rcfg_u = OsReactorConfig::new(shard_cfg, TimerPrecision::Precise);
+        let mut reactor =
+            OsReactor::new_in(&mut arena, OsClock::from_args(*args), rcfg_u).expect("reactor");
+
+        let mut rng = rng_u64(0xDA71_5757);
+        let root_k = TlsSigningKey::EcdsaP256(EcdsaP256SigningKey::generate(&mut rng));
+        let leaf_k_valid = TlsSigningKey::EcdsaP256(EcdsaP256SigningKey::generate(&mut rng));
+        let leaf_k_expired = TlsSigningKey::EcdsaP256(EcdsaP256SigningKey::generate(&mut rng));
+        let leaf_k_wrongsan = TlsSigningKey::EcdsaP256(EcdsaP256SigningKey::generate(&mut rng));
+
+        let mut der_valid = [0u8; 4096];
+        let len_valid = build_cert_into(
+            &CertBuilderParams {
+                serial: 10,
+                subject_cn: "ephemeral-valid",
+                issuer_cn: "ephemeral-root",
+                not_before: UnixTimestamp::from_secs(NOT_BEFORE),
+                not_after: UnixTimestamp::from_secs(NOT_AFTER),
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["localhost"],
+                san_ips: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            },
+            &leaf_k_valid,
+            &root_k,
+            &mut rng,
+            &mut der_valid,
+        );
+
+        let mut der_expired = [0u8; 4096];
+        let len_expired = build_cert_into(
+            &CertBuilderParams {
+                serial: 11,
+                subject_cn: "ephemeral-expired",
+                issuer_cn: "ephemeral-root",
+                not_before: UnixTimestamp::from_secs(NOT_BEFORE - 10 * 86_400),
+                not_after: UnixTimestamp::from_secs(NOW_UNIX - 3_600),
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["localhost"],
+                san_ips: &[],
+            },
+            &leaf_k_expired,
+            &root_k,
+            &mut rng,
+            &mut der_expired,
+        );
+
+        let mut der_wrongsan = [0u8; 4096];
+        let len_wrongsan = build_cert_into(
+            &CertBuilderParams {
+                serial: 12,
+                subject_cn: "ephemeral-wrongsan",
+                issuer_cn: "ephemeral-root",
+                not_before: UnixTimestamp::from_secs(NOT_BEFORE),
+                not_after: UnixTimestamp::from_secs(NOT_AFTER),
+                is_ca: false,
+                path_len: None,
+                server_auth: true,
+                client_auth: false,
+                san_dns: &["other.example.invalid"],
+                san_ips: &[],
+            },
+            &leaf_k_wrongsan,
+            &root_k,
+            &mut rng,
+            &mut der_wrongsan,
+        );
+
+        let s_valid = arena.alloc_copied(len_valid, 0u8).expect("sv");
+        s_valid.copy_from_slice(&der_valid[..len_valid]);
+        let s_expired = arena.alloc_copied(len_expired, 0u8).expect("se");
+        s_expired.copy_from_slice(&der_expired[..len_expired]);
+        let s_wrongsan = arena.alloc_copied(len_wrongsan, 0u8).expect("sw");
+        s_wrongsan.copy_from_slice(&der_wrongsan[..len_wrongsan]);
+
+        let k_valid: &_ = arena.alloc_val(leaf_k_valid).expect("kv");
+        let k_expired: &_ = arena.alloc_val(leaf_k_expired).expect("ke");
+        let k_wrongsan: &_ = arena.alloc_val(leaf_k_wrongsan).expect("kw");
+
+        let id_valid: &_ = arena
+            .alloc_val(TlsIdentity::new(&[s_valid], k_valid).expect("idv"))
+            .expect("idvr");
+        let id_expired: &_ = arena
+            .alloc_val(TlsIdentity::new(&[s_expired], k_expired).expect("ide"))
+            .expect("ider");
+        let id_wrongsan: &_ = arena
+            .alloc_val(TlsIdentity::new(&[s_wrongsan], k_wrongsan).expect("idw"))
+            .expect("idwr");
+
+        let scfg_valid: &_ = arena.alloc_val(ServerConfig::new(id_valid)).expect("scfgv");
+        let scfg_expired: &_ = arena
+            .alloc_val(ServerConfig::new(id_expired))
+            .expect("scfge");
+        let scfg_wrongsan: &_ = arena
+            .alloc_val(ServerConfig::new(id_wrongsan))
+            .expect("scfgw");
+
+        let mut ccfg_val = ClientConfig::new(TrustPolicy::System);
+        ccfg_val.kex = KeyExchangePolicy::X25519Only;
+        let ccfg: &_ = arena.alloc_val(ccfg_val).expect("ccfg");
+
+        let (listener, listen_addr) = bind_tcp_listener(
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+            128,
+            false,
+        )
+        .expect("bind");
+        let listener_ref: &_ = arena.alloc_val(listener).expect("lref");
+
+        // 1. Negative cases: untrusted root, expired cert, mismatched SAN.
+        let neg_done: &_ = arena.alloc_val(Cell::new(false)).unwrap();
+        let neg_ok: &_ = arena.alloc_val(Cell::new(false)).unwrap();
+        let ctx = reactor.ctx();
+        let _ = ctx.spawn(async move {
+            let mut srng = rng_u64(0x1001);
+            let cfgs = [scfg_valid, scfg_expired, scfg_wrongsan];
+            for scfg in cfgs {
+                let conn = ctx.accept(listener_ref, None).await.expect("accept neg");
+                let mut srv_tls = pools.acquire_session().expect("srv sess");
+                let res = TlsStream::accept_pooled(
+                    ctx,
+                    pool,
+                    conn,
+                    &mut srv_tls,
+                    pools,
+                    scfg,
+                    now_ts(),
+                    &mut srng,
+                    Some(ctx.deadline_in(Duration::from_secs_saturating(5))),
+                )
+                .await;
+                if let Ok(stream) = res {
+                    let (c, _) = stream.into_inner();
+                    let _ = ctx.close_raw(c.into_raw(), None).await;
+                }
+            }
+        });
+
+        let _ = ctx.spawn(async move {
+            let mut crng = rng_u64(0x2002);
+            let sni = ServerName::parse("localhost").expect("sni");
+            let expected = [
+                X509Error::UnknownIssuer,
+                X509Error::Expired,
+                X509Error::HostnameMismatch,
+            ];
+            let mut all_matched = true;
+            for want in expected {
+                let sock = open_tcp_socket(carbyne_net::IpVersion::V4).expect("cli sock");
+                ctx.connect(&sock, listen_addr, None)
+                    .await
+                    .expect("connect");
+                let mut cli_tls = pools.acquire_session().expect("cli sess");
+                let res = TlsStream::connect_pooled(
+                    ctx,
+                    pool,
+                    sock,
+                    &mut cli_tls,
+                    pools,
+                    ccfg,
+                    &sni,
+                    now_ts(),
+                    &mut crng,
+                    Some(ctx.deadline_in(Duration::from_secs_saturating(5))),
+                )
+                .await;
+                if !matches!(res, Err(TlsStreamError::Tls(TlsError::X509(e))) if e == want) {
+                    all_matched = false;
+                }
+            }
+            neg_ok.set(all_matched);
+            neg_done.set(true);
+        });
+
+        for _ in 0..5_000 {
+            if neg_done.get() {
+                break;
+            }
+            let _ = reactor.tick(true);
+        }
+        invariant!(neg_done.get());
+        invariant!(neg_ok.get());
+
+        // Drain any remaining completions before capturing the open fd baseline (this also
+        // warms up Security.framework / trustd XPC channels so lazy system fds are baseline).
+        for _ in 0..16 {
+            let _ = reactor.tick(false);
+        }
+        let baseline_fds = carbyne_sys::os::darwin::open_fd_count().expect("fd count");
+
+        // 2. Cancel 1,000 in-flight `TrustPolicy::System` handshakes mid-flight and assert
+        // zero descriptor leaks, zero leaked `IoBuf`s, and zero leaked `TlsHandshakeScratch`.
+        let cancel_srv_done: &_ = arena.alloc_val(Cell::new(false)).unwrap();
+        let cancel_cli_done: &_ = arena.alloc_val(Cell::new(false)).unwrap();
+        let cancelled_total: &_ = arena.alloc_val(Cell::new(0u32)).unwrap();
+
+        let _ = ctx.spawn(async move {
+            let mut srng = rng_u64(0x3003);
+            for _ in 0..1_000u32 {
+                let Ok(conn) = ctx
+                    .accept(
+                        listener_ref,
+                        Some(ctx.deadline_in(Duration::from_secs_saturating(10))),
+                    )
+                    .await
+                else {
+                    break;
+                };
+                let mut srv_tls = pools.acquire_session().expect("srv sess");
+                let res = TlsStream::accept_pooled(
+                    ctx,
+                    pool,
+                    conn,
+                    &mut srv_tls,
+                    pools,
+                    scfg_valid,
+                    now_ts(),
+                    &mut srng,
+                    Some(ctx.deadline_in(Duration::from_secs_saturating(2))),
+                )
+                .await;
+                if let Ok(stream) = res {
+                    let (c, _) = stream.into_inner();
+                    let _ = ctx.close_raw(c.into_raw(), None).await;
+                }
+            }
+            cancel_srv_done.set(true);
+        });
+
+        let _ = ctx.spawn(async move {
+            let mut crng = rng_u64(0x4004);
+            let sni = ServerName::parse("localhost").expect("sni");
+            for i in 0..1_000u32 {
+                let sock = open_tcp_socket(carbyne_net::IpVersion::V4).expect("cli sock");
+                if ctx
+                    .connect(
+                        &sock,
+                        listen_addr,
+                        Some(ctx.deadline_in(Duration::from_secs_saturating(5))),
+                    )
+                    .await
+                    .is_err()
+                {
+                    let _ = ctx.close_raw(sock.into_raw(), None).await;
+                    break;
+                }
+                let mut cli_tls = pools.acquire_session().expect("cli sess");
+                let cancel_at = u8::try_from((i % 4) + 1).unwrap_or(1);
+                let fut = TlsStream::connect_pooled(
+                    ctx,
+                    pool,
+                    sock,
+                    &mut cli_tls,
+                    pools,
+                    ccfg,
+                    &sni,
+                    now_ts(),
+                    &mut crng,
+                    Some(ctx.deadline_in(Duration::from_secs_saturating(2))),
+                );
+                CancelMidHandshake {
+                    inner: Some(fut),
+                    polls: 0,
+                    cancel_at,
+                }
+                .await;
+                cancelled_total.set(cancelled_total.get() + 1);
+            }
+            cancel_cli_done.set(true);
+        });
+
+        for _ in 0..50_000 {
+            if cancel_srv_done.get() && cancel_cli_done.get() {
+                break;
+            }
+            let _ = reactor.tick(true);
+        }
+        invariant!(cancel_cli_done.get());
+        invariant!(cancel_srv_done.get());
+        invariant_eq!(cancelled_total.get(), 1_000);
+
+        // Wait for any Zombie `Offload` worker ops and detached closes to drain completely.
+        for _ in 0..500 {
+            if pool.available() == pool.capacity()
+                && pools.handshakes.available() == pools.handshakes.capacity()
+                && pools.sessions.available() == pools.sessions.capacity()
+                && carbyne_sys::os::darwin::open_fd_count().unwrap_or(usize::MAX) == baseline_fds
+            {
+                break;
+            }
+            let _ = reactor.tick(false);
+        }
+
+        invariant_eq!(pool.available(), pool.capacity());
+        invariant_eq!(pools.handshakes.available(), pools.handshakes.capacity());
+        invariant_eq!(pools.sessions.available(), pools.sessions.capacity());
+        let after_fds = carbyne_sys::os::darwin::open_fd_count().expect("fd count after");
+        invariant_eq!(after_fds, baseline_fds);
+
+        let _ = carbyne_sys::os::fs::close(match listener_ref.raw_handle() {
+            carbyne_io::RawIoHandle::OsFd(fd) => fd,
+            _ => carbyne_sys::exit(209),
+        });
+    }
+
     pub(crate) fn run(args: &ProcessArgs) -> i32 {
         let allow_enosys = args.args().any(|a| a == b"--allow-enosys");
         test_linux_uring_e2e(args, allow_enosys);
+        #[cfg(target_vendor = "apple")]
+        test_darwin_system_trust_and_cancel_1000(args);
         let _ = write_stdout_all(b"tls_os_suite ok\n");
         0
     }

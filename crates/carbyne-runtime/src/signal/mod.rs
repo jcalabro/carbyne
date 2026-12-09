@@ -159,7 +159,8 @@ impl SignalCap {
         }
 
         let max_bytes = max_records * SIGNAL_WIRE_BYTES;
-        let (res, out_buf) = ctx.read_stream(self.handle, buf, max_bytes, deadline).await;
+        let (res, out_buf) =
+            crate::platform::read_signal_stream(self.handle, ctx, buf, max_bytes, deadline).await;
         match res {
             Ok(n_bytes) if n_bytes >= SIGNAL_WIRE_BYTES => {
                 (Ok(n_bytes / SIGNAL_WIRE_BYTES), out_buf)
@@ -180,9 +181,9 @@ impl SignalCap {
             return (Err(OsError::invalid_input()), buf);
         }
 
-        let (res, out_buf) = ctx
-            .read_stream(self.handle, buf, SIGNAL_WIRE_BYTES, deadline)
-            .await;
+        let (res, out_buf) =
+            crate::platform::read_signal_stream(self.handle, ctx, buf, SIGNAL_WIRE_BYTES, deadline)
+                .await;
         match res {
             Ok(n) if n >= SIGNAL_WIRE_BYTES => {
                 let mut one = [SignalInfo::new(Signal::SIGINT); 1];

@@ -2,29 +2,66 @@
 #![no_main]
 #![deny(unsafe_code)]
 
-//! Linux Live `signalfd4`, `clone3(CLONE_PIDFD)` + `execveat`, and Multi-Thread Swarm Determinism Suite.
+//! Live Signal (`signalfd4`/`EVFILT_SIGNAL`), Process (`clone3`/`posix_spawn` + `EVFILT_PROC`),
+//! and Multi-Thread Swarm Determinism Suite.
 
-#[cfg(all(target_os = "linux", not(miri)))]
-mod linux_only {
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
+mod os_tests {
     use core::cell::Cell;
 
     use carbyne_alloc::{MapConfig, MemoryMap};
     use carbyne_bytes::ByteBuf;
     use carbyne_cli::parse_utf8;
-    use carbyne_io::{FileCap, IoPool, IoPoolConfig, ShardId};
-    use carbyne_path::{DirFd, FileMode, LeafName, OpenHow, ResolveFlags};
+    #[cfg(target_os = "linux")]
+    use carbyne_io::FileCap;
+    use carbyne_io::{IoPool, IoPoolConfig, ShardId};
+    #[cfg(target_os = "linux")]
+    use carbyne_path::OpenHow;
+    use carbyne_path::{DirFd, FileMode, LeafName, ResolveFlags};
     use carbyne_rand::Seed;
     use carbyne_runtime::process::{
         ExecutableSpec, ExitStatus, ProcessCommand, SpawnError, StdioSpec,
     };
     use carbyne_runtime::signal::{Signal, SignalInfo, SignalSet, send_signal_to_calling_thread};
+    #[cfg(target_os = "linux")]
     use carbyne_runtime::uring::KernelCapMask;
-    use carbyne_runtime::{ShardConfig, TimerPrecision, UringReactor, UringReactorConfig};
+    use carbyne_runtime::{OsReactor, OsReactorConfig, ShardConfig, TimerPrecision};
     use carbyne_sim::run_cli as sim_run_cli;
     use carbyne_sim::{SwarmCampaignConfig, SwarmProgress, SwarmProgressReporter, SwarmRunner};
+    #[cfg(target_os = "linux")]
     use carbyne_sys::os::linux::{AuxKey, restore_sigmask};
     use carbyne_sys::{ErrorKind, Fd, ProcessArgs};
     use carbyne_time::{Clock, Deadline, Duration, OsClock};
+
+    fn self_exe_path(args: &ProcessArgs) -> &'static [u8] {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = args;
+            b"/proc/self/exe"
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for entry in carbyne_sys::os::darwin::apple_strings(&args.start_info()) {
+                if let Some(rest) = entry.strip_prefix(b"executable_path=")
+                    && !rest.is_empty()
+                {
+                    return rest;
+                }
+            }
+            args.args().next().unwrap_or(b"")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn restore_signals(saved: carbyne_sys::os::linux::SigSet) {
+        let _ = restore_sigmask(saved);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::large_types_passed_by_value)]
+    fn restore_signals(saved: carbyne_runtime::signal::SavedDispositions) {
+        let _ = saved.restore();
+    }
 
     fn fail(code: i32, msg: &[u8]) -> ! {
         let _ = carbyne_sys::write_stderr_all(b"process_signal_cli_os_suite FAIL: ");
@@ -123,7 +160,7 @@ mod linux_only {
             let mut scratch = map.arena();
             let leaf_argv: &[&[u8]] = &[b"carbyne_child", b"--child-mode", b"env-override-leaf"];
             let overrides: &[&[u8]] = &[b"CARBYNE_OVERRIDE=from_child"];
-            let cmd = ProcessCommand::new(ExecutableSpec::Path(b"/proc/self/exe"), leaf_argv)
+            let cmd = ProcessCommand::new(ExecutableSpec::Path(self_exe_path(&args)), leaf_argv)
                 .with_env(overrides)
                 .inherit_env_from(args)
                 .stdin(StdioSpec::Null)
@@ -192,13 +229,16 @@ mod linux_only {
 
     #[cfg(not(miri))]
     #[allow(clippy::too_many_lines)]
-    fn verify_live_linux_signals_and_processes_tier(
+    fn verify_live_signals_and_processes_tier(
         args: ProcessArgs,
         clock: OsClock,
-        cap_mask: KernelCapMask,
+        #[cfg(target_os = "linux")] cap_mask: KernelCapMask,
         tier_idx: usize,
         allow_enosys: bool,
     ) -> bool {
+        #[cfg(target_os = "macos")]
+        let fds_before = carbyne_sys::os::darwin::open_fd_count().ok();
+
         let page_size = args.page_size();
         let Ok(mut map) =
             MemoryMap::with_config(8 * 1024 * 1024, MapConfig::for_page_size(page_size))
@@ -223,12 +263,15 @@ mod linux_only {
 
         let mut scfg = ShardConfig::new(ShardId::ZERO, Seed::from_u64(0x8181));
         scfg.register_debug_root = false;
-        let rcfg = UringReactorConfig::new(scfg, TimerPrecision::Precise).with_cap_mask(cap_mask);
+        #[cfg(target_os = "linux")]
+        let rcfg = OsReactorConfig::new(scfg, TimerPrecision::Precise).with_cap_mask(cap_mask);
+        #[cfg(target_os = "macos")]
+        let rcfg = OsReactorConfig::new(scfg, TimerPrecision::Precise);
 
-        let mut reactor = match UringReactor::new_in(&mut arena, clock, rcfg) {
+        let mut reactor = match OsReactor::new_in(&mut arena, clock, rcfg) {
             Ok(r) => r,
             Err(carbyne_runtime::RuntimeError::UnsupportedKernel) if allow_enosys => return false,
-            Err(_) => fail(64, b"UringReactor::new_in failed"),
+            Err(_) => fail(64, b"OsReactor::new_in failed"),
         };
 
         let _ = reactor.register_io_pool(pool);
@@ -255,7 +298,7 @@ mod linux_only {
         if send_signal_to_calling_thread(Signal::SIGUSR1).is_err()
             || send_signal_to_calling_thread(Signal::SIGUSR2).is_err()
         {
-            let _ = restore_sigmask(saved_sigmask);
+            restore_signals(saved_sigmask);
             fail(67, b"send_signal_to_calling_thread failed");
         }
 
@@ -307,12 +350,12 @@ mod linux_only {
         });
 
         if reactor.run_until_done().is_err() || !sig_verified.get() {
-            let _ = restore_sigmask(saved_sigmask);
+            restore_signals(saved_sigmask);
             fail(75, b"live SignalCap reactor run failed");
         }
 
         // 2. Live `ProcessCommand` (`clone3(CLONE_PIDFD)` + `execveat` + pipes + `pidfd_send_signal`):
-        let self_exe: &[u8] = b"/proc/self/exe";
+        let self_exe: &[u8] = self_exe_path(&args);
         let proc_done: &_ = arena
             .alloc_val(Cell::new(false))
             .unwrap_or_else(|_| fail(76, b"alloc proc_done failed"));
@@ -356,7 +399,7 @@ mod linux_only {
         let Ok(work_dir_cap) =
             carbyne_io::open_dir_sync(DirFd::CWD, dir_name.as_bytes(), ResolveFlags::NONE)
         else {
-            let _ = restore_sigmask(saved_sigmask);
+            restore_signals(saved_sigmask);
             fail(77, b"open_dir_sync work_dir failed");
         };
 
@@ -364,14 +407,15 @@ mod linux_only {
             .alloc_val(work_dir_cap)
             .unwrap_or_else(|_| fail(78, b"alloc work_dir_cap failed"));
 
-        // Open `/proc/self/exe` as an `O_RDONLY | O_CLOEXEC` `FileCap` to test `ExecutableSpec::File` (`AT_EMPTY_PATH`)!
-        let self_file_opt: Option<&FileCap> = {
+        // Open `/proc/self/exe` as an `O_RDONLY | O_CLOEXEC` `FileCap` on Linux to test `ExecutableSpec::File` (`AT_EMPTY_PATH`)!
+        #[cfg(target_os = "linux")]
+        let self_file_cap: &FileCap = {
             let f_cell: &_ = arena
                 .alloc_val(Cell::new(None::<FileCap>))
                 .unwrap_or_else(|_| fail(79, b"alloc f_cell failed"));
             let Ok(root_dir) = carbyne_io::open_dir_sync(DirFd::CWD, b"/", ResolveFlags::NONE)
             else {
-                let _ = restore_sigmask(saved_sigmask);
+                restore_signals(saved_sigmask);
                 fail(79, b"open_dir_sync / failed");
             };
             let root_ref: &_ = arena
@@ -408,13 +452,30 @@ mod linux_only {
 
             let _ = reactor.run_until_done();
             let f_slot = f_cell.take();
-            f_slot.and_then(|fc| arena.alloc_val(fc).ok().map(|r| &*r))
+            let Some(fc) = f_slot.and_then(|fc| arena.alloc_val(fc).ok().map(|r| &*r)) else {
+                restore_signals(saved_sigmask);
+                fail(80, b"opening /proc/self/exe as FileCap failed");
+            };
+            fc
         };
 
-        let Some(self_file_cap) = self_file_opt else {
-            let _ = restore_sigmask(saved_sigmask);
-            fail(80, b"opening /proc/self/exe as FileCap failed");
-        };
+        #[cfg(target_os = "macos")]
+        {
+            let _ = reactor.spawn(async move {
+                let Some(b) = pool.acquire_one() else {
+                    return;
+                };
+                let c_how = carbyne_path::OpenHow::create_read_write(FileMode::PRIVATE_FILE);
+                let (mo, b2) = ctx
+                    .open_file_at(work_dir_ref, b"cwd_marker", c_how, None, b, None)
+                    .await;
+                drop(b2);
+                if let Ok(mf) = mo {
+                    let _ = ctx.close_raw(mf.into_raw(), None).await;
+                }
+            });
+            let _ = reactor.run_until_done();
+        }
 
         // Test A: Non-existent binary via `spawn_in` returns `SpawnError::Os` (`ErrorKind::NotFound`).
         let missing_cmd = ProcessCommand::new(
@@ -426,7 +487,7 @@ mod linux_only {
             missing_cmd.spawn_in(&mut scratch),
             Err(SpawnError::Os(e)) if e.kind() == ErrorKind::NotFound
         ) {
-            let _ = restore_sigmask(saved_sigmask);
+            restore_signals(saved_sigmask);
             fail(
                 81,
                 b"expected ENOENT from O_CLOEXEC status pipe on missing binary",
@@ -441,7 +502,11 @@ mod linux_only {
             };
 
             let echo_argv: &[&[u8]] = &[b"carbyne_child", b"--child-mode", b"echo"];
-            let echo_cmd = ProcessCommand::new(ExecutableSpec::File(self_file_cap), echo_argv)
+            #[cfg(target_os = "linux")]
+            let echo_spec = ExecutableSpec::File(self_file_cap);
+            #[cfg(target_os = "macos")]
+            let echo_spec = ExecutableSpec::Path(self_exe);
+            let echo_cmd = ProcessCommand::new(echo_spec, echo_argv)
                 .stdin(StdioSpec::Piped)
                 .stdout(StdioSpec::Piped)
                 .stderr(StdioSpec::Piped);
@@ -613,7 +678,7 @@ mod linux_only {
         });
 
         let run_ok = reactor.run_until_done().is_ok() && proc_done.get();
-        let _ = restore_sigmask(saved_sigmask);
+        restore_signals(saved_sigmask);
         if let Ok(tmp) = carbyne_io::open_dir_sync(DirFd::CWD, b"/tmp", ResolveFlags::NONE)
             && let carbyne_io::RawIoHandle::OsFd(tfd) = tmp.into_raw()
         {
@@ -627,6 +692,91 @@ mod linux_only {
 
         if !run_ok {
             fail(99, b"live ProcessCommand reactor run failed");
+        }
+
+        // M3 cancellation & zombie-free stress check: spawn 200 short-lived & hanging children,
+        // cancel in-flight `wait()` futures mid-flight, reap cleanly, and verify 0 fd leaks!
+        #[cfg(target_os = "macos")]
+        {
+            let stress_ok: &_ = arena
+                .alloc_val(Cell::new(false))
+                .unwrap_or_else(|_| fail(112, b"alloc stress_ok failed"));
+            let mut stress_scratch_map =
+                MemoryMap::with_config(256 * 1024, MapConfig::for_page_size(args.page_size()))
+                    .unwrap_or_else(|_| fail(113, b"stress scratch map failed"));
+            let _ = reactor.spawn(async move {
+                let exit_argv: &[&[u8]] = &[b"carbyne_child", b"--child-mode", b"exit-42"];
+                let hang_argv: &[&[u8]] = &[b"carbyne_child", b"--child-mode", b"hang"];
+                for i in 0u32..200 {
+                    let mut stress_scratch = stress_scratch_map.arena();
+                    if i % 4 == 0 {
+                        // Spawn hanging child, cancel its `wait()` via immediate deadline, kill + reap!
+                        let cmd = ProcessCommand::new(ExecutableSpec::Path(self_exe), hang_argv)
+                            .stdin(StdioSpec::Piped)
+                            .stdout(StdioSpec::Null)
+                            .stderr(StdioSpec::Null);
+                        let Ok(mut sp) = cmd.spawn_in(&mut stress_scratch) else {
+                            return;
+                        };
+                        let dl = Deadline::after(ctx.now(), Duration::from_micros_saturating(50));
+                        let _ = sp.child.wait(ctx, dl).await;
+                        let _ = sp.child.send_signal(Signal::SIGKILL);
+                        let Ok(ExitStatus::Signaled(Signal::SIGKILL)) =
+                            sp.child.wait(ctx, None).await
+                        else {
+                            return;
+                        };
+                        // Reaped handle must reject subsequent `send_signal` (cannot hit recycled PID).
+                        if !sp
+                            .child
+                            .send_signal(Signal::SIGTERM)
+                            .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+                        {
+                            return;
+                        }
+                    } else {
+                        // Spawn fast-exiting child (`exit-42`) to exercise both live & zombie ESRCH `EVFILT_PROC`!
+                        let cmd = ProcessCommand::new(ExecutableSpec::Path(self_exe), exit_argv)
+                            .stdin(StdioSpec::Null)
+                            .stdout(StdioSpec::Null)
+                            .stderr(StdioSpec::Null);
+                        let Ok(mut sp) = cmd.spawn_in(&mut stress_scratch) else {
+                            return;
+                        };
+                        if sp.child.wait(ctx, None).await != Ok(ExitStatus::Exited(42)) {
+                            return;
+                        }
+                    }
+                }
+                stress_ok.set(true);
+            });
+            if reactor.run_until_done().is_err() || !stress_ok.get() {
+                fail(114, b"200-child cancellation/reap stress check failed");
+            }
+        }
+
+        drop(reactor);
+        if pool.available() != pool.capacity() {
+            fail(115, b"IoPool buffer leaked in process_signal_cli_os_suite");
+        }
+        let _ = sig_cap_ref;
+        let _ = work_dir_ref;
+        #[cfg(target_os = "macos")]
+        {
+            // Close owned `sig_cap_ref` and `work_dir_ref`? They live in `arena` (no Drop); close raw handles
+            // before comparing `open_fd_count`!
+            if let carbyne_io::RawIoHandle::OsFd(sfd) = sig_cap_ref.raw_handle() {
+                let _ = carbyne_sys::os::fs::close(sfd);
+            }
+            if let carbyne_io::RawIoHandle::OsFd(wfd) = work_dir_ref.raw_handle() {
+                let _ = carbyne_sys::os::fs::close(wfd);
+            }
+            if let (Some(before), Ok(after)) =
+                (fds_before, carbyne_sys::os::darwin::open_fd_count())
+                && before != after
+            {
+                fail(116, b"open fd count leaked in process_signal_cli_os_suite");
+            }
         }
 
         if pool.available() != pool.capacity() {
@@ -715,7 +865,7 @@ mod linux_only {
         ];
 
         let sim_env: &[&[u8]] = &[b"CARBYNE_TEST_SIM_CLI=1"];
-        let cmd = ProcessCommand::new(ExecutableSpec::Path(b"/proc/self/exe"), sim_argv)
+        let cmd = ProcessCommand::new(ExecutableSpec::Path(self_exe_path(&args)), sim_argv)
             .with_env(sim_env)
             .stdin(StdioSpec::Null)
             .stdout(StdioSpec::Piped)
@@ -793,6 +943,7 @@ mod linux_only {
             }
         }
 
+        #[cfg(target_os = "linux")]
         let _ = AuxKey::EXECFN;
     }
 
@@ -803,6 +954,7 @@ mod linux_only {
 
         let mut iter = args.args().skip(1);
         let mut allow_enosys = false;
+        #[cfg(target_os = "linux")]
         let mut quick_vm = false;
 
         while let Some(arg) = iter.next() {
@@ -816,27 +968,40 @@ mod linux_only {
 
             if arg == b"--allow-enosys" {
                 allow_enosys = true;
-                quick_vm = true;
+                #[cfg(target_os = "linux")]
+                {
+                    quick_vm = true;
+                }
             } else if arg == b"--quick-vm" {
-                quick_vm = true;
+                #[cfg(target_os = "linux")]
+                {
+                    quick_vm = true;
+                }
             }
         }
 
         let clock = OsClock::from_args(args);
-        let tiers = if quick_vm {
-            &[KernelCapMask::ALL, KernelCapMask::TIER3_BASELINE][..]
-        } else {
-            &[
-                KernelCapMask::ALL,
-                KernelCapMask::TIER2_MODERN_LTS,
-                KernelCapMask::TIER3_BASELINE,
-            ][..]
-        };
+        #[cfg(target_os = "linux")]
+        {
+            let tiers = if quick_vm {
+                &[KernelCapMask::ALL, KernelCapMask::TIER3_BASELINE][..]
+            } else {
+                &[
+                    KernelCapMask::ALL,
+                    KernelCapMask::TIER2_MODERN_LTS,
+                    KernelCapMask::TIER3_BASELINE,
+                ][..]
+            };
 
-        for (idx, &mask) in tiers.iter().enumerate() {
-            if !verify_live_linux_signals_and_processes_tier(args, clock, mask, idx, allow_enosys) {
-                break;
+            for (idx, &mask) in tiers.iter().enumerate() {
+                if !verify_live_signals_and_processes_tier(args, clock, mask, idx, allow_enosys) {
+                    break;
+                }
             }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = verify_live_signals_and_processes_tier(args, clock, 0, allow_enosys);
         }
 
         if !allow_enosys {
@@ -848,14 +1013,14 @@ mod linux_only {
     }
 }
 
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 fn main(args: carbyne_sys::ProcessArgs) -> i32 {
-    linux_only::run(args)
+    os_tests::run(args)
 }
 
-#[cfg(not(all(target_os = "linux", not(miri))))]
+#[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(miri))))]
 fn main(_args: carbyne_sys::ProcessArgs) -> i32 {
-    let _ = carbyne_sys::write_stdout_all(b"process_signal_cli_os_suite skipped (linux-only)\n");
+    let _ = carbyne_sys::write_stdout_all(b"process_signal_cli_os_suite skipped\n");
     0
 }
 
