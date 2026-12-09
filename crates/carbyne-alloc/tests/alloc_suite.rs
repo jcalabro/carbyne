@@ -975,8 +975,7 @@ fn test_scratch_zeroize_all(args: &ProcessArgs) -> Result<(), i32> {
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
-fn test_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
+fn test_error_formatting_and_zero_init() -> Result<(), i32> {
     use core::error::Error as _;
 
     struct SmallBuf {
@@ -1004,10 +1003,8 @@ fn test_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
         }
     }
 
-    // Align::HUGE_1G constant arithmetic.
     check(Align::HUGE_1G.as_usize() == 1024 * 1024 * 1024, 240)?;
 
-    // Display and Error::source for MapError and AllocError.
     let mut b = SmallBuf::new();
     let _ = write!(b, "{}", MapError::InvalidSize);
     check(!b.as_str().is_empty(), 241)?;
@@ -1018,7 +1015,6 @@ fn test_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
     let _ = write!(b2, "{}", AllocError::OutOfMemory);
     check(!b2.as_str().is_empty(), 244)?;
 
-    // zero_init_slice must zero dirty non-ZST bytes and handle empty/ZST slices.
     let mut dirty = [MaybeUninit::new(0xA5u8); 8];
     let zeroed = carbyne_alloc::zero_init_slice(&mut dirty);
     check(zeroed.iter().all(|&x| x == 0), 245)?;
@@ -1030,7 +1026,10 @@ fn test_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
     let mut zst_arr = [MaybeUninit::<()>::uninit(); 4];
     check(carbyne_alloc::zero_init_slice(&mut zst_arr).len() == 4, 247)?;
 
-    // MemoryMap accessors and boundary checks.
+    Ok(())
+}
+
+fn test_map_config_and_arena_splits(args: &ProcessArgs) -> Result<(), i32> {
     let mut cfg = MapConfig::for_args(args);
     cfg.guard = GuardPolicy::None;
     let map_no_guard = MemoryMap::with_config(4096, cfg).map_err(|_| 248)?;
@@ -1044,7 +1043,6 @@ fn test_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
     check(map.has_guard_pages(), 253)?;
     check(map.page_size() == args.page_size().max(4096), 254)?;
 
-    // MAX_ALLOC_BYTES boundary checks on MemoryMap::with_config.
     let over_max = (isize::MAX as usize) + 1;
     check(
         MemoryMap::new(over_max, args).err() == Some(MapError::InvalidSize),
@@ -1056,7 +1054,6 @@ fn test_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
         MemoryMap::with_config(4096, huge_ps).err() == Some(MapError::InvalidPageSize),
         256,
     )?;
-    // Size <= isize::MAX that rounds up past isize::MAX.
     check(
         MemoryMap::new(isize::MAX as usize, args).err() == Some(MapError::InvalidSize),
         257,
@@ -1066,13 +1063,11 @@ fn test_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
         let mut root = map.arena();
         let base_align = root.base_alignment();
 
-        // Exact base_align boundary on split and carve_scratch.
         let sub = root.split(64, base_align).map_err(|_| 258)?;
         check(sub.remaining() == 64, 259)?;
         let scratch = root.carve_scratch(128, base_align).map_err(|_| 260)?;
         check(scratch.capacity() == 128, 261)?;
 
-        // split_array with N=4 and unaligned bytes_each exercises stride and index math.
         let mut arr_arena = root.split(4096, Align::CACHE_LINE).map_err(|_| 262)?;
         let parts: [carbyne_alloc::Arena<'_>; 4] = arr_arena
             .split_array::<4>(33, Align::CACHE_LINE)
@@ -1080,7 +1075,6 @@ fn test_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
         for p in &parts {
             check(p.remaining() == 33, 264)?;
         }
-        // split_array MAX_ALLOC_BYTES boundary.
         check(
             arr_arena
                 .split_array::<2>(over_max / 2 + 1, Align::BYTE)
@@ -1088,9 +1082,19 @@ fn test_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
                 == Some(AllocError::LayoutOverflow),
             265,
         )?;
+    }
 
-        // alloc_zeroed_aligned / alloc_uninit_aligned with count == 0 (non-ZST) and ZST (count > 0)
-        // on a 1-byte-misaligned exhausted arena so falling through to split_raw would OOM.
+    map.unmap().map_err(|_| 302)?;
+    Ok(())
+}
+
+fn test_arena_zero_sized_and_layout_bounds(args: &ProcessArgs) -> Result<(), i32> {
+    let over_max = (isize::MAX as usize) + 1;
+    let mut map = MemoryMap::new(16_384, args).map_err(|_| 266)?;
+    {
+        let mut root = map.arena();
+
+        // Zero-length and ZST allocations must succeed even on a misaligned exhausted arena.
         let mut tight = root.split(1, Align::BYTE).map_err(|_| 266)?;
         let _ = tight.alloc_uninit::<u8>(1).map_err(|_| 266)?;
         check(
@@ -1124,15 +1128,12 @@ fn test_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
             273,
         )?;
 
-        // checked_slice_bytes MAX_ALLOC_BYTES guard (does not overflow usize, but > isize::MAX).
         check(
             root.alloc_uninit::<u64>((isize::MAX as usize) / 8 + 1)
                 .err()
                 == Some(AllocError::LayoutOverflow),
             273,
         )?;
-
-        // split_raw and ensure_chunks_fit boundaries (tight padding check catches `-` -> `+`/`/`).
         check(
             root.split_raw(over_max, Align::BYTE).err() == Some(AllocError::LayoutOverflow),
             274,
@@ -1167,23 +1168,26 @@ fn test_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
                 == Some(AllocError::OutOfMemory),
             278,
         )?;
+    }
 
-        // Pool methods: try_acquire_uninit, try_acquire_zeroed, try_acquire_copied,
-        // acquire_one_with, release_uninit_batch, find_first_some (4-wide), Lease::eq.
+    map.unmap().map_err(|_| 302)?;
+    Ok(())
+}
+
+fn test_pool_batch_and_lease_equality(args: &ProcessArgs) -> Result<(), i32> {
+    let mut map = MemoryMap::new(16_384, args).map_err(|_| 279)?;
+    {
+        let mut root = map.arena();
         let pool = root.carve_pool::<u64>(6).map_err(|_| 279)?;
 
-        // acquire_one_with
         let l1 = pool.acquire_one_with(|| 0x1234_5678).ok_or(280)?;
         let l2 = pool.acquire_one_with(|| 0x1234_5678).ok_or(281)?;
         let l3 = pool.acquire_one_with(|| 0x9999_0000).ok_or(282)?;
-        check(*l1 == 0x1234_5678, 283)?;
-        check(l1 == l2, 284)?;
-        check(l1 != l3, 285)?;
+        check(*l1 == 0x1234_5678 && l1 == l2 && l1 != l3, 283)?;
         drop(l1);
         drop(l2);
         drop(l3);
 
-        // try_acquire_uninit: exact capacity, under capacity, over capacity.
         let mut ubatch: [Option<Lease<'_, MaybeUninit<u64>>>; 6] = [const { None }; 6];
         pool.try_acquire_uninit(&mut ubatch).map_err(|_| 286)?;
         check(pool.available() == 0, 287)?;
@@ -1202,11 +1206,12 @@ fn test_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
             293,
         )?;
 
-        // try_acquire_zeroed / try_acquire_copied: exact, under capacity, and over capacity.
         let mut zbatch: [Option<Lease<'_, u64>>; 6] = [const { None }; 6];
         pool.try_acquire_zeroed(&mut zbatch).map_err(|_| 294)?;
-        check(pool.available() == 0, 295)?;
-        check(pool.release_batch(&mut zbatch) == 6, 296)?;
+        check(
+            pool.available() == 0 && pool.release_batch(&mut zbatch) == 6,
+            295,
+        )?;
         let mut zsmall: [Option<Lease<'_, u64>>; 2] = [const { None }; 2];
         pool.try_acquire_zeroed(&mut zsmall).map_err(|_| 296)?;
         check(
@@ -1214,16 +1219,17 @@ fn test_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
             296,
         )?;
         pool.try_acquire_copied(&mut zbatch, 77).map_err(|_| 297)?;
-        check(pool.available() == 0, 298)?;
-        check(pool.release_batch(&mut zbatch) == 6, 299)?;
+        check(
+            pool.available() == 0 && pool.release_batch(&mut zbatch) == 6,
+            298,
+        )?;
         pool.try_acquire_copied(&mut zsmall, 88).map_err(|_| 299)?;
         check(
             pool.available() == 4 && pool.release_batch(&mut zsmall) == 2,
             299,
         )?;
 
-        // find_first_some: exercise each lane of the 4-wide prefix scan and multi-Some pairs
-        // so bitwise `|` cannot be mutated to `^` or `&`.
+        // Pre-existing leases in any combination of output lanes must be released before refilling.
         for pattern in [
             [true, false, false, false],
             [false, true, false, false],
@@ -1240,7 +1246,6 @@ fn test_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
                     slots[idx] = pool.acquire_one_with(|| 9);
                 }
             }
-            // Calling acquire_copied on `slots` must clear all pre-existing leases via find_first_some.
             let got = pool.acquire_copied(&mut slots, 42);
             check(got == 4 && pool.available() == 2, 300)?;
             let _ = pool.release_batch(&mut slots);
@@ -1259,7 +1264,10 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_pool_drop_reentrancy_and_rollback(args)?;
     test_miri_aliasing_traits_and_boundaries(args)?;
     test_scratch_zeroize_all(args)?;
-    test_mutation_gaps(args)?;
+    test_error_formatting_and_zero_init()?;
+    test_map_config_and_arena_splits(args)?;
+    test_arena_zero_sized_and_layout_bounds(args)?;
+    test_pool_batch_and_lease_equality(args)?;
     test_e2e_engine_simulation(args)?;
     test_property_invariants(args)?;
     test_swarm_fuzzer(args)?;

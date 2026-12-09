@@ -2856,11 +2856,9 @@ fn test_dit_guard() {
     invariant!(supported);
 }
 
-#[allow(clippy::similar_names)]
-fn test_crypto_mutation_gaps() {
-    use carbyne_crypto::{AeadTag, Nonce96, hmac_sha384, hmac_sha512};
+fn test_aead_in_place_and_tamper_rejection() {
+    use carbyne_crypto::{AeadTag, Nonce96};
 
-    // 1. Aes256Gcm & Aes128Gcm: open_in_place, encrypt_in_place, decrypt_in_place, var-nonce.
     let key256 = [0x42u8; 32];
     let key128 = [0x24u8; 16];
     let nonce = [0x11u8; 12];
@@ -2874,17 +2872,14 @@ fn test_crypto_mutation_gaps() {
     invariant!(gcm256.encrypt_in_place(&nonce, aad, &mut buf).is_ok());
     invariant_eq!(buf.len(), pt.len() + 16);
     invariant!(buf.as_bytes()[..pt.len()] != *pt);
-    // Tampered tag MUST fail decrypt_in_place.
     let mut bad_raw = [core::mem::MaybeUninit::<u8>::uninit(); 128];
     let mut bad_buf = ByteBuf::from_uninit_slice(&mut bad_raw);
     let _ = bad_buf.put_slice(buf.as_bytes());
     bad_buf.as_mut_bytes()[pt.len()] ^= 1;
     invariant!(gcm256.decrypt_in_place(&nonce, aad, &mut bad_buf).is_err());
-    // Valid decrypt_in_place restores exact plaintext.
     invariant!(gcm256.decrypt_in_place(&nonce, aad, &mut buf).is_ok());
     invariant_eq!(buf.as_bytes(), pt);
 
-    // open_in_place on Aes256Gcm & Aes128Gcm (valid + tampered).
     let mut ct = [0u8; 23];
     ct.copy_from_slice(pt);
     let Ok(tag256) = gcm256.encrypt_in_place_detached(&nonce, aad, &mut ct) else {
@@ -2947,7 +2942,6 @@ fn test_crypto_mutation_gaps() {
     );
     invariant_eq!(&ct, pt);
 
-    // Variable-length nonce encrypt/decrypt (valid + tampered + empty nonce rejected).
     let var_nonce = [0x77u8; 16];
     buf.clear();
     let _ = buf.put_slice(pt);
@@ -2977,7 +2971,6 @@ fn test_crypto_mutation_gaps() {
     );
     invariant_eq!(buf.as_bytes(), pt);
 
-    // 2. ChaCha20Poly1305: encrypt_in_place, decrypt_in_place.
     let cc = ChaCha20Poly1305::new(&key256);
     buf.clear();
     let _ = buf.put_slice(pt);
@@ -2988,36 +2981,11 @@ fn test_crypto_mutation_gaps() {
     invariant!(cc.decrypt_in_place(&nonce, aad, &mut bad_buf).is_err());
     invariant!(cc.decrypt_in_place(&nonce, aad, &mut buf).is_ok());
     invariant_eq!(buf.as_bytes(), pt);
+}
 
-    // 3. Ed25519: verify (valid + tampered), to_bytes, PartialEq, from_spki_der.
-    let sk = Ed25519SigningKey::from_bytes(&[0x55u8; 32]);
-    let vk = sk.verifying_key();
-    let Ok(vk2) = Ed25519VerifyingKey::from_bytes(&vk.to_bytes()) else {
-        invariant!(false);
-        return;
-    };
-    let vk_other = Ed25519SigningKey::from_bytes(&[0x66u8; 32]).verifying_key();
-    invariant!(vk == vk2 && vk != vk_other);
-    invariant!(vk.to_bytes() != [0u8; 32] && vk.to_bytes() != [1u8; 32]);
-    let sig = sk.sign(b"ed25519 msg");
-    invariant!(sig.to_bytes() != [0u8; 64] && sig.to_bytes() != [1u8; 64]);
-    invariant!(vk.verify(b"ed25519 msg", &sig).is_ok());
-    invariant!(vk.verify(b"tampered", &sig).is_err());
-    let mut bad_sig_bytes = sig.to_bytes();
-    bad_sig_bytes[0] ^= 1;
-    invariant!(
-        vk.verify(b"ed25519 msg", &Ed25519Signature::from_bytes(bad_sig_bytes))
-            .is_err()
-    );
-    // Invalid SPKI DER must fail.
-    invariant!(Ed25519VerifyingKey::from_spki_der(&[0u8; 44]).is_err());
+fn test_hmac_verify_and_hkdf_derive() {
+    use carbyne_crypto::{hmac_sha384, hmac_sha512};
 
-    // 4. X25519PublicKey::to_bytes.
-    let xsk = X25519SecretKey::from_bytes([0x33u8; 32]);
-    let xpk = xsk.public_key();
-    invariant!(xpk.to_bytes() != [0u8; 32] && xpk.to_bytes() != [1u8; 32]);
-
-    // 5. Hmac::verify_tag (valid + tampered), hmac_sha384, hmac_sha512.
     let mut mac = HmacSha256::new(b"secret-key");
     mac.update(b"payload");
     let tag = mac.finalize();
@@ -3035,36 +3003,18 @@ fn test_crypto_mutation_gaps() {
     let h512 = hmac_sha512(b"key", b"data");
     invariant!(h512 != [0u8; 64] && h512 != [1u8; 64]);
 
-    // 6. Hkdf::derive (valid + empty salt + over-max output rejected).
     let mut okm = [0u8; 32];
     invariant!(HkdfSha256::derive(Some(b""), b"ikm", b"info", &mut okm).is_ok());
     invariant!(okm != [0u8; 32]);
     let mut okm_none = [0u8; 32];
     invariant!(HkdfSha256::derive(None, b"ikm", b"info", &mut okm_none).is_ok());
     invariant_eq!(okm, okm_none);
+}
 
-    // 7. ASN.1 DER OID and BIT STRING validation.
-    // Malformed OID (truncated base-128 continuation bit set on last byte) must fail.
-    let mut bad_oid_rd = DerReader::new(&[0x06, 0x02, 0x2A, 0x86]);
-    invariant!(bad_oid_rd.read_oid().is_err());
-    // BIT STRING with non-zero unused bits in last byte must fail.
-    let mut bad_bs_rd = DerReader::new(&[0x03, 0x02, 0x01, 0x01]);
-    invariant!(bad_bs_rd.read_bit_string().is_err());
-
-    // 8. Error Display impls.
-    let mut fmt = StackFmt {
-        buf: [0; 64],
-        len: 0,
-    };
-    let _ = write!(fmt, "{}", Ed25519Error::InvalidSignature);
-    invariant!(fmt.len > 0);
-    fmt.len = 0;
-    let _ = write!(fmt, "{LowOrderPointError}");
-    invariant!(fmt.len > 0);
-
-    // 9. subtle.rs: ct_eq (slice + array), Choice/u16/u128 ct_eq, ct_swap, ct_select, CtOption::is_none.
+fn test_constant_time_eq_and_swap() {
+    // Pairs differing in a single byte verify every element contributes to equality.
     let a4 = [1u8, 2, 3, 4];
-    let b4 = [1u8, 2, 3, 5]; // differs in only 1 element (catches `|=` -> `&=` and `&=` -> `|=`)
+    let b4 = [1u8, 2, 3, 5];
     invariant!(bool::from(ct_eq(&a4, &a4)));
     invariant!(!bool::from(ct_eq(&a4, &b4)));
     invariant!(bool::from(a4.ct_eq(&a4)));
@@ -3100,8 +3050,74 @@ fn test_crypto_mutation_gaps() {
     let ct_none = CtOption::new(7u32, Choice::FALSE);
     invariant!(!bool::from(ct_some.is_none()));
     invariant!(bool::from(ct_none.is_none()));
+}
 
-    // 10. P-256 & P-384: verify_fixed_sha256/384, verify_der_sha384/512, diffie_hellman, from_sec1_bytes.
+fn test_ed25519_rsa_and_der_validation() {
+    let sk = Ed25519SigningKey::from_bytes(&[0x55u8; 32]);
+    let vk = sk.verifying_key();
+    let Ok(vk2) = Ed25519VerifyingKey::from_bytes(&vk.to_bytes()) else {
+        invariant!(false);
+        return;
+    };
+    let vk_other = Ed25519SigningKey::from_bytes(&[0x66u8; 32]).verifying_key();
+    invariant!(vk == vk2 && vk != vk_other);
+    invariant!(vk.to_bytes() != [0u8; 32] && vk.to_bytes() != [1u8; 32]);
+    let sig = sk.sign(b"ed25519 msg");
+    invariant!(sig.to_bytes() != [0u8; 64] && sig.to_bytes() != [1u8; 64]);
+    invariant!(vk.verify(b"ed25519 msg", &sig).is_ok());
+    invariant!(vk.verify(b"tampered", &sig).is_err());
+    let mut bad_sig_bytes = sig.to_bytes();
+    bad_sig_bytes[0] ^= 1;
+    invariant!(
+        vk.verify(b"ed25519 msg", &Ed25519Signature::from_bytes(bad_sig_bytes))
+            .is_err()
+    );
+    invariant!(Ed25519VerifyingKey::from_spki_der(&[0u8; 44]).is_err());
+
+    let xsk = X25519SecretKey::from_bytes([0x33u8; 32]);
+    let xpk = xsk.public_key();
+    invariant!(xpk.to_bytes() != [0u8; 32] && xpk.to_bytes() != [1u8; 32]);
+
+    // Truncated base-128 OID and non-zero unused BIT STRING bits must be rejected.
+    let mut bad_oid_rd = DerReader::new(&[0x06, 0x02, 0x2A, 0x86]);
+    invariant!(bad_oid_rd.read_oid().is_err());
+    let mut bad_bs_rd = DerReader::new(&[0x03, 0x02, 0x01, 0x01]);
+    invariant!(bad_bs_rd.read_bit_string().is_err());
+
+    invariant_eq!(RsaHash::Sha256.tls_pss_rsae_scheme(), 0x0804);
+    invariant_eq!(RsaHash::Sha256.tls_pss_pss_scheme(), 0x0809);
+    invariant_eq!(RsaHash::Sha256.tls_pkcs1_scheme(), 0x0401);
+    let mut rsa_n = [0x80u8; 256];
+    rsa_n[255] = 0x01;
+    let Ok(rsa_pk) = RsaPublicKey::from_components(&rsa_n, &[0x01, 0x00, 0x01]) else {
+        invariant!(false);
+        return;
+    };
+    invariant_eq!(rsa_pk.modulus_bytes(), 256);
+    invariant_eq!(rsa_pk.public_exponent(), 65_537);
+    let fake_sig = [0x42u8; 256];
+    invariant!(
+        rsa_pk
+            .verify_pss_prehash(RsaHash::Sha256, &[0u8; 32], &fake_sig)
+            .is_err()
+    );
+
+    let mut fmt = StackFmt {
+        buf: [0; 64],
+        len: 0,
+    };
+    let _ = write!(fmt, "{}", Ed25519Error::InvalidSignature);
+    invariant!(fmt.len > 0);
+    fmt.len = 0;
+    let _ = write!(fmt, "{LowOrderPointError}");
+    invariant!(fmt.len > 0);
+    fmt.len = 0;
+    let _ = write!(fmt, "{}", RsaError::VerificationFailed);
+    invariant!(fmt.len > 0);
+}
+
+#[allow(clippy::similar_names)]
+fn test_nist_ecdhe_and_ecdsa_verify() {
     let Ok(p256_sk1) = P256SecretKey::from_bytes(&[0x11u8; 32]) else {
         invariant!(false);
         return;
@@ -3197,28 +3213,6 @@ fn test_crypto_mutation_gaps() {
     bad_sec1_384[0] = 0x05;
     invariant!(EcdsaP384VerifyingKey::from_sec1_bytes(&bad_sec1_384).is_err());
     invariant!(P384PublicKey::from_sec1_uncompressed(&bad_sec1_384).is_err());
-
-    // 11. RSA: scheme IDs, accessors, verify_pss_prehash rejection.
-    invariant_eq!(RsaHash::Sha256.tls_pss_rsae_scheme(), 0x0804);
-    invariant_eq!(RsaHash::Sha256.tls_pss_pss_scheme(), 0x0809);
-    invariant_eq!(RsaHash::Sha256.tls_pkcs1_scheme(), 0x0401);
-    let mut rsa_n = [0x80u8; 256];
-    rsa_n[255] = 0x01; // odd 2048-bit modulus
-    let Ok(rsa_pk) = RsaPublicKey::from_components(&rsa_n, &[0x01, 0x00, 0x01]) else {
-        invariant!(false);
-        return;
-    };
-    invariant_eq!(rsa_pk.modulus_bytes(), 256);
-    invariant_eq!(rsa_pk.public_exponent(), 65_537);
-    let fake_sig = [0x42u8; 256];
-    invariant!(
-        rsa_pk
-            .verify_pss_prehash(RsaHash::Sha256, &[0u8; 32], &fake_sig)
-            .is_err()
-    );
-    fmt.len = 0;
-    let _ = write!(fmt, "{}", RsaError::VerificationFailed);
-    invariant!(fmt.len > 0);
 }
 
 fn main(args: ProcessArgs) -> i32 {
@@ -3242,16 +3236,19 @@ fn main(args: ProcessArgs) -> i32 {
 
     if miri_part == 0 || miri_part == 1 {
         test_subtle_and_secret();
+        test_constant_time_eq_and_swap();
         test_dit_guard();
         test_sha2_and_sha3();
     }
 
     if miri_part == 0 || miri_part == 2 {
         test_blake2_blake3_hmac_hkdf_argon2(&args);
+        test_hmac_verify_and_hkdf_derive();
     }
 
     if miri_part == 0 || miri_part == 3 {
         test_aeads(&args);
+        test_aead_in_place_and_tamper_rejection();
         test_task6_dual_isa_10k_differential(&args);
     }
 
@@ -3261,10 +3258,12 @@ fn main(args: ProcessArgs) -> i32 {
 
     if miri_part == 0 || miri_part == 5 {
         test_asymmetric_and_asn1(&args);
+        test_ed25519_rsa_and_der_validation();
     }
 
     if miri_part == 0 || miri_part == 6 {
         test_ecdsa_signing_and_nist_ecdhe();
+        test_nist_ecdhe_and_ecdsa_verify();
     }
 
     if miri_part == 0 {
@@ -3283,7 +3282,6 @@ fn main(args: ProcessArgs) -> i32 {
 
     if miri_part == 0 || miri_part == 9 {
         test_m5_audit_regressions(&args);
-        test_crypto_mutation_gaps();
     }
 
     let _ = carbyne_sys::write_stdout_all(b"crypto_suite ok\n");

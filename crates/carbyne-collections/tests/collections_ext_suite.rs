@@ -915,10 +915,8 @@ fn test_radix_and_csr(args: &ProcessArgs) -> Result<(), i32> {
     Ok(())
 }
 
-fn test_collections_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
-    use carbyne_collections::{
-        ArenaCollectionsExt, BitSet, CapError, DaryHeap, FastHasher, FullError, SmallBitSet,
-    };
+fn test_error_display_small_bitset_and_hasher() -> Result<(), i32> {
+    use carbyne_collections::{CapError, FastHasher, FullError, SmallBitSet};
     use core::fmt::Write;
     use core::hash::Hasher as _;
 
@@ -936,7 +934,6 @@ fn test_collections_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
         }
     }
 
-    // CapError and FullError Display.
     let mut sb = SmallBuf {
         buf: [0; 64],
         len: 0,
@@ -947,7 +944,6 @@ fn test_collections_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
     let _ = write!(sb, "{}", FullError(42u32));
     check(sb.len > 0, 901)?;
 
-    // SmallBitSet: first_one, first_zero, last_one, complement, is_subset, is_disjoint.
     let mut s1 = SmallBitSet::<2>::new();
     let mut s2 = SmallBitSet::<2>::new();
     check(
@@ -974,7 +970,6 @@ fn test_collections_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
         909,
     )?;
 
-    // FastHasher: write across lengths 0..=32 and write_u128.
     let mut prev_h = 0u64;
     for len in 1u8..=32 {
         let mut h = FastHasher::with_seed(0x1234_5678);
@@ -990,11 +985,16 @@ fn test_collections_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
     h128_b.write_u128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3211);
     check(h128_a.finish() != h128_b.finish(), 911)?;
 
+    Ok(())
+}
+
+fn test_collection_batch_and_slice_ops(args: &ProcessArgs) -> Result<(), i32> {
+    use carbyne_collections::{ArenaCollectionsExt, BitSet, DaryHeap};
+
     let mut map = MemoryMap::new(131_072, args).map_err(|_| 912)?;
     {
         let mut arena = map.arena();
 
-        // BitSet: from_words_cleared, word_len, is_empty, is_full, first_one (>63), first_zero, release_batch.
         let mut words = [u64::MAX; 3];
         let mut bs = BitSet::from_words_cleared(&mut words, 130).ok_or(913)?;
         check(bs.word_len() == 3 && bs.is_empty() && !bs.is_full(), 914)?;
@@ -1006,13 +1006,11 @@ fn test_collections_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
         bs.release_batch(&[0, 1, 2, 3, 64, 65, 66, 67, 129, 999]);
         check(bs.first_zero() == Some(0) && bs.count_ones() == 121, 918)?;
 
-        // FixedVec::try_extend_from_within.
         let mut fv = arena.carve_vec::<u32>(16).map_err(|_| 919)?;
         let _ = fv.try_extend_copied(&[10, 20, 30, 40]).map_err(|_| 920)?;
         fv.try_extend_from_within(3, 3).map_err(|_| 921)?;
         check(fv.as_slice() == [10, 20, 30, 40, 20, 30, 40], 922)?;
 
-        // RingBuf: PartialEq, dequeue_copied, as_mut_slices (wrapped).
         let mut rb1 = arena.carve_ring::<u32>(8).map_err(|_| 923)?;
         let mut rb2 = arena.carve_ring::<u32>(8).map_err(|_| 924)?;
         let _ = rb1.enqueue_copied(&[1, 2, 3, 4, 5]);
@@ -1029,7 +1027,6 @@ fn test_collections_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
         h[0] = 99;
         check(rb1 != rb2, 928)?;
 
-        // SlotMap: insert_count_with, remove_batch_if.
         let mut sm = arena.carve_slot_map::<u32>(16).map_err(|_| 929)?;
         let placeholder = carbyne_collections::SlotKey::from_u64(1u64 << 32).ok_or(929)?;
         let mut keys = [placeholder; 6];
@@ -1051,7 +1048,6 @@ fn test_collections_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
         );
         check(rem == 3 && removed == 3 && sm.len() == 3, 931)?;
 
-        // DaryHeap::push_slice.
         let mut heap = DaryHeap::<u32, 4, false>::new_in(&mut arena, 16).map_err(|_| 932)?;
         heap.push_slice(&[5, 1, 9, 3, 7]).map_err(|_| 932)?;
         check(heap.pop() == Some(1) && heap.pop() == Some(3), 933)?;
@@ -1070,7 +1066,8 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_interner(args)?;
     test_probabilistic(args)?;
     test_radix_and_csr(args)?;
-    test_collections_mutation_gaps(args)?;
+    test_error_display_small_bitset_and_hasher()?;
+    test_collection_batch_and_slice_ops(args)?;
     Ok(())
 }
 

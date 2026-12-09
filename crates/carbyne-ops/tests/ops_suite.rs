@@ -354,92 +354,7 @@ fn test_ratelimit_backoff_circuit() -> i32 {
     0
 }
 
-fn test_ops_mutation_gaps(arena: &mut Arena<'_>) -> i32 {
-    use core::fmt::Write;
-
-    struct SmallBuf {
-        buf: [u8; 128],
-        len: usize,
-    }
-    impl Write for SmallBuf {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            let b = s.as_bytes();
-            let n = b.len().min(self.buf.len().saturating_sub(self.len));
-            self.buf[self.len..self.len + n].copy_from_slice(&b[..n]);
-            self.len += n;
-            Ok(())
-        }
-    }
-
-    // Error Display impls.
-    let mut sb = SmallBuf {
-        buf: [0; 128],
-        len: 0,
-    };
-    let _ = write!(sb, "{}", HistError::OutOfRange);
-    if sb.len == 0 {
-        return 1;
-    }
-    sb.len = 0;
-    let _ = write!(sb, "{}", MetricsError::InvalidMetricName);
-    if sb.len == 0 {
-        return 2;
-    }
-    sb.len = 0;
-    if let Err(err) = Gcra::per_second(0, 1) {
-        let _ = write!(sb, "{err}");
-    }
-    if sb.len == 0 {
-        return 3;
-    }
-
-    // Backoff: attempt(), reset(), jitter math.
-    let mut bo = Backoff::new(BackoffConfig {
-        initial: ms(100),
-        max: ms(10_000),
-        factor_num: 2,
-        factor_den: 1,
-        max_attempts: Some(10),
-        jitter: JitterMode::Equal,
-    });
-    let mut rng = Rng::from_seed(Seed::from_u64(42));
-    if bo.attempt() != 0 {
-        return 4;
-    }
-    let _ = bo.next_delay(&mut rng);
-    if bo.attempt() != 1 {
-        return 5;
-    }
-    let _ = bo.next_delay(&mut rng);
-    if bo.attempt() != 2 {
-        return 6;
-    }
-    bo.reset();
-    if bo.attempt() != 0 {
-        return 7;
-    }
-
-    // CircuitBreaker: reset() and half-open multiple probes.
-    let cfg = CircuitConfig {
-        failure_threshold: 2,
-        success_threshold: 2,
-        cooldown: ms(5_000),
-        half_open_max_probes: 3,
-    };
-    let mut cb = CircuitBreaker::new(cfg);
-    let t0 = Instant::from_nanos(1_000_000_000);
-    cb.record_failure_at(t0);
-    cb.record_failure_at(t0);
-    let t1 = t0.saturating_add(ms(6_000));
-    if !cb.allow_at(t1) || !cb.allow_at(t1) || !cb.allow_at(t1) || cb.allow_at(t1) {
-        return 8;
-    }
-    cb.reset();
-    if !cb.allow_at(t1) {
-        return 9;
-    }
-
-    // HdrHist: sig_figs 1 & 2, accessors, mean, record_clamped, value_at_percentile, count_le.
+fn test_hdr_hist_precision_and_stats(arena: &mut Arena<'_>) -> i32 {
     for sf in [1u8, 2u8] {
         let Some(slots) = HdrHist::required_slots(10_000, sf) else {
             return 10;
@@ -469,8 +384,11 @@ fn test_ops_mutation_gaps(arena: &mut Arena<'_>) -> i32 {
             return 17;
         }
     }
+    0
+}
 
-    // Counter::reset, Gauge::set/inc/add, Ewma::get/is_initialized/reset, OpenMetricsWriter::write_gauge.
+fn test_metrics_reset_and_gauge_export() -> i32 {
+    let t0 = Instant::from_nanos(1_000_000_000);
     let mut ctr = Counter::new(0);
     ctr.inc();
     ctr.reset();
@@ -515,8 +433,91 @@ fn test_ops_mutation_gaps(arena: &mut Arena<'_>) -> i32 {
     if om_buf.is_empty() {
         return 26;
     }
+    0
+}
 
-    // Gcra::per_second, Gcra::reset, LimitRejection::retry_after/Display, TokenBucket::reset.
+fn test_resilience_reset_and_display() -> i32 {
+    use core::fmt::Write;
+
+    struct SmallBuf {
+        buf: [u8; 128],
+        len: usize,
+    }
+    impl Write for SmallBuf {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let b = s.as_bytes();
+            let n = b.len().min(self.buf.len().saturating_sub(self.len));
+            self.buf[self.len..self.len + n].copy_from_slice(&b[..n]);
+            self.len += n;
+            Ok(())
+        }
+    }
+
+    let mut sb = SmallBuf {
+        buf: [0; 128],
+        len: 0,
+    };
+    let _ = write!(sb, "{}", HistError::OutOfRange);
+    if sb.len == 0 {
+        return 1;
+    }
+    sb.len = 0;
+    let _ = write!(sb, "{}", MetricsError::InvalidMetricName);
+    if sb.len == 0 {
+        return 2;
+    }
+    sb.len = 0;
+    if let Err(err) = Gcra::per_second(0, 1) {
+        let _ = write!(sb, "{err}");
+    }
+    if sb.len == 0 {
+        return 3;
+    }
+
+    let mut bo = Backoff::new(BackoffConfig {
+        initial: ms(100),
+        max: ms(10_000),
+        factor_num: 2,
+        factor_den: 1,
+        max_attempts: Some(10),
+        jitter: JitterMode::Equal,
+    });
+    let mut rng = Rng::from_seed(Seed::from_u64(42));
+    if bo.attempt() != 0 {
+        return 4;
+    }
+    let _ = bo.next_delay(&mut rng);
+    if bo.attempt() != 1 {
+        return 5;
+    }
+    let _ = bo.next_delay(&mut rng);
+    if bo.attempt() != 2 {
+        return 6;
+    }
+    bo.reset();
+    if bo.attempt() != 0 {
+        return 7;
+    }
+
+    let cfg = CircuitConfig {
+        failure_threshold: 2,
+        success_threshold: 2,
+        cooldown: ms(5_000),
+        half_open_max_probes: 3,
+    };
+    let mut cb = CircuitBreaker::new(cfg);
+    let t0 = Instant::from_nanos(1_000_000_000);
+    cb.record_failure_at(t0);
+    cb.record_failure_at(t0);
+    let t1 = t0.saturating_add(ms(6_000));
+    if !cb.allow_at(t1) || !cb.allow_at(t1) || !cb.allow_at(t1) || cb.allow_at(t1) {
+        return 8;
+    }
+    cb.reset();
+    if !cb.allow_at(t1) {
+        return 9;
+    }
+
     if Gcra::per_second(0, 1).is_ok() {
         return 27;
     }
@@ -556,7 +557,6 @@ fn test_ops_mutation_gaps(arena: &mut Arena<'_>) -> i32 {
         return 37;
     }
     let _ = LimitRejection::ExceedsBurst;
-
     0
 }
 
@@ -590,10 +590,22 @@ fn main(args: ProcessArgs) -> i32 {
         return 100 + r3;
     }
 
-    let r4 = test_ops_mutation_gaps(&mut arena);
+    let r4 = test_hdr_hist_precision_and_stats(&mut arena);
     if r4 != 0 {
-        let _ = carbyne_sys::write_stderr_all(b"ops_suite: mutation_gaps failed\n");
+        let _ = carbyne_sys::write_stderr_all(b"ops_suite: hdr_hist_precision failed\n");
         return 150 + r4;
+    }
+
+    let r5 = test_metrics_reset_and_gauge_export();
+    if r5 != 0 {
+        let _ = carbyne_sys::write_stderr_all(b"ops_suite: metrics_reset failed\n");
+        return 180 + r5;
+    }
+
+    let r6 = test_resilience_reset_and_display();
+    if r6 != 0 {
+        let _ = carbyne_sys::write_stderr_all(b"ops_suite: resilience_reset failed\n");
+        return 210 + r6;
     }
 
     let _ = carbyne_sys::write_stdout_all(b"ops_suite ok\n");

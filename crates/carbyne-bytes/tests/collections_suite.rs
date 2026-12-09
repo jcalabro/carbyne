@@ -2213,10 +2213,9 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
 }
 
 #[allow(clippy::similar_names)]
-fn test_bytes_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
+fn test_str_and_byte_buf_traits(args: &ProcessArgs) -> Result<(), i32> {
     use core::hash::Hash as _;
 
-    // Helper buffer for Display formatting checks.
     let mut fmt_raw = [const { MaybeUninit::<u8>::uninit() }; 128];
     let mut fmt_buf = ByteBuf::from_uninit_slice(&mut fmt_raw);
     let _ = write!(fmt_buf, "{}", BitError::UnexpectedEof);
@@ -2228,7 +2227,6 @@ fn test_bytes_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
     let _ = write!(fmt_buf, "{}", ColumnarError::Malformed);
     check(!fmt_buf.is_empty(), 902)?;
 
-    // try_write_ring_contiguous: success and failure (insufficient space).
     let mut map = MemoryMap::new(16_384, args).map_err(|_| 903)?;
     {
         let mut arena = map.arena();
@@ -2246,8 +2244,6 @@ fn test_bytes_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
             907,
         )?;
 
-        // FixedStr: Display, capacity, is_empty, is_full, push_str_truncated exact fit,
-        // put_dec_u64, put_dec_i64, put_hex_u64, clear, Deref, AsRef, PartialEq, PartialOrd.
         let mut fs = arena.carve_str(16).map_err(|_| 908)?;
         check(fs.capacity() == 16 && fs.is_empty() && !fs.is_full(), 909)?;
         let _ = fs.push_str_truncated("0123456789abcdef");
@@ -2285,9 +2281,6 @@ fn test_bytes_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
             923,
         )?;
 
-        // InlineStr: Display, capacity, is_empty, is_full, try_push_ascii_bytes, try_push_ascii,
-        // try_push_str, push_str_truncated, put_dec_u64/i64, TryFrom, Deref, AsRef, Borrow,
-        // PartialEq (InlineStr<M>, str, &str, FixedStr), PartialOrd, Hash.
         let mut is1 = InlineStr::<8>::new();
         check(is1.capacity() == 8 && is1.is_empty() && !is1.is_full(), 924)?;
         is1.try_push_ascii(b"12345678").map_err(|_| 925)?;
@@ -2336,7 +2329,6 @@ fn test_bytes_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
         check(h1.finish() != h2.finish(), 951)?;
     }
 
-    // ByteBuf + ByteReader untested methods and traits.
     let mut bb_raw = [const { MaybeUninit::<u8>::uninit() }; 32];
     let mut bb = ByteBuf::from_uninit_slice(&mut bb_raw);
     check(bb.capacity() == 32 && bb.is_empty() && !bb.is_full(), 952)?;
@@ -2364,7 +2356,6 @@ fn test_bytes_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
     check(rd.skip(4) && rd.is_empty() && rd.remaining() == 0, 969)?;
     check(rd.peek_u8().is_none() && !rd.skip(1), 970)?;
 
-    // ByteBuf PartialEq, PartialOrd, Hash, fmt::Write, put_dec_i64(0), is_full.
     let mut bb2_raw = [const { MaybeUninit::<u8>::uninit() }; 4];
     let mut bb2 = ByteBuf::from_uninit_slice(&mut bb2_raw);
     let _ = bb2.put_dec_i64(0).map_err(|_| 971)?;
@@ -2381,7 +2372,11 @@ fn test_bytes_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
     bb3.hash(&mut bh2);
     check(bh1.finish() != bh2.finish(), 976)?;
 
-    // str_from_utf8_fast: every length 0..=17 with ASCII and invalid 0x80 at every position.
+    map.unmap().map_err(|_| 1018)?;
+    Ok(())
+}
+
+fn test_utf8_ascii_fast_path() -> Result<(), i32> {
     check(carbyne_bytes::str_from_utf8_fast(b"") == Ok(""), 977)?;
     for len in 1..=17usize {
         let mut buf = [b'a'; 17];
@@ -2398,9 +2393,10 @@ fn test_bytes_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
             buf[bad_pos] = b'a';
         }
     }
+    Ok(())
+}
 
-    // BitReader & BitWriter gaps: is_empty, is_byte_aligned, peek_bits, skip_bits,
-    // into_aligned_slice, read_aligned_bytes, flush_bytes, finish_one_padded.
+fn test_bit_io_and_columnar_edge_cases() -> Result<(), i32> {
     let src = [0xA5u8, 0x3C, 0xF0, 0x0F, 0x55, 0xAA, 0x12, 0x34, 0x56, 0x78];
     let mut br = BitReader::new_lsb(&src);
     check(!br.is_empty() && br.is_byte_aligned(), 981)?;
@@ -2420,7 +2416,6 @@ fn test_bytes_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
     check(br_eof.read_bits(8).map_err(|_| 993)? == 0xFF, 994)?;
     check(br_eof.is_empty() && br_eof.is_byte_aligned(), 995)?;
 
-    // BitWriter flush_bytes + finish_one_padded with non-zero start_len.
     for order in [BitOrder::Lsb, BitOrder::Msb] {
         let mut wraw = [const { MaybeUninit::<u8>::uninit() }; 16];
         let mut wb = ByteBuf::from_uninit_slice(&mut wraw);
@@ -2433,7 +2428,6 @@ fn test_bytes_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
         check(written == 2 && wb.len() == 3, 1001)?;
     }
 
-    // Columnar gaps: malformed 10th varint byte > 1, delta_encode len 0/1, bitpack 8/16/32/64.
     let mut out_u32 = [0u32; 8];
     let mut enc_raw = [const { MaybeUninit::<u8>::uninit() }; 128];
     for width in [8u8, 16, 32] {
@@ -2452,7 +2446,6 @@ fn test_bytes_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
         check(used == eb.len() && out_u64 == vals, 1007)?;
     }
 
-    // Malformed varint: 10th byte > 1 (overflows u64).
     let bad_varint = [0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
     let mut dec_u64 = [0u64; 4];
     check(
@@ -2460,7 +2453,6 @@ fn test_bytes_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
         1008,
     )?;
 
-    // RLE bytes & RLE bitpack u32/u64 with runs >= 8 and mixed literals.
     let rle_in = [7u8, 7, 7, 7, 7, 1, 2, 3, 4, 9, 9, 9, 9];
     let mut rle_enc = ByteBuf::from_uninit_slice(&mut enc_raw);
     let n_enc = rle_encode_bytes(&rle_in, &mut rle_enc).map_err(|_| 1009)?;
@@ -2496,7 +2488,6 @@ fn test_bytes_mutation_gaps(args: &ProcessArgs) -> Result<(), i32> {
         1017,
     )?;
 
-    map.unmap().map_err(|_| 1018)?;
     Ok(())
 }
 
@@ -2523,11 +2514,13 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
         test_fixed_table(args)?;
         test_bytes_and_str(args)?;
         test_inline_vec_and_str()?;
+        test_str_and_byte_buf_traits(args)?;
+        test_utf8_ascii_fast_path()?;
     }
 
     if miri_part == 0 || miri_part == 3 {
         test_bit_io_and_columnar()?;
-        test_bytes_mutation_gaps(args)?;
+        test_bit_io_and_columnar_edge_cases()?;
     }
 
     if miri_part == 0 || miri_part == 4 {
