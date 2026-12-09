@@ -86,6 +86,21 @@ impl<'a> Semaphore<'a> {
         Self::new_with_id_in(arena, next_sem_id(), initial_permits, max_waiters)
     }
 
+    /// Upper bound on the arena bytes [`Self::new_in`] carves for `max_waiters`.
+    #[must_use]
+    pub const fn arena_bytes(max_waiters: u32) -> usize {
+        let cap = if max_waiters == 0 {
+            1
+        } else {
+            max_waiters as usize
+        };
+        let per_waiter =
+            size_of::<Option<SlotKey>>() + size_of::<SemWaiter<'_>>() + 2 * size_of::<u32>();
+        cap.saturating_mul(per_waiter)
+            .saturating_add(size_of::<RefCell<SemInner<'_>>>())
+            .saturating_add(64)
+    }
+
     /// Carves a bounded `Semaphore` with an explicit deterministic `id` (e.g. `u64::from(ctx.alloc_sync_id())`).
     pub fn new_with_id_in(
         arena: &mut Arena<'a>,
