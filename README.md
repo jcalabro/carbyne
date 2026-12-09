@@ -32,8 +32,8 @@ Its biggest influences are [TigerStyle](https://tigerstyle.dev/), [NASA's Power 
   - Swap the OS runtime for `carbyne-sim` for full [DST](https://notes.eatonphil.com/2024-08-20-deterministic-simulation-testing.html): simulate multi-node clusters under partitions, packet loss, torn writes, and clock skew, replaying any failure from one seed.
 - Zero dependencies and minimal unsafe
   - No `std`, no third-party crates, and no `libc` on Linux (`hosted` is available for `std`/iOS apps, and external crypto providers are optional). Safe modules forbid `unsafe`, and all unsafe code is verified under Miri.
-- Correct by construction, verified in depth
-  - Typed APIs backed by swarm, fuzz, and property tests, Miri, a QEMU kernel/CPU matrix, binary ABI audits, and live protocol interop.
+- Tested and verified in depth
+  - Swarm, fuzz, property, and deterministic simulation tests, Miri, a QEMU kernel/CPU matrix, binary ABI audits, and live protocol interop.
 
 ## Example
 
