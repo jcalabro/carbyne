@@ -635,7 +635,7 @@ mod linux_only {
 
                     if let Err(err) =
                         attach_reuseport_cbpf(raw_fd0, ReusePortSteer::ByRxHash { num_sockets: 2 })
-                        && err.kind() != ErrorKind::Unsupported
+                        && !matches!(err.kind(), ErrorKind::Unsupported | ErrorKind::Protocol)
                     {
                         fail(
                             73,

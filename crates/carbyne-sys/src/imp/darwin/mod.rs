@@ -1155,10 +1155,24 @@ fn confstr_path(name: c_int, buf: &mut [u8]) -> Result<usize, OsError> {
         return Err(OsError::invalid_input());
     }
 
+    // Per POSIX `confstr(3)`, clear `errno` so an unset variable (`needed == 0`) does not read
+    // a stale thread-local `errno`.
+    // SAFETY: `__error()` returns the calling thread's `errno` pointer in `libSystem`.
+    let errno_ptr = unsafe { ffi::__error() };
+    if !errno_ptr.is_null() {
+        // SAFETY: `errno_ptr` points to writable thread-local `c_int`.
+        unsafe { *errno_ptr = 0 };
+    }
+
     // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
     let needed = unsafe { ffi::confstr(name, buf.as_mut_ptr().cast::<c_char>(), buf.len()) };
     if needed == 0 {
-        return Err(last_os_error());
+        let code = last_raw_errno();
+        return Err(if code == 0 {
+            OsError::from_carbyne(ErrorKind::NotFound)
+        } else {
+            OsError::from_darwin(code)
+        });
     }
 
     if needed > buf.len() {
@@ -1174,7 +1188,15 @@ pub(crate) fn temp_dir(buf: &mut [u8]) -> Result<usize, OsError> {
 }
 
 pub(crate) fn cache_dir(buf: &mut [u8]) -> Result<usize, OsError> {
-    confstr_path(ffi::CS_DARWIN_USER_CACHE_DIR, buf)
+    match confstr_path(ffi::CS_DARWIN_USER_CACHE_DIR, buf) {
+        Ok(n) => Ok(n),
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        Err(err) if !matches!(err.kind(), ErrorKind::InvalidInput | ErrorKind::NoSpace) => {
+            // Bare `simctl spawn` executables lack an app container's `DARWIN_USER_CACHE_DIR`.
+            temp_dir(buf)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[allow(unsafe_code)]
