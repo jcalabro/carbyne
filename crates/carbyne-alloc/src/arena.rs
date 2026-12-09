@@ -52,6 +52,18 @@ impl<'a> Arena<'a> {
         }
     }
 
+    /// Arena over caller-owned words. Kani cannot run `mmap`, so harnesses start here.
+    #[cfg(kani)]
+    #[must_use]
+    #[allow(unsafe_code)]
+    pub const fn for_kani(words: &'a mut [MaybeUninit<u64>]) -> Self {
+        let len = size_of_val(words);
+        // SAFETY: Same allocation and byte length, and `MaybeUninit<u8>` accepts any byte.
+        let bytes =
+            unsafe { slice::from_raw_parts_mut(words.as_mut_ptr().cast::<MaybeUninit<u8>>(), len) };
+        Self::from_raw_parts(bytes, Align::of::<u64>(), false)
+    }
+
     /// Unallocated byte capacity remaining in this arena.
     #[must_use]
     #[inline]
