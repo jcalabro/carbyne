@@ -219,6 +219,86 @@ impl ShardedConfig {
     }
 }
 
+/// Headroom added to a measured runtime footprint for the per-shard SMP endpoint and for
+/// alignment differences between the probe map and a real shard map.
+const RUNTIME_MEASURE_SLACK_BYTES: usize = 4096;
+
+impl ShardedConfig {
+    /// Measures the arena bytes the runtime itself carves in each shard for this configuration:
+    /// the reactor, the executor, and the optional `IoPool`.
+    ///
+    /// It builds them once in a lazily mapped probe arena and drops them again, so the answer
+    /// follows the real constructors instead of a formula. Add what the application carves
+    /// (pools, routers, TLS state) to get `shard_arena_bytes`.
+    pub fn measure_runtime_bytes(&self, clock: OsClock) -> Result<usize, ShardedError> {
+        let mut probe_bytes = 64 * 1024 * 1024usize;
+        loop {
+            match self.measure_runtime_bytes_in(clock, probe_bytes) {
+                Ok(Some(bytes)) => return Ok(bytes),
+                Ok(None) if probe_bytes < (1 << 40) => probe_bytes *= 4,
+                Ok(None) => return Err(ShardedError::Map(MapError::InvalidSize)),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// `Ok(None)` means the probe arena was too small.
+    fn measure_runtime_bytes_in(
+        &self,
+        clock: OsClock,
+        probe_bytes: usize,
+    ) -> Result<Option<usize>, ShardedError> {
+        let mcfg = MapConfig {
+            page_size: self.page_size,
+            min_align: Align::PAGE_4K,
+            guard: GuardPolicy::None,
+            huge_pages: HugePagePolicy::None,
+            prefault: PrefaultPolicy::Lazy,
+            lock_in_ram: false,
+            exclude_core_dump: true,
+        };
+
+        let mut map = MemoryMap::with_config(probe_bytes, mcfg)?;
+        let mut arena = map.arena();
+        let before = arena.remaining();
+
+        // A probe must not appear in the process-wide debug root.
+        let mut rcfg = self.reactor;
+        rcfg.shard.register_debug_root = false;
+        let reactor = match OsReactor::new_in(&mut arena, clock, rcfg) {
+            Ok(reactor) => reactor,
+            Err(RuntimeError::Alloc(AllocError::OutOfMemory)) => return Ok(None),
+            Err(err) => {
+                return Err(ShardedError::Reactor {
+                    shard: ShardId::ZERO,
+                    err,
+                });
+            }
+        };
+
+        if let Some(pcfg) = self.io_pool {
+            let pool = match IoPool::new_in(&mut arena, pcfg) {
+                Ok(pool) => pool,
+                Err(IoPoolError::Alloc(AllocError::OutOfMemory)) => return Ok(None),
+                Err(err) => {
+                    return Err(ShardedError::IoPool {
+                        shard: ShardId::ZERO,
+                        err,
+                    });
+                }
+            };
+
+            if arena.alloc_val(pool).is_err() {
+                return Ok(None);
+            }
+        }
+
+        let used = before - arena.remaining();
+        drop(reactor);
+        Ok(Some(used.saturating_add(RUNTIME_MEASURE_SLACK_BYTES)))
+    }
+}
+
 fn resolve_topology(config: &ShardedConfig) -> Result<TopologyMap, ShardedError> {
     let cap = config.num_shards.max(1);
     config.topology.map_or_else(

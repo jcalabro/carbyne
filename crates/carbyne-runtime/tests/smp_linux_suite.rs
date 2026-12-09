@@ -1669,6 +1669,56 @@ mod linux_only {
         }
     }
 
+    /// `ShardedConfig::measure_runtime_bytes` must cover what a real shard carves, tightly.
+    #[cfg(not(miri))]
+    fn verify_measured_runtime_bytes(args: &ProcessArgs, clock: OsClock) {
+        let page_size = args.page_size();
+        let Ok(mut out_map) =
+            MemoryMap::with_config(512 * 1024, MapConfig::for_page_size(page_size))
+        else {
+            fail(140, b"measure out_map failed");
+        };
+
+        let mut out_arena = out_map.arena();
+        for (max_tasks, io_bufs) in [(32u32, 0u16), (300, 48)] {
+            let mut scfg = ShardedConfig::with_page_size(
+                page_size,
+                1,
+                Seed::from_u64(0x6006_8888),
+                TimerPrecision::Precise,
+            )
+            .with_topology(TopologyMap::uniform(1))
+            .with_smp_capacity(64)
+            .with_io_pool((io_bufs > 0).then(|| IoPoolConfig::page_4k(io_bufs, 8192)))
+            .with_pinning(false);
+            scfg.reactor.shard.max_tasks = max_tasks;
+
+            let measured = match scfg.measure_runtime_bytes(clock) {
+                Ok(bytes) => bytes,
+                Err(ShardedError::Reactor {
+                    err: carbyne_runtime::RuntimeError::UnsupportedKernel,
+                    ..
+                }) => return,
+                Err(_) => fail(141, b"measure_runtime_bytes failed"),
+            };
+
+            // A shard arena of exactly the measured size (rounded to pages) must be enough,
+            // and must leave less than the rounding plus the documented slack unused.
+            let mapped = measured.next_multiple_of(page_size);
+            let scfg = scfg.with_shard_arena_bytes(mapped);
+            let Ok(res) = ShardedRuntime::run::<u64, u64, _>(&mut out_arena, clock, scfg, |rt| {
+                Ok(rt.arena_mut().remaining() as u64)
+            }) else {
+                fail(142, b"measured shard arena was too small");
+            };
+
+            let left = res.first().copied().unwrap_or(u64::MAX);
+            if left > (mapped - measured + 8192) as u64 {
+                fail(143, b"measure_runtime_bytes overestimates the runtime");
+            }
+        }
+    }
+
     #[cfg(not(miri))]
     fn verify_zero_fault_single_process_smp_burst(page_size: usize) {
         // Dedicated strict `delta_minor == 0 && delta_major == 0` multi-core SPSC burst gate:
@@ -1855,6 +1905,7 @@ mod linux_only {
 
             if !allow_enosys && !quick_vm {
                 verify_sharded_oneshot_and_idle_sleep(&args, clock);
+                verify_measured_runtime_bytes(&args, clock);
                 verify_zero_fault_single_process_smp_burst(page_size);
             }
         }
