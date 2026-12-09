@@ -2,17 +2,17 @@
 #![no_main]
 #![allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 carbyne_sys::entry!(main);
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 fn main(_args: carbyne_sys::ProcessArgs) -> i32 {
-    let _ = carbyne_sys::write_stdout_all(b"dns_os_suite skipped (linux-only)\n");
+    let _ = carbyne_sys::write_stdout_all(b"dns_os_suite skipped\n");
     0
 }
 
-#[cfg(target_os = "linux")]
-mod linux_os {
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+mod os_reactor_tests {
     #[cfg(not(miri))]
     use core::cell::Cell;
     #[cfg(not(miri))]
@@ -33,9 +33,7 @@ mod linux_os {
     #[cfg(not(miri))]
     use carbyne_rand::{Rng, Seed};
     #[cfg(not(miri))]
-    use carbyne_runtime::{
-        RuntimeError, ShardConfig, TimerPrecision, UringReactor, UringReactorConfig,
-    };
+    use carbyne_runtime::{OsReactor, OsReactorConfig, RuntimeError, ShardConfig, TimerPrecision};
     #[cfg(not(miri))]
     use carbyne_sim::SimNet;
     use carbyne_sys::ProcessArgs;
@@ -69,10 +67,9 @@ mod linux_os {
         shard_cfg.max_tasks = 16;
         shard_cfg.max_timers = 16;
         shard_cfg.max_inflight_io = 32;
-        let rcfg_u = UringReactorConfig::new(shard_cfg, TimerPrecision::Precise);
+        let rcfg_u = OsReactorConfig::new(shard_cfg, TimerPrecision::Precise);
 
-        let mut reactor = match UringReactor::new_in(&mut arena, OsClock::from_args(*args), rcfg_u)
-        {
+        let mut reactor = match OsReactor::new_in(&mut arena, OsClock::from_args(*args), rcfg_u) {
             Ok(r) => r,
             Err(RuntimeError::UnsupportedKernel) if allow_enosys => return,
             Err(_) => carbyne_sys::exit(61),

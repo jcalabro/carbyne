@@ -334,6 +334,10 @@ pub(crate) fn net_set_keepalive(_fd: Fd, _enabled: bool) -> Result<(), OsError> 
     Err(OsError::unsupported())
 }
 
+pub(crate) fn net_set_linger(_fd: Fd, _linger_secs: Option<u16>) -> Result<(), OsError> {
+    Err(OsError::unsupported())
+}
+
 pub(crate) fn net_bind(_fd: Fd, _addr: OsSockAddr) -> Result<(), OsError> {
     Err(OsError::unsupported())
 }

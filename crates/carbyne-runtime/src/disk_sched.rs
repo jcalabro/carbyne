@@ -47,6 +47,19 @@ impl DiskSchedConfig {
         }
     }
 
+    /// Calibrated Apple Silicon APFS profile accounting for ~4 ms `F_FULLFSYNC` barrier latency.
+    #[must_use]
+    pub const fn calibrated_darwin_apfs() -> Self {
+        Self {
+            enabled: true,
+            max_inflight_iops: 16,
+            max_inflight_bytes: 512 * 1024,
+            quantum_bytes: 16_384,
+            write_weight_pct: 200,
+            fsync_virtual_bytes: 262_144,
+        }
+    }
+
     /// Disables userspace disk throttling (pass-through directly to SQ ring).
     #[must_use]
     pub const fn disabled() -> Self {

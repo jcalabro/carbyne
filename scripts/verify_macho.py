@@ -110,6 +110,9 @@ ALLOWED_PUBLIC_SYMBOLS: Final[frozenset[str]] = frozenset(
         "_symlinkat",
         "_fstat",
         "_fstatat",
+        "_kqueue",
+        "_kevent64",
+        "_proc_pidinfo",
         # Address wait/wake (macOS 14.4+ / iOS 17.4+)
         "_os_sync_wait_on_address",
         "_os_sync_wait_on_address_with_timeout",

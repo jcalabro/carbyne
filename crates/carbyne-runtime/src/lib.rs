@@ -75,6 +75,22 @@ pub use task::{
 };
 pub use waker::RemoteWakeNotify;
 
+/// Active `IoPool` buffer registration mode reported by [`OsReactor::register_io_pool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BufRegMode {
+    /// No `IoPool` registered yet (or backend uses standard user-space DMA buffers).
+    None,
+
+    /// Fixed buffers registered and pinned in kernel (`IORING_REGISTER_BUFFERS`).
+    PinnedFixed,
+
+    /// Fixed buffers cloned lock-free from a sibling shard (`IORING_REGISTER_CLONE_BUFFERS`).
+    ClonedFixed,
+
+    /// Unpinned fallback when `RLIMIT_MEMLOCK` rejects fixed-buffer pinning.
+    UnpinnedFallback,
+}
+
 /// Explicit reactor timer-coalescing policy (required on every reactor config; no hidden default).
 ///
 /// Server and latency-critical shards select [`TimerPrecision::Precise`]; client and
@@ -2483,12 +2499,7 @@ impl<'a> ShardCtx<'a> {
             let h = if is_virt {
                 RawIoHandle::unpack_virtual_u32(raw_val)
             } else {
-                let g = self.state.next_direct_gen.get();
-                self.state.next_direct_gen.set(g.wrapping_add(1).max(1));
-                RawIoHandle::DirectSlot {
-                    slot: raw_val,
-                    generation: g,
-                }
+                decode_returned_direct_fd(raw_val, &self.state.next_direct_gen)
             };
 
             direct_align.map_or_else(
@@ -2634,12 +2645,7 @@ impl<'a> ShardCtx<'a> {
         let h = if is_virt {
             RawIoHandle::unpack_virtual_u32(raw_val)
         } else {
-            let g = self.state.next_direct_gen.get();
-            self.state.next_direct_gen.set(g.wrapping_add(1).max(1));
-            RawIoHandle::DirectSlot {
-                slot: raw_val,
-                generation: g,
-            }
+            decode_returned_direct_fd(raw_val, &self.state.next_direct_gen)
         };
 
         Ok(TcpConn::from_raw(h))

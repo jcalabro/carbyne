@@ -11,8 +11,8 @@
     clippy::cast_possible_truncation
 )]
 
-#[cfg(target_os = "linux")]
-mod linux_only {
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+mod os_driver {
     use core::cell::Cell;
     use core::fmt::Write;
     use core::mem::MaybeUninit;
@@ -28,7 +28,7 @@ mod linux_only {
         DnsName, DnsRecordType, IpAddr, Ipv4Addr, Ipv6Addr, ResolvConfig, SocketAddr,
     };
     use carbyne_rand::{Rng, Seed};
-    use carbyne_runtime::{ShardConfig, TimerPrecision, UringReactor, UringReactorConfig};
+    use carbyne_runtime::{OsReactor, OsReactorConfig, ShardConfig, TimerPrecision};
     use carbyne_sys::{ProcessArgs, ShardId, write_stderr_all, write_stdout_all};
     use carbyne_time::{Duration, OsClock};
 
@@ -122,10 +122,10 @@ mod linux_only {
         shard_cfg.max_tasks = 16;
         shard_cfg.max_timers = 16;
         shard_cfg.max_inflight_io = 64;
-        let mut reactor = UringReactor::new_in(
+        let mut reactor = OsReactor::new_in(
             &mut arena,
             clock,
-            UringReactorConfig::new(shard_cfg, TimerPrecision::Precise),
+            OsReactorConfig::new(shard_cfg, TimerPrecision::Precise),
         )
         .unwrap();
 
@@ -180,10 +180,10 @@ mod linux_only {
         shard_cfg.max_tasks = 8;
         shard_cfg.max_timers = 16;
         shard_cfg.max_inflight_io = 32;
-        let mut reactor = UringReactor::new_in(
+        let mut reactor = OsReactor::new_in(
             &mut arena,
             clock,
-            UringReactorConfig::new(shard_cfg, TimerPrecision::Precise),
+            OsReactorConfig::new(shard_cfg, TimerPrecision::Precise),
         )
         .unwrap();
 
@@ -318,14 +318,14 @@ mod linux_only {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn main(args: carbyne_sys::ProcessArgs) -> i32 {
-    linux_only::run(args)
+    os_driver::run(args)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 fn main(_args: carbyne_sys::ProcessArgs) -> i32 {
-    let _ = carbyne_sys::write_stderr_all(b"dns_interop requires linux io_uring\n");
+    let _ = carbyne_sys::write_stderr_all(b"dns_interop requires Linux or Darwin\n");
     1
 }
 

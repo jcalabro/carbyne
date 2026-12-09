@@ -56,6 +56,10 @@ harness = false
 name = "smp_linux_suite"
 harness = false
 
+[[test]]
+name = "darwin_kernel_suite"
+harness = false
+
 [[bench]]
 name = "domain_bench"
 harness = false

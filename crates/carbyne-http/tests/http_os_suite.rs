@@ -1,11 +1,11 @@
-//! Linux `io_uring` loopback HTTP/1.1, HTTP/2, and PQ HTTPS E2E tests.
+//! OS-reactor loopback HTTP/1.1, HTTP/2, and PQ HTTPS E2E tests.
 
 #![no_std]
 #![no_main]
 #![allow(clippy::too_many_lines)]
 
-#[cfg(target_os = "linux")]
-mod linux_only {
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+mod os_reactor_tests {
     use core::cell::Cell;
     use core::mem::MaybeUninit;
     use core::sync::atomic::{AtomicBool, Ordering};
@@ -43,7 +43,10 @@ mod linux_only {
         );
         cfg.shard_arena_bytes = 8 * 1024 * 1024;
         cfg.io_pool = Some(IoPoolConfig::page_4k(64, 16 * 1024));
-        cfg.reactor.uring.sq_entries = 128;
+        #[cfg(target_os = "linux")]
+        {
+            cfg.reactor.uring.sq_entries = 128;
+        }
         cfg.reactor.shard.max_inflight_io = 128;
         cfg.reactor.shard.max_tasks = 64;
         cfg.reactor.shard.inline_slabs = InlineSlabConfig::new(32, 32, 16);
@@ -229,7 +232,10 @@ mod linux_only {
         );
         cfg.shard_arena_bytes = 8 * 1024 * 1024;
         cfg.io_pool = Some(IoPoolConfig::page_4k(64, 16 * 1024));
-        cfg.reactor.uring.sq_entries = 128;
+        #[cfg(target_os = "linux")]
+        {
+            cfg.reactor.uring.sq_entries = 128;
+        }
         cfg.reactor.shard.max_inflight_io = 128;
         cfg.reactor.shard.max_tasks = 32;
         cfg.reactor.shard.inline_slabs = InlineSlabConfig::new(16, 16, 16);
@@ -507,14 +513,14 @@ mod linux_only {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn main(args: carbyne_sys::ProcessArgs) -> i32 {
-    linux_only::run(&args)
+    os_reactor_tests::run(&args)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 fn main(_args: carbyne_sys::ProcessArgs) -> i32 {
-    let _ = carbyne_sys::write_stdout_all(b"http_os_suite skipped (linux-only)\n");
+    let _ = carbyne_sys::write_stdout_all(b"http_os_suite skipped\n");
     0
 }
 

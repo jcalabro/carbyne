@@ -15,8 +15,8 @@
     clippy::cast_possible_truncation
 )]
 
-#[cfg(target_os = "linux")]
-mod linux_only {
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+mod os_driver {
     use core::cell::{Cell, RefCell};
     use core::ffi::CStr;
     use core::fmt::Write;
@@ -32,9 +32,10 @@ mod linux_only {
     use carbyne_io::{IoPool, IoPoolConfig, bind_tcp_listener, open_tcp_socket};
     use carbyne_net::{IpAddr, Ipv4Addr, SocketAddr};
     use carbyne_rand::{Rng, Seed};
-    use carbyne_runtime::{ShardConfig, TimerPrecision, UringReactor, UringReactorConfig};
-    use carbyne_sys::os::fs::{close as close_fd, read as read_fd, write as write_fd};
-    use carbyne_sys::os::linux::openat2_raw;
+    use carbyne_runtime::{OsReactor, OsReactorConfig, ShardConfig, TimerPrecision};
+    use carbyne_sys::os::fs::{
+        OpenFlags, ResolveMode, close as close_fd, open_at, read as read_fd, write as write_fd,
+    };
     use carbyne_sys::{ProcessArgs, ShardId, write_stderr_all, write_stdout_all};
     use carbyne_time::{Clock, Duration, OsClock, UnixTimestamp};
     use carbyne_tls::key_schedule::{
@@ -48,10 +49,6 @@ mod linux_only {
         TrafficKeyMaterial, TrustPolicy, TrustStore, build_cert_der, compute_finished_verify_data,
         next_traffic_secret, parse_pem_block, parse_private_key_pem, verify_finished_data,
     };
-
-    const AT_FDCWD: i32 = -100;
-    const O_RDONLY: u64 = 0;
-    const O_WRONLY_CREAT_TRUNC: u64 = 1 | 0o100 | 0o1000;
 
     // =============================================================================
     // Valgrind ctgrind client requests
@@ -330,7 +327,7 @@ mod linux_only {
         cbuf[..path.len()].copy_from_slice(path);
         cbuf[path.len()] = 0;
         let cstr = CStr::from_bytes_until_nul(&cbuf).map_err(|_| ())?;
-        let fd = openat2_raw(AT_FDCWD, cstr, O_RDONLY, 0, 0).map_err(|_| ())?;
+        let fd = open_at(None, cstr, OpenFlags::READ, ResolveMode::NONE, 0).map_err(|_| ())?;
         let mut total = 0usize;
 
         loop {
@@ -362,7 +359,10 @@ mod linux_only {
         cbuf[..path.len()].copy_from_slice(path);
         cbuf[path.len()] = 0;
         let cstr = CStr::from_bytes_until_nul(&cbuf).map_err(|_| ())?;
-        let fd = openat2_raw(AT_FDCWD, cstr, O_WRONLY_CREAT_TRUNC, 0o644, 0).map_err(|_| ())?;
+        let write_flags = OpenFlags::WRITE
+            .union(OpenFlags::CREATE)
+            .union(OpenFlags::TRUNCATE);
+        let fd = open_at(None, cstr, write_flags, ResolveMode::NONE, 0o644).map_err(|_| ())?;
         let mut off = 0usize;
         let mut res = Ok(());
         while off < data.len() {
@@ -691,10 +691,10 @@ mod linux_only {
         shard_cfg.max_tasks = 8;
         shard_cfg.max_timers = 8;
         shard_cfg.max_inflight_io = 16;
-        let mut reactor = UringReactor::new_in(
+        let mut reactor = OsReactor::new_in(
             &mut arena,
             clock,
-            UringReactorConfig::new(shard_cfg, TimerPrecision::Precise),
+            OsReactorConfig::new(shard_cfg, TimerPrecision::Precise),
         )
         .expect("uring");
 
@@ -1168,14 +1168,14 @@ mod linux_only {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn main(args: carbyne_sys::ProcessArgs) -> i32 {
-    linux_only::run(args)
+    os_driver::run(args)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 fn main(_args: carbyne_sys::ProcessArgs) -> i32 {
-    let _ = carbyne_sys::write_stderr_all(b"tls_interop requires linux io_uring\n");
+    let _ = carbyne_sys::write_stderr_all(b"tls_interop requires Linux or Darwin\n");
     1
 }
 

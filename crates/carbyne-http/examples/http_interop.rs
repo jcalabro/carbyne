@@ -14,8 +14,8 @@
     clippy::cast_possible_truncation
 )]
 
-#[cfg(target_os = "linux")]
-mod linux_only {
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+mod os_driver {
     use core::cell::Cell;
     use core::ffi::CStr;
     use core::fmt::Write;
@@ -32,19 +32,17 @@ mod linux_only {
     use carbyne_io::{IoPool, IoPoolConfig, bind_udp_socket, open_tcp_socket};
     use carbyne_net::{IpAddr, Ipv4Addr, ResolvConfig, SocketAddr};
     use carbyne_rand::{Rng, Seed};
-    use carbyne_runtime::{ShardConfig, TimerPrecision, UringReactor, UringReactorConfig};
+    use carbyne_runtime::{OsReactor, OsReactorConfig, ShardConfig, TimerPrecision};
     use carbyne_sys::os::entropy::fill as getrandom_fill;
-    use carbyne_sys::os::fs::{close as close_fd, read as read_fd};
-    use carbyne_sys::os::linux::openat2_raw;
+    use carbyne_sys::os::fs::{
+        OpenFlags, ResolveMode, close as close_fd, open_at, read as read_fd,
+    };
     use carbyne_sys::{ProcessArgs, ShardId, write_stderr_all, write_stdout_all};
     use carbyne_time::{Clock, Duration, OsClock};
     use carbyne_tls::{
         ArenaTlsExt, ClientConfig as TlsClientConfig, ServerName, TlsStream, TrustStore,
         parse_pem_block,
     };
-
-    const AT_FDCWD: i32 = -100;
-    const O_RDONLY: u64 = 0;
 
     fn die(msg: &str) -> ! {
         let _ = write_stderr_all(msg.as_bytes());
@@ -89,7 +87,7 @@ mod linux_only {
         cbuf[..path.len()].copy_from_slice(path);
         cbuf[path.len()] = 0;
         let cstr = CStr::from_bytes_until_nul(&cbuf).map_err(|_| ())?;
-        let fd = openat2_raw(AT_FDCWD, cstr, O_RDONLY, 0, 0).map_err(|_| ())?;
+        let fd = open_at(None, cstr, OpenFlags::READ, ResolveMode::NONE, 0).map_err(|_| ())?;
         let mut total = 0usize;
 
         while total < out.len() {
@@ -180,10 +178,10 @@ mod linux_only {
 
         let io_pool_val = IoPool::new_in(&mut arena, IoPoolConfig::page_4k(64, 4096)).unwrap();
         let io_pool: &_ = arena.alloc_val(io_pool_val).unwrap();
-        let mut reactor = UringReactor::new_in(
+        let mut reactor = OsReactor::new_in(
             &mut arena,
             OsClock::from_args(args),
-            UringReactorConfig::new(
+            OsReactorConfig::new(
                 ShardConfig::new(ShardId::ZERO, Seed::from_u64(0x4854_5450)),
                 TimerPrecision::Precise,
             ),
@@ -361,10 +359,10 @@ mod linux_only {
 
         let io_pool_val = IoPool::new_in(&mut arena, IoPoolConfig::page_4k(32, 4096)).unwrap();
         let io_pool: &_ = arena.alloc_val(io_pool_val).unwrap();
-        let mut reactor = UringReactor::new_in(
+        let mut reactor = OsReactor::new_in(
             &mut arena,
             OsClock::from_args(args),
-            UringReactorConfig::new(
+            OsReactorConfig::new(
                 ShardConfig::new(ShardId::ZERO, Seed::from_u64(0x5753_5F43)),
                 TimerPrecision::Precise,
             ),
@@ -586,14 +584,14 @@ mod linux_only {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn main(args: carbyne_sys::ProcessArgs) -> i32 {
-    linux_only::run(args)
+    os_driver::run(args)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 fn main(_args: carbyne_sys::ProcessArgs) -> i32 {
-    let _ = carbyne_sys::write_stderr_all(b"http_interop requires linux io_uring\n");
+    let _ = carbyne_sys::write_stderr_all(b"http_interop requires Linux or Darwin\n");
     1
 }
 

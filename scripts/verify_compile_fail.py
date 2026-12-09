@@ -141,6 +141,17 @@ CASES: tuple[CompileFailCase, ...] = (
         expected_codes=("E0599",),
     ),
     CompileFailCase(
+        name="darwin_no_sharded_with_pinning",
+        crate="carbyne-runtime",
+        target="aarch64-apple-darwin",
+        features=(),
+        source=(
+            "#![no_std]\n"
+            "pub fn f(c: carbyne_runtime::ShardedConfig) { let _ = c.with_pinning(true); }\n"
+        ),
+        expected_codes=("E0599",),
+    ),
+    CompileFailCase(
         name="dns_no_default_resolver_config",
         crate="carbyne-dns",
         target="aarch64-apple-darwin",

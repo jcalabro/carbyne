@@ -1,31 +1,27 @@
 #![forbid(unsafe_code)]
 
-//! Multi-core share-nothing Linux runtime launcher (`ShardedMaps`, `ShardedRuntime` & `ShardRuntime`).
+//! Multi-core share-nothing runtime launcher (`ShardedMaps`, `ShardedRuntime` & `ShardRuntime`).
 //!
-//! Spawns `1..=N` freestanding `clone3` shard threads, pins each thread via `sched_setaffinity`
-//! *before* mapping and `MADV_POPULATE_WRITE`-prefaulting its NUMA-local [`MemoryMap`], wires
-//! fixed `IoPool`s and the `128 B`-isolated [`SmpMesh`], and enforces a two-phase shutdown
-//! rendezvous so no peer ever sends `MSG_RING` to a closed `ring_fd`.
+//! Spawns `1..=N` freestanding shard threads on explicit guard-paged [`ThreadStack`]s, wires
+//! per-shard [`IoPool`]s, the `128 B`-isolated [`SmpMesh`], and portable [`SharedTcpListener`]s,
+//! and enforces a two-phase shutdown rendezvous so no peer ever wakes a torn-down reactor.
 
 use core::fmt;
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use crate::platform::{self, OsReactor, OsReactorConfig, ShardedPlatformConfig, SharedTcpListener};
 use crate::sync::smp::{SmpEndpoint, SmpLocal, SmpMesh};
 use crate::thread::{
     DEFAULT_THREAD_STACK_BYTES, ThreadConfig, ThreadError, ThreadStack, scope as thread_scope,
 };
-use crate::uring::BufRegMode;
 use carbyne_alloc::{
     Align, AllocError, Arena, GuardPolicy, HugePagePolicy, MapConfig, MapError, MemoryMap,
     PrefaultPolicy,
 };
 use carbyne_collections::{FixedVec, FullError};
-use carbyne_io::{IoPool, IoPoolConfig, IoPoolError, ShardId};
+use carbyne_io::{IoPool, IoPoolConfig, IoPoolError, ShardId, TcpListenerCap};
 use carbyne_rand::Seed;
-use carbyne_sys::os::linux::{
-    CpuSet, SigSet, get_thread_affinity, mask_async_signals, restore_sigmask, set_thread_affinity,
-};
 use carbyne_sys::os::wait::WaitBarrier;
 use carbyne_sys::topology::{
     CoreInfo, MAX_SHARDS, SINGLE_SHARD_TOPOLOGY, TopologyConfig, TopologyMap,
@@ -34,9 +30,7 @@ use carbyne_sys::{OsError, ProcessArgs};
 use carbyne_time::OsClock;
 
 use crate::scope::TaskHandle;
-use crate::{
-    RuntimeError, ShardConfig, ShardCtx, TimerPrecision, UringReactor, UringReactorConfig,
-};
+use crate::{BufRegMode, RuntimeError, ShardConfig, ShardCtx, TimerPrecision};
 
 /// Errors returned when launching or running a multi-core [`ShardedRuntime`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,22 +134,18 @@ pub struct ShardedConfig {
     /// Bounded SPSC ring capacity per `(src, dst)` shard pair in `SmpMesh` (power-of-two `>= 2`).
     pub smp_ring_capacity: u32,
 
-    /// Template per-shard `UringReactorConfig` (`shard_id` and derived `seed` are specialized per shard).
-    pub reactor: UringReactorConfig,
+    /// Template per-shard `OsReactorConfig` (`shard_id` and derived `seed` are specialized per shard).
+    pub reactor: OsReactorConfig,
 
-    /// Optional per-shard `IoPool` carved in each shard's NUMA-local `MemoryMap` and registered on its ring.
+    /// Optional per-shard `IoPool` carved in each shard's `MemoryMap` and registered on its reactor.
     pub io_pool: Option<IoPoolConfig>,
 
-    /// When `true` (default), pins every shard thread via `sched_setaffinity` *before* mapping its `MemoryMap`.
-    pub pin_threads: bool,
-
-    /// When `true` (default), masks async POSIX signals across all shard threads while keeping fault signals unblocked.
-    pub mask_signals: bool,
+    pub(crate) platform: ShardedPlatformConfig,
 }
 
 impl ShardedConfig {
     /// Production multi-core configuration with explicit `num_shards` and `timer_precision`
-    /// (`16 MiB` NUMA-local arena per shard).
+    /// (`16 MiB` arena per shard).
     #[must_use]
     pub fn for_args(
         _args: &ProcessArgs,
@@ -186,10 +176,9 @@ impl ShardedConfig {
             shard_arena_bytes: 16 * 1024 * 1024,
             thread_stack_bytes: DEFAULT_THREAD_STACK_BYTES,
             smp_ring_capacity: 256,
-            reactor: UringReactorConfig::new(shard_cfg, timer_precision),
+            reactor: OsReactorConfig::new(shard_cfg, timer_precision),
             io_pool: Some(IoPoolConfig::page_4k(64, 4096)),
-            pin_threads: true,
-            mask_signals: true,
+            platform: ShardedPlatformConfig::default_cfg(),
         }
     }
 
@@ -225,13 +214,6 @@ impl ShardedConfig {
     #[inline]
     pub const fn with_io_pool(mut self, pool: Option<IoPoolConfig>) -> Self {
         self.io_pool = pool;
-        self
-    }
-
-    #[must_use]
-    #[inline]
-    pub const fn with_pinning(mut self, pin: bool) -> Self {
-        self.pin_threads = pin;
         self
     }
 }
@@ -283,13 +265,13 @@ struct NumaMapInitConfig<'a> {
     topology: &'a TopologyMap,
     shard_bytes: usize,
     page_size: usize,
-    pin_threads: bool,
+    platform: ShardedPlatformConfig,
 }
 
 impl ShardedMaps {
     /// Discovers hardware topology, allocates `N - 1` guard-paged [`ThreadStack`]s, and maps +
-    /// `MADV_POPULATE_WRITE`-prefaults every shard's [`MemoryMap`] **on its pinned physical CPU**
-    /// for guaranteed first-touch NUMA locality.
+    /// pre-faults every shard's [`MemoryMap`] on its worker thread (with Linux NUMA first-touch
+    /// pinning when enabled).
     #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
     pub fn new_numa_local(
         coord_arena_bytes: usize,
@@ -312,22 +294,14 @@ impl ShardedMaps {
             )?);
         }
 
-        let saved_affinity = if config.pin_threads {
-            get_thread_affinity().ok()
-        } else {
-            None
-        };
-
-        let _restore = CallerAffinityRestore {
-            saved_affinity,
-            saved_sigmask: None,
-        };
+        let _restore = platform::enter_caller_runtime_guard(&config.platform, false)
+            .map_err(ShardedError::Topology)?;
 
         let init_cfg = NumaMapInitConfig {
             topology: &topology,
             shard_bytes: config.shard_arena_bytes,
             page_size: config.page_size,
-            pin_threads: config.pin_threads,
+            platform: config.platform,
         };
 
         let cfg_ref = &init_cfg;
@@ -429,9 +403,7 @@ fn map_one_shard_numa(
         .topology
         .core_for_shard(sid)
         .ok_or_else(|| ShardedError::Topology(OsError::invalid_input()))?;
-    if cfg.pin_threads {
-        set_thread_affinity(&core.cpuset()).map_err(ShardedError::Topology)?;
-    }
+    platform::apply_shard_affinity(&cfg.platform, core).map_err(ShardedError::Topology)?;
 
     let mcfg = MapConfig {
         page_size: cfg.page_size,
@@ -446,16 +418,16 @@ fn map_one_shard_numa(
     MemoryMap::with_config(cfg.shard_bytes, mcfg).map_err(ShardedError::Map)
 }
 
-/// Per-shard runtime environment passed by value to the workload closure on each pinned core.
+/// Per-shard runtime environment passed by value to the workload closure on each worker thread.
 ///
-/// `'s` is the unified lifetime of [`ShardedMaps`], shared across this shard's NUMA-local
+/// `'s` is the unified lifetime of [`ShardedMaps`], shared across this shard's
 /// [`Arena<'s>`], [`IoPool<'s>`], [`SmpMesh<'s, M>`], and [`TopologyMap`].
 pub struct ShardRuntime<'s, M> {
     shard_id: ShardId,
     core_info: CoreInfo,
     topology: &'s TopologyMap,
     endpoint: &'s SmpEndpoint<'s, 's, M>,
-    reactor: UringReactor<'s>,
+    reactor: OsReactor<'s>,
     io_pool: Option<&'s IoPool<'s>>,
     buf_reg_mode: BufRegMode,
     arena: Arena<'s>,
@@ -536,13 +508,26 @@ impl<'s, M: Send + 's> ShardRuntime<'s, M> {
 
     #[must_use]
     #[inline]
-    pub const fn reactor(&self) -> &UringReactor<'s> {
+    pub const fn reactor(&self) -> &OsReactor<'s> {
         &self.reactor
     }
 
     #[inline]
-    pub const fn reactor_mut(&mut self) -> &mut UringReactor<'s> {
+    pub const fn reactor_mut(&mut self) -> &mut OsReactor<'s> {
         &mut self.reactor
+    }
+
+    /// Attaches a multi-shard [`SharedTcpListener`] to this shard and returns its [`TcpListenerCap`].
+    ///
+    /// On Linux, each shard binds its own `SO_REUSEPORT` socket to the listener's resolved address.
+    /// On Darwin, shards share the single listening socket and coordinate an accept token across
+    /// active shard kqueues.
+    #[inline]
+    pub fn attach_tcp_listener(
+        &mut self,
+        shared: &'s SharedTcpListener,
+    ) -> Result<TcpListenerCap, OsError> {
+        platform::attach_shared_tcp_listener(&mut self.reactor, self.shard_id, shared)
     }
 
     /// Spawns a shard-local task onto this shard's default `SchedGroup`.
@@ -554,7 +539,7 @@ impl<'s, M: Send + 's> ShardRuntime<'s, M> {
         self.reactor.spawn(fut)
     }
 
-    /// Drives this shard's 5-stage `UringReactor` + `SmpMesh` loop until all local tasks and I/O complete.
+    /// Drives this shard's 5-stage `OsReactor` + `SmpMesh` loop until all local tasks and I/O complete.
     pub fn run_until_done(&mut self) -> Result<u64, OsError> {
         self.reactor.run_until_done()
     }
@@ -591,23 +576,6 @@ struct SharedLaunchState<'s, M> {
     teardown_barrier: WaitBarrier,
     has_init_err: AtomicBool,
     finished_count: AtomicU32,
-}
-
-struct CallerAffinityRestore {
-    saved_affinity: Option<CpuSet>,
-    saved_sigmask: Option<SigSet>,
-}
-
-impl Drop for CallerAffinityRestore {
-    fn drop(&mut self) {
-        if let Some(mask) = &self.saved_affinity {
-            let _ = set_thread_affinity(mask);
-        }
-
-        if let Some(sig) = self.saved_sigmask {
-            let _ = restore_sigmask(sig);
-        }
-    }
 }
 
 /// Multi-core hardware shard launcher (`carbyne::rt::ShardedRuntime`).
@@ -738,22 +706,8 @@ impl ShardedRuntime {
             }
         }
 
-        let saved_affinity = if config.pin_threads {
-            get_thread_affinity().ok()
-        } else {
-            None
-        };
-
-        let saved_sigmask = if config.mask_signals {
-            Some(mask_async_signals().map_err(ShardedError::Topology)?)
-        } else {
-            None
-        };
-
-        let _restore_guard = CallerAffinityRestore {
-            saved_affinity,
-            saved_sigmask,
-        };
+        let _restore_guard = platform::enter_caller_runtime_guard(&config.platform, true)
+            .map_err(ShardedError::Topology)?;
 
         let party_count = u32::from(num_shards);
         let shared = SharedLaunchState {
@@ -804,11 +758,7 @@ impl ShardedRuntime {
                     return Err(ShardedError::Topology(OsError::invalid_input()));
                 };
 
-                let tcfg = if config.pin_threads {
-                    ThreadConfig::new().with_affinity(core.cpuset(), false)
-                } else {
-                    ThreadConfig::new()
-                };
+                let tcfg = platform::shard_thread_config(&config.platform, &core);
 
                 match s.spawn(stack_ref, tcfg, move || {
                     run_one_shard(sid, worker_arena, shared_ref, shard_fn_ref)
@@ -905,9 +855,7 @@ where
         return ShardOutcome::InitErr(ShardedError::Topology(OsError::invalid_input()));
     };
 
-    if shared.config.pin_threads
-        && let Err(err) = set_thread_affinity(&core_info.cpuset())
-    {
+    if let Err(err) = platform::apply_shard_affinity(&shared.config.platform, &core_info) {
         shared.has_init_err.store(true, Ordering::Release);
         let _ = shared.ready_barrier.wait();
         return ShardOutcome::InitErr(ShardedError::Topology(err));
@@ -917,7 +865,7 @@ where
     rcfg.shard.shard_id = sid;
     rcfg.shard.seed = derive_shard_seed(rcfg.shard.seed, sid);
 
-    let mut reactor = match UringReactor::new_in(&mut arena, shared.clock, rcfg) {
+    let mut reactor = match OsReactor::new_in(&mut arena, shared.clock, rcfg) {
         Ok(r) => r,
         Err(rerr) => {
             shared.has_init_err.store(true, Ordering::Release);
@@ -985,13 +933,13 @@ where
         }
     };
 
-    endpoint_ref.bind_uring_wakeup(reactor.raw_ring_fd(), reactor.ring().remote_wake_handle());
+    platform::bind_reactor_smp_wakeup(endpoint_ref, &reactor);
     reactor.bind_smp(endpoint_ref);
 
     let _ = shared.ready_barrier.wait();
     if shared.has_init_err.load(Ordering::Acquire) {
         shared.mesh.disable_all_kernel_wakeups();
-        endpoint_ref.unbind_uring_wakeup();
+        platform::unbind_reactor_smp_wakeup(endpoint_ref);
         reactor.unbind_smp();
         return local_init_err.map_or(ShardOutcome::InitAborted, ShardOutcome::InitErr);
     }
@@ -1024,13 +972,14 @@ where
     let _ = shared.done_barrier.wait();
 
     shared.mesh.disable_all_kernel_wakeups();
-    rt.endpoint.unbind_uring_wakeup();
+    platform::unbind_reactor_smp_wakeup(rt.endpoint);
+    platform::detach_shared_tcp_listeners(&mut rt.reactor);
     rt.reactor.unbind_smp();
 
     let _ = shared.teardown_barrier.wait();
 
-    // All peers have cleared `ring_fd` / `RemoteWakeHandle` across `teardown_barrier`;
-    // dropping `rt` synchronously drains & closes this shard's `UringReactor`.
+    // All peers have cleared wakeup & shared listener handles across `teardown_barrier`;
+    // dropping `rt` synchronously drains & closes this shard's `OsReactor`.
     drop(rt);
     outcome
 }

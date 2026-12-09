@@ -43,8 +43,17 @@ from typing import Final
 
 from _lib import REPO_ROOT, ScriptError, require_tool, run_cmd
 
-HOST_ARCH: Final[str] = platform.machine()
-HOST_TARGET: Final[str] = f"{HOST_ARCH}-unknown-linux-gnu"
+
+def _host_target() -> str:
+    arch = platform.machine()
+    sys_name = platform.system().lower()
+    if sys_name == "darwin":
+        arch = "aarch64" if arch in ("arm64", "aarch64") else arch
+        return f"{arch}-apple-darwin"
+    return f"{arch}-unknown-linux-gnu"
+
+
+HOST_TARGET: Final[str] = _host_target()
 WS_GUID: Final[bytes] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WS_OP_CONT: Final[int] = 0x0
 WS_OP_TEXT: Final[int] = 0x1

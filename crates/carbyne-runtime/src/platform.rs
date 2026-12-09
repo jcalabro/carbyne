@@ -7,7 +7,7 @@
 #[path = "thread/mod.rs"]
 pub mod thread;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 #[path = "sharded.rs"]
 pub mod sharded;
 
@@ -19,21 +19,51 @@ pub mod uring;
 #[path = "uring_reactor.rs"]
 pub mod uring_reactor;
 
+#[cfg(target_vendor = "apple")]
+#[path = "kqueue_reactor.rs"]
+pub mod kqueue_reactor;
+
 #[cfg(target_os = "linux")]
 pub use carbyne_sys::os::linux::{CpuSet, ReusePortSteer, attach_reuseport_cbpf, parse_cpu_list};
-#[cfg(target_os = "linux")]
+#[cfg(target_vendor = "apple")]
+pub use kqueue_reactor::{
+    DarwinSharedTcpListener, KqueueProvidedBufGroup, KqueueReactor, KqueueReactorConfig,
+    KqueueRemoteWake,
+};
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 pub use sharded::{ShardRuntime, ShardedConfig, ShardedError, ShardedMaps, ShardedRuntime};
 #[cfg(target_os = "linux")]
 pub use uring_reactor::{UringReactor, UringReactorConfig};
 
 /// Active OS completion reactor for the current target (`UringReactor` on Linux;
-/// `KqueueReactor` on Darwin in Milestone 2).
+/// `KqueueReactor` on Darwin).
 #[cfg(target_os = "linux")]
 pub type OsReactor<'a> = UringReactor<'a>;
+
+/// Active OS completion reactor for the current target (`UringReactor` on Linux;
+/// `KqueueReactor` on Darwin).
+#[cfg(target_vendor = "apple")]
+pub type OsReactor<'a> = KqueueReactor<'a>;
 
 /// Configuration for [`OsReactor`].
 #[cfg(target_os = "linux")]
 pub type OsReactorConfig = UringReactorConfig;
+
+/// Configuration for [`OsReactor`].
+#[cfg(target_vendor = "apple")]
+pub type OsReactorConfig = KqueueReactorConfig;
+
+/// Portable multi-shard TCP listener (`SO_REUSEPORT` per shard on Linux; single shared socket
+/// with accept-token rotation on Darwin).
+#[cfg(target_os = "linux")]
+pub type SharedTcpListener = LinuxSharedTcpListener;
+
+/// Portable multi-shard TCP listener (`SO_REUSEPORT` per shard on Linux; single shared socket
+/// with accept-token rotation on Darwin).
+#[cfg(target_vendor = "apple")]
+pub type SharedTcpListener = DarwinSharedTcpListener;
+
+use core::cell::Cell;
 
 use carbyne_io::RawIoHandle;
 use carbyne_sys::signal::SignalInfo;
@@ -61,6 +91,25 @@ pub(crate) fn decode_returned_os_fd(raw_val: u32) -> RawIoHandle {
     #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
     {
         RawIoHandle::unpack_virtual_u32(raw_val)
+    }
+}
+
+#[inline]
+pub(crate) fn decode_returned_direct_fd(raw_val: u32, next_gen: &Cell<u32>) -> RawIoHandle {
+    #[cfg(target_os = "linux")]
+    {
+        let g = next_gen.get();
+        next_gen.set(g.wrapping_add(1).max(1));
+        RawIoHandle::DirectSlot {
+            slot: raw_val,
+            generation: g,
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = next_gen;
+        decode_returned_os_fd(raw_val)
     }
 }
 
@@ -162,7 +211,14 @@ pub(crate) unsafe fn wake_remote_handle(rw: *mut ()) -> bool {
         handle.wake().is_ok()
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_vendor = "apple")]
+    {
+        // SAFETY: Caller guarantees `rw` points to a registered `&KqueueRemoteWake`.
+        let handle = unsafe { &*rw.cast::<KqueueRemoteWake>() };
+        handle.wake().is_ok()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
     {
         let _ = rw;
         false
@@ -344,6 +400,406 @@ mod smp_linux {
 
 #[cfg(target_os = "linux")]
 pub use smp_linux::SmpReactorHooks;
+
+#[cfg(target_vendor = "apple")]
+mod smp_darwin {
+    use core::ptr;
+    use core::sync::atomic::Ordering;
+
+    use crate::kqueue_reactor::KqueueRemoteWake;
+    use crate::sync::smp::{SleepDecision, SmpEndpoint};
+
+    impl<'a, M: Send + 'a> SmpEndpoint<'_, 'a, M> {
+        /// Registers this shard's `KqueueRemoteWake` so sleeping peers wake via `EVFILT_USER`.
+        pub fn bind_kqueue_wakeup(&self, remote_wake: &'a KqueueRemoteWake) {
+            if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
+                node.remote_wake.store(
+                    ptr::from_ref(remote_wake).cast::<()>().cast_mut(),
+                    Ordering::Release,
+                );
+            }
+        }
+
+        /// Clears registered `kqueue` wakeup handles prior to reactor teardown.
+        pub fn unbind_kqueue_wakeup(&self) {
+            if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
+                node.remote_wake.store(ptr::null_mut(), Ordering::Release);
+            }
+        }
+    }
+
+    /// Stage 2 / Stage 4 / Stage 5 hooks binding an [`SmpEndpoint`] to a [`crate::KqueueReactor`].
+    pub trait SmpReactorHooks {
+        fn poll_inbound(&self) -> usize;
+        fn flush_outbound(&self) -> usize;
+        fn has_pending_work(&self) -> bool;
+        fn is_shutdown(&self) -> bool;
+        fn prepare_sleep(&self) -> SleepDecision;
+        fn finish_sleep(&self);
+        fn attach(&self);
+        fn detach(&self);
+    }
+
+    impl<'a, M: Send + 'a> SmpReactorHooks for SmpEndpoint<'_, 'a, M> {
+        #[inline]
+        fn poll_inbound(&self) -> usize {
+            self.local().poll_inbound_waiters()
+        }
+
+        #[inline]
+        fn flush_outbound(&self) -> usize {
+            self.local().flush_staged()
+        }
+
+        #[inline]
+        fn has_pending_work(&self) -> bool {
+            self.local().has_unflushed_or_inbound()
+        }
+
+        #[inline]
+        fn is_shutdown(&self) -> bool {
+            self.mesh.is_shutdown_requested()
+        }
+
+        #[inline]
+        fn prepare_sleep(&self) -> SleepDecision {
+            self.local().prepare_sleep()
+        }
+
+        #[inline]
+        fn finish_sleep(&self) {
+            self.local().finish_sleep();
+        }
+
+        #[inline]
+        fn attach(&self) {
+            if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
+                node.auto_flush_bound.store(true, Ordering::Release);
+            }
+        }
+
+        #[inline]
+        fn detach(&self) {
+            if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
+                node.auto_flush_bound.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+pub use smp_darwin::SmpReactorHooks;
+
+// =============================================================================
+// ShardedRuntime Platform Hooks & Multi-Shard TCP Listener
+// =============================================================================
+
+#[cfg(target_os = "linux")]
+pub struct LinuxSharedTcpListener {
+    bound_addr: carbyne_net::SocketAddr,
+    backlog: u32,
+    fds: [core::sync::atomic::AtomicI32; carbyne_sys::topology::MAX_SHARDS],
+}
+
+#[cfg(target_os = "linux")]
+impl core::fmt::Debug for LinuxSharedTcpListener {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SharedTcpListener")
+            .field("addr", &self.bound_addr)
+            .field("backlog", &self.backlog)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxSharedTcpListener {
+    fn drop(&mut self) {
+        use carbyne_sys::os::linux::FromRawFd as _;
+        use core::sync::atomic::Ordering;
+
+        for slot in &self.fds {
+            let raw = slot.swap(-1, Ordering::AcqRel);
+            if raw >= 0 {
+                let _ = carbyne_sys::os::fs::close(Fd::from_raw_fd(raw));
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxSharedTcpListener {
+    /// Binds a `SO_REUSEPORT` TCP listener on `addr` (`backlog`), resolving ephemeral port `0`
+    /// once so all shards share the exact same bound address.
+    pub fn bind(addr: carbyne_net::SocketAddr, backlog: u32) -> Result<Self, OsError> {
+        use carbyne_sys::os::linux::AsRawFd as _;
+        use core::sync::atomic::{AtomicI32, Ordering};
+
+        let (cap, bound_addr) = carbyne_io::bind_tcp_listener(addr, backlog, true)?;
+        let RawIoHandle::OsFd(fd0) = cap.into_raw() else {
+            return Err(OsError::bad_handle());
+        };
+
+        let fds = [const { AtomicI32::new(-1) }; carbyne_sys::topology::MAX_SHARDS];
+        if let Some(slot0) = fds.first() {
+            slot0.store(fd0.as_raw_fd(), Ordering::Release);
+        }
+
+        Ok(Self {
+            bound_addr,
+            backlog,
+            fds,
+        })
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn with_accept_batch(self, _batch: u32) -> Self {
+        self
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn local_addr(&self) -> carbyne_net::SocketAddr {
+        self.bound_addr
+    }
+
+    pub(crate) fn attach_shard(
+        &self,
+        shard_id: carbyne_io::ShardId,
+    ) -> Result<carbyne_io::TcpListenerCap, OsError> {
+        use carbyne_sys::os::linux::{AsRawFd as _, FromRawFd as _};
+        use core::sync::atomic::Ordering;
+
+        let idx = shard_id.as_usize();
+        let slot = self.fds.get(idx).ok_or_else(OsError::invalid_input)?;
+        let existing = slot.load(Ordering::Acquire);
+        if existing >= 0 {
+            return Ok(carbyne_io::TcpListenerCap::from_raw(RawIoHandle::OsFd(
+                Fd::from_raw_fd(existing),
+            )));
+        }
+
+        let (cap, _) = carbyne_io::bind_tcp_listener(self.bound_addr, self.backlog, true)?;
+        let RawIoHandle::OsFd(fd) = cap.into_raw() else {
+            return Err(OsError::bad_handle());
+        };
+
+        if slot
+            .compare_exchange(-1, fd.as_raw_fd(), Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            let _ = carbyne_sys::os::fs::close(fd);
+            let cur = slot.load(Ordering::Acquire);
+            return Ok(carbyne_io::TcpListenerCap::from_raw(RawIoHandle::OsFd(
+                Fd::from_raw_fd(cur),
+            )));
+        }
+
+        Ok(carbyne_io::TcpListenerCap::from_raw(RawIoHandle::OsFd(fd)))
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShardedPlatformConfig {
+    pub(crate) pin_threads: bool,
+    pub(crate) mask_signals: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl ShardedPlatformConfig {
+    pub(crate) const fn default_cfg() -> Self {
+        Self {
+            pin_threads: true,
+            mask_signals: true,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ShardedConfig {
+    /// Controls whether Linux shard threads are pinned to physical cores via `sched_setaffinity`.
+    #[must_use]
+    #[inline]
+    pub const fn with_pinning(mut self, pin: bool) -> Self {
+        self.platform.pin_threads = pin;
+        self
+    }
+
+    /// Controls whether Linux shard threads mask async POSIX signals during execution.
+    #[must_use]
+    #[inline]
+    pub const fn with_mask_signals(mut self, mask: bool) -> Self {
+        self.platform.mask_signals = mask;
+        self
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct CallerRuntimeGuard {
+    saved_affinity: Option<CpuSet>,
+    saved_sigmask: Option<carbyne_sys::os::linux::SigSet>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CallerRuntimeGuard {
+    fn drop(&mut self) {
+        if let Some(mask) = &self.saved_affinity {
+            let _ = carbyne_sys::os::linux::set_thread_affinity(mask);
+        }
+
+        if let Some(sig) = self.saved_sigmask {
+            let _ = carbyne_sys::os::linux::restore_sigmask(sig);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+pub(crate) fn enter_caller_runtime_guard(
+    cfg: &ShardedPlatformConfig,
+    mask_signals: bool,
+) -> Result<CallerRuntimeGuard, OsError> {
+    let saved_affinity = if cfg.pin_threads {
+        carbyne_sys::os::linux::get_thread_affinity().ok()
+    } else {
+        None
+    };
+
+    let saved_sigmask = if mask_signals && cfg.mask_signals {
+        Some(carbyne_sys::os::linux::mask_async_signals()?)
+    } else {
+        None
+    };
+
+    Ok(CallerRuntimeGuard {
+        saved_affinity,
+        saved_sigmask,
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+pub(crate) fn apply_shard_affinity(
+    cfg: &ShardedPlatformConfig,
+    core: &carbyne_sys::topology::CoreInfo,
+) -> Result<(), OsError> {
+    if cfg.pin_threads {
+        carbyne_sys::os::linux::set_thread_affinity(&core.cpuset())?;
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+pub(crate) fn shard_thread_config(
+    cfg: &ShardedPlatformConfig,
+    core: &carbyne_sys::topology::CoreInfo,
+) -> thread::ThreadConfig {
+    if cfg.pin_threads {
+        thread::ThreadConfig::new().with_affinity(core.cpuset(), false)
+    } else {
+        thread::ThreadConfig::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn bind_reactor_smp_wakeup<'a, M: Send + 'a>(
+    endpoint: &crate::sync::smp::SmpEndpoint<'_, 'a, M>,
+    reactor: &OsReactor<'a>,
+) {
+    endpoint.bind_uring_wakeup(reactor.raw_ring_fd(), reactor.ring().remote_wake_handle());
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn unbind_reactor_smp_wakeup<'a, M: Send + 'a>(
+    endpoint: &crate::sync::smp::SmpEndpoint<'_, 'a, M>,
+) {
+    endpoint.unbind_uring_wakeup();
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn attach_shared_tcp_listener<'a>(
+    _reactor: &mut OsReactor<'a>,
+    shard_id: carbyne_io::ShardId,
+    shared: &'a SharedTcpListener,
+) -> Result<carbyne_io::TcpListenerCap, OsError> {
+    shared.attach_shard(shard_id)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) const fn detach_shared_tcp_listeners(_reactor: &mut OsReactor<'_>) {}
+
+#[cfg(target_vendor = "apple")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShardedPlatformConfig;
+
+#[cfg(target_vendor = "apple")]
+impl ShardedPlatformConfig {
+    pub(crate) const fn default_cfg() -> Self {
+        Self
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+pub(crate) struct CallerRuntimeGuard;
+
+#[cfg(target_vendor = "apple")]
+#[allow(clippy::unnecessary_wraps, clippy::trivially_copy_pass_by_ref)]
+pub(crate) const fn enter_caller_runtime_guard(
+    _cfg: &ShardedPlatformConfig,
+    _mask_signals: bool,
+) -> Result<CallerRuntimeGuard, OsError> {
+    Ok(CallerRuntimeGuard)
+}
+
+#[cfg(target_vendor = "apple")]
+#[allow(clippy::unnecessary_wraps, clippy::trivially_copy_pass_by_ref)]
+pub(crate) const fn apply_shard_affinity(
+    _cfg: &ShardedPlatformConfig,
+    _core: &carbyne_sys::topology::CoreInfo,
+) -> Result<(), OsError> {
+    Ok(())
+}
+
+#[cfg(target_vendor = "apple")]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+pub(crate) const fn shard_thread_config(
+    _cfg: &ShardedPlatformConfig,
+    _core: &carbyne_sys::topology::CoreInfo,
+) -> thread::ThreadConfig {
+    thread::ThreadConfig::new()
+}
+
+#[cfg(target_vendor = "apple")]
+pub(crate) fn bind_reactor_smp_wakeup<'a, M: Send + 'a>(
+    endpoint: &crate::sync::smp::SmpEndpoint<'_, 'a, M>,
+    reactor: &OsReactor<'a>,
+) {
+    endpoint.bind_kqueue_wakeup(reactor.remote_wake_handle());
+}
+
+#[cfg(target_vendor = "apple")]
+pub(crate) fn unbind_reactor_smp_wakeup<'a, M: Send + 'a>(
+    endpoint: &crate::sync::smp::SmpEndpoint<'_, 'a, M>,
+) {
+    endpoint.unbind_kqueue_wakeup();
+}
+
+#[cfg(target_vendor = "apple")]
+pub(crate) fn attach_shared_tcp_listener<'a>(
+    reactor: &mut OsReactor<'a>,
+    _shard_id: carbyne_io::ShardId,
+    shared: &'a SharedTcpListener,
+) -> Result<carbyne_io::TcpListenerCap, OsError> {
+    reactor.attach_shared_tcp_listener(shared)
+}
+
+#[cfg(target_vendor = "apple")]
+pub(crate) fn detach_shared_tcp_listeners(reactor: &mut OsReactor<'_>) {
+    reactor.detach_shared_tcp_listeners();
+}
 
 // =============================================================================
 // Signal Decoding & Linux signalfd Extensions

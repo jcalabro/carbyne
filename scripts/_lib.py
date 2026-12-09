@@ -51,6 +51,7 @@ SUITE_NAMES: Final[tuple[str, ...]] = (
     "rt_conformance_os_suite",
     "smp_suite",
     "smp_linux_suite",
+    "darwin_kernel_suite",
     "process_signal_cli_suite",
     "process_signal_cli_os_suite",
     "e2e_flagship_suite",

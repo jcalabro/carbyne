@@ -66,6 +66,8 @@ const SO_REUSEADDR: usize = 2;
 #[cfg(not(miri))]
 const SO_KEEPALIVE: usize = 9;
 #[cfg(not(miri))]
+const SO_LINGER: usize = 13;
+#[cfg(not(miri))]
 const SO_REUSEPORT: usize = 15;
 #[cfg(not(miri))]
 const IPV6_V6ONLY: usize = 26;
@@ -1080,6 +1082,23 @@ pub(crate) fn net_set_keepalive(fd: Fd, enabled: bool) -> Result<(), OsError> {
     #[cfg(miri)]
     {
         let _ = (fd, enabled);
+        Err(OsError::unsupported())
+    }
+}
+
+pub(crate) fn net_set_linger(fd: Fd, linger_secs: Option<u16>) -> Result<(), OsError> {
+    #[cfg(not(miri))]
+    {
+        let (onoff, secs) = linger_secs.map_or((0i32, 0i32), |s| (1i32, i32::from(s)));
+        let mut raw = [0u8; 8];
+        raw[..4].copy_from_slice(&onoff.to_ne_bytes());
+        raw[4..8].copy_from_slice(&secs.to_ne_bytes());
+        super::setsockopt_raw(fd, SOL_SOCKET, SO_LINGER, &raw).map_err(OsError::from)
+    }
+
+    #[cfg(miri)]
+    {
+        let _ = (fd, linger_secs);
         Err(OsError::unsupported())
     }
 }

@@ -4,8 +4,8 @@
 
 //! Freestanding `#![no_std]` performance benchmark suite for `carbyne_sys::io`, `carbyne_sys::rt`, `carbyne_sys::sync`, and `carbyne_sys::sim`.
 
-#[cfg(target_os = "linux")]
-mod linux_only {
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+mod os_bench {
     use core::cell::Cell;
     use core::hint::black_box;
     use core::mem::MaybeUninit;
@@ -32,14 +32,16 @@ mod linux_only {
     use carbyne_runtime::sync::SmpMesh;
     #[cfg(not(miri))]
     use carbyne_runtime::thread::{self, ThreadConfig, ThreadStack};
-    #[cfg(not(miri))]
+    #[cfg(all(target_os = "linux", not(miri)))]
     use carbyne_runtime::uring::{LinuxUring, UringConfig};
     #[cfg(not(miri))]
     use carbyne_runtime::{
-        DiskSchedConfig, ShardedConfig, ShardedMaps, ShardedRuntime, TimerPrecision,
-        TopologyConfig, TopologyMap, UringReactor, UringReactorConfig,
+        DiskSchedConfig, OsReactor, OsReactorConfig, ShardedConfig, ShardedMaps, ShardedRuntime,
+        TimerPrecision, TopologyConfig, TopologyMap,
     };
-    #[cfg(not(miri))]
+    #[cfg(all(target_vendor = "apple", not(miri)))]
+    use carbyne_sys::os::darwin::{AsRawFd, FromRawFd};
+    #[cfg(all(target_os = "linux", not(miri)))]
     use carbyne_sys::os::linux::{AsRawFd, FromRawFd, set_thread_affinity};
     #[cfg(not(miri))]
     use carbyne_sys::{ErrorKind, OsError};
@@ -142,7 +144,11 @@ mod linux_only {
         let mut samples = [0u64; 64];
         let mut bufs: [Option<IoBuf<'_>>; 64] = [const { None }; 64];
         let mut keys_uninit: [MaybeUninit<SlotKey>; 64] = [const { MaybeUninit::uninit() }; 64];
-        let mut cqes = [Completion::from_raw_linux_cqe(0, 0, 0); 64];
+        let mut cqes = [Completion {
+            user_data: 0,
+            result: Ok(0),
+            flags: CompletionFlags::NONE,
+        }; 64];
 
         // 1. Pure 64-buffer batch acquire + release on IoPool.
         for s in &mut samples[..trials] {
@@ -536,43 +542,48 @@ mod linux_only {
             return;
         };
 
-        let mut arena = map.arena();
-
         // 1. Live `LinuxUring` batched-64 NOP throughput (`<= 25 ns/op` gate on modern x86_64).
-        let mut ring_cfg = UringConfig::new(128, 128);
-        ring_cfg.direct_file_capacity = 0;
-        let Ok(mut ring) = LinuxUring::new_in(&mut arena, ring_cfg) else {
-            return;
-        };
+        #[cfg(target_os = "linux")]
+        {
+            let mut arena = map.arena();
+            let mut ring_cfg = UringConfig::new(128, 128);
+            ring_cfg.direct_file_capacity = 0;
+            let Ok(mut ring) = LinuxUring::new_in(&mut arena, ring_cfg) else {
+                return;
+            };
 
-        let mut cqe_buf = [Completion {
-            user_data: 0,
-            result: Ok(0),
-            flags: CompletionFlags::NONE,
-        }; 64];
+            let mut cqe_buf = [Completion {
+                user_data: 0,
+                result: Ok(0),
+                flags: CompletionFlags::NONE,
+            }; 64];
 
-        let mut samples = [0u64; 64];
-        let ring_batches = if full { 500u64 } else { 32u64 };
+            let mut samples = [0u64; 64];
+            let ring_batches = if full { 500u64 } else { 32u64 };
 
-        // Warm up 8 batches.
-        run_uring_nop_loop(&mut ring, &mut cqe_buf, 8);
+            // Warm up 8 batches.
+            run_uring_nop_loop(&mut ring, &mut cqe_buf, 8);
 
-        for s in &mut samples[..trials] {
-            let t0 = clock.now().as_nanos();
-            run_uring_nop_loop(&mut ring, &mut cqe_buf, ring_batches);
-            *s = clock.now().as_nanos().saturating_sub(t0);
+            for s in &mut samples[..trials] {
+                let t0 = clock.now().as_nanos();
+                run_uring_nop_loop(&mut ring, &mut cqe_buf, ring_batches);
+                *s = clock.now().as_nanos().saturating_sub(t0);
+            }
+
+            out.print_hist_ps(
+                b"uring::nop_batch64        ",
+                &mut samples[..trials],
+                ring_batches * 64,
+                b" ps/op",
+            );
+
+            drop(ring);
         }
 
-        out.print_hist_ps(
-            b"uring::nop_batch64        ",
-            &mut samples[..trials],
-            ring_batches * 64,
-            b" ps/op",
-        );
+        #[cfg(not(target_os = "linux"))]
+        let _ = trials;
 
-        drop(ring);
-
-        // 2. Live `UringReactor` pipelined loopback TCP 64-byte RPC echo + 4 KiB WAL write.
+        // 2. Live `OsReactor` pipelined loopback TCP 64-byte RPC echo + 4 KiB WAL write.
         let mut arena2 = map.arena();
         let Ok(pool_v) = IoPool::new_in(&mut arena2, IoPoolConfig::page_4k(64, 4096)) else {
             return;
@@ -588,9 +599,9 @@ mod linux_only {
         s_cfg.max_tasks = 32;
         s_cfg.max_inflight_io = 128;
         s_cfg.register_debug_root = false;
-        let r_cfg = UringReactorConfig::new(s_cfg, TimerPrecision::Precise)
+        let r_cfg = OsReactorConfig::new(s_cfg, TimerPrecision::Precise)
             .with_disk_sched(DiskSchedConfig::disabled());
-        let Ok(mut reactor) = UringReactor::new_in(&mut arena2, clock, r_cfg) else {
+        let Ok(mut reactor) = OsReactor::new_in(&mut arena2, clock, r_cfg) else {
             return;
         };
 
@@ -845,7 +856,7 @@ mod linux_only {
         }
     }
 
-    #[cfg(not(miri))]
+    #[cfg(all(target_os = "linux", not(miri)))]
     #[inline(never)]
     fn run_uring_nop_loop(ring: &mut LinuxUring<'_>, cqe_buf: &mut [Completion; 64], batches: u64) {
         for _ in 0..batches {
@@ -883,10 +894,10 @@ mod linux_only {
         use core::sync::atomic::{AtomicU64, Ordering};
 
         let page_size = args.page_size();
-        let topo = TopologyMap::probe_with_config(
+        let topo = carbyne_sys::os::topology::discover(
             TopologyConfig::physical_cores_only().with_max_shards(2),
-        )
-        .unwrap_or_else(|_| TopologyMap::uniform(2));
+        );
+        #[allow(unused_variables)]
         let pin = topo.num_shards() >= 2;
         let use_topo = if pin { topo } else { TopologyMap::uniform(2) };
 
@@ -916,6 +927,7 @@ mod linux_only {
             return;
         };
 
+        #[cfg(target_os = "linux")]
         if pin && let Some(c0) = use_topo.core_for_shard(ShardId::ZERO) {
             let _ = set_thread_affinity(&c0.cpuset());
         }
@@ -928,7 +940,9 @@ mod linux_only {
         let mut stream_samples = [0u64; 64];
         let mut rtt_samples = [0u64; 64];
 
+        #[allow(unused_mut)]
         let mut worker_cfg = ThreadConfig::new();
+        #[cfg(target_os = "linux")]
         if pin && let Some(c1) = use_topo.core_for_shard(ShardId::new(1)) {
             worker_cfg = worker_cfg.with_affinity(c1.cpuset(), false);
         }
@@ -1092,7 +1106,8 @@ mod linux_only {
         };
 
         let wake_samples: &_ = wake_samples;
-        let scfg = ShardedConfig::with_page_size(
+        #[allow(unused_mut)]
+        let mut scfg = ShardedConfig::with_page_size(
             page_size,
             use_topo.num_shards(),
             Seed::from_u64(0x6006_BEEF),
@@ -1101,8 +1116,11 @@ mod linux_only {
         .with_topology(use_topo)
         .with_shard_arena_bytes(2 * 1024 * 1024)
         .with_smp_capacity(64)
-        .with_io_pool(None)
-        .with_pinning(pin);
+        .with_io_pool(None);
+        #[cfg(target_os = "linux")]
+        {
+            scfg = scfg.with_pinning(pin);
+        }
         if let Ok(mut maps) = ShardedMaps::new_numa_local(1024 * 1024, &scfg)
             && ShardedRuntime::run_with_maps::<u64, (), _>(&mut maps, clock, &scfg, |rt| {
                 let sid = rt.shard_id();
@@ -1193,7 +1211,7 @@ mod linux_only {
         }
 
         let page_size = args.page_size();
-        let probed = TopologyMap::probe().unwrap_or_else(|_| TopologyMap::uniform(2));
+        let probed = carbyne_sys::os::topology::discover(TopologyConfig::physical_cores_only());
         let n_shards = probed.num_shards().clamp(2, 4);
 
         let use_topo = if probed.num_shards() >= n_shards {
@@ -1202,6 +1220,7 @@ mod linux_only {
             TopologyMap::uniform(n_shards)
         };
 
+        #[allow(unused_variables)]
         let pin = probed.num_shards() >= n_shards;
 
         let Ok(mut sample_map) =
@@ -1223,7 +1242,8 @@ mod linux_only {
         let wire_samples: &_ = wire_samples;
         let http_samples: &_ = http_samples;
 
-        let scfg = ShardedConfig::with_page_size(
+        #[allow(unused_mut)]
+        let mut scfg = ShardedConfig::with_page_size(
             page_size,
             n_shards,
             Seed::from_u64(0x8200_B39C),
@@ -1232,8 +1252,11 @@ mod linux_only {
         .with_topology(use_topo)
         .with_shard_arena_bytes(4 * 1024 * 1024)
         .with_smp_capacity(128)
-        .with_io_pool(Some(IoPoolConfig::page_4k(32, 4096)))
-        .with_pinning(pin);
+        .with_io_pool(Some(IoPoolConfig::page_4k(32, 4096)));
+        #[cfg(target_os = "linux")]
+        {
+            scfg = scfg.with_pinning(pin);
+        }
         let Ok(mut maps) = ShardedMaps::new_numa_local(1024 * 1024, &scfg) else {
             return;
         };
@@ -1606,14 +1629,14 @@ mod linux_only {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn main(args: carbyne_sys::ProcessArgs) -> i32 {
-    linux_only::run(args)
+    os_bench::run(args)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 fn main(_args: carbyne_sys::ProcessArgs) -> i32 {
-    let _ = carbyne_sys::write_stderr_all(b"rt_bench requires linux io_uring\n");
+    let _ = carbyne_sys::write_stderr_all(b"rt_bench requires Linux or Darwin\n");
     1
 }
 

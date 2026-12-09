@@ -6,10 +6,10 @@
     clippy::cast_possible_truncation
 )]
 
-//! Linux Twin-Backend (`SimStorage` <-> `LinuxUring`) Byte-for-Byte Conformance Suite.
+//! Twin-Backend (`SimStorage` <-> `OsReactor`) Byte-for-Byte Conformance Suite.
 
-#[cfg(all(target_os = "linux", not(miri)))]
-mod linux_only {
+#[cfg(all(any(target_os = "linux", target_vendor = "apple"), not(miri)))]
+mod os_reactor_tests {
     use core::cell::RefCell;
 
     use carbyne_alloc::{MapConfig, MemoryMap};
@@ -18,9 +18,7 @@ mod linux_only {
     };
     use carbyne_path::{DirFd, FileMode, LeafName, OpenHow, ResolveFlags};
     use carbyne_rand::Seed;
-    use carbyne_runtime::{
-        ShardConfig, ShardCtx, TimerPrecision, UringReactor, UringReactorConfig,
-    };
+    use carbyne_runtime::{OsReactor, OsReactorConfig, ShardConfig, ShardCtx, TimerPrecision};
     use carbyne_sim::{SimConfig, SimEngine, SimStorageConfig, SwarmProfile};
     use carbyne_storage::{
         AppendEntry, CheckpointHeader, CheckpointStore, LogIdentity, RecordLog, SyncMode,
@@ -444,13 +442,12 @@ mod linux_only {
 
         let rt_cap_ref: &RefCell<ConformanceCapture> = rt_cap_mut;
         let allow_enosys = args.args().any(|a| a == b"--allow-enosys");
-        let rcfg = UringReactorConfig::new(
+        let rcfg = OsReactorConfig::new(
             ShardConfig::new(ShardId::new(0), Seed::from_u64(0x2222)),
             TimerPrecision::Precise,
         );
 
-        let mut reactor = match UringReactor::new_in(&mut rt_arena, OsClock::from_args(*args), rcfg)
-        {
+        let mut reactor = match OsReactor::new_in(&mut rt_arena, OsClock::from_args(*args), rcfg) {
             Ok(r) => r,
             Err(_) if allow_enosys => {
                 if let Ok(tmp) = open_dir_sync(DirFd::CWD, b"/tmp", ResolveFlags::NONE)
@@ -466,7 +463,7 @@ mod linux_only {
 
                 return;
             }
-            Err(_) => fail(27, b"UringReactor init failed"),
+            Err(_) => fail(27, b"OsReactor init failed"),
         };
 
         let ctx = reactor.ctx();
@@ -549,14 +546,14 @@ mod linux_only {
     }
 }
 
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_vendor = "apple"), not(miri)))]
 fn main(args: carbyne_sys::ProcessArgs) -> i32 {
-    linux_only::run(&args)
+    os_reactor_tests::run(&args)
 }
 
-#[cfg(not(all(target_os = "linux", not(miri))))]
+#[cfg(not(all(any(target_os = "linux", target_vendor = "apple"), not(miri))))]
 fn main(_args: carbyne_sys::ProcessArgs) -> i32 {
-    let _ = carbyne_sys::write_stdout_all(b"storage_dst_os_suite skipped (linux-only)\n");
+    let _ = carbyne_sys::write_stdout_all(b"storage_dst_os_suite skipped\n");
     0
 }
 

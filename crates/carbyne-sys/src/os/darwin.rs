@@ -1,10 +1,37 @@
-//! Apple Darwin-only OS extensions (`apple[]` startup strings, `QoS` classes, `F_BARRIERFSYNC`,
-//! confinement self-test, and raw Unix descriptor conversions).
+//! Apple Darwin-only OS extensions (`kqueue`/`kevent64`, `QoS`, APFS, sockets, raw descriptors).
 
 pub use crate::args::{AppleStrings, StartInfo};
 use crate::error::OsError;
 use crate::imp::darwin;
+use crate::os::fs::FallocateMode;
+use crate::os::net::OsSockAddr;
 use crate::sys::Fd;
+
+pub use darwin::Kevent64;
+
+pub const EVFILT_READ: i16 = darwin::EVFILT_READ;
+pub const EVFILT_WRITE: i16 = darwin::EVFILT_WRITE;
+pub const EVFILT_PROC: i16 = darwin::EVFILT_PROC;
+pub const EVFILT_SIGNAL: i16 = darwin::EVFILT_SIGNAL;
+pub const EVFILT_TIMER: i16 = darwin::EVFILT_TIMER;
+pub const EVFILT_USER: i16 = darwin::EVFILT_USER;
+
+pub const EV_ADD: u16 = darwin::EV_ADD;
+pub const EV_DELETE: u16 = darwin::EV_DELETE;
+pub const EV_ENABLE: u16 = darwin::EV_ENABLE;
+pub const EV_DISABLE: u16 = darwin::EV_DISABLE;
+pub const EV_ONESHOT: u16 = darwin::EV_ONESHOT;
+pub const EV_CLEAR: u16 = darwin::EV_CLEAR;
+pub const EV_DISPATCH: u16 = darwin::EV_DISPATCH;
+pub const EV_ERROR: u16 = darwin::EV_ERROR;
+pub const EV_EOF: u16 = darwin::EV_EOF;
+
+pub const NOTE_TRIGGER: u32 = darwin::NOTE_TRIGGER;
+pub const NOTE_NSECONDS: u32 = darwin::NOTE_NSECONDS;
+pub const NOTE_CRITICAL: u32 = darwin::NOTE_CRITICAL;
+pub const NOTE_LEEWAY: u32 = darwin::NOTE_LEEWAY;
+pub const NOTE_EXIT: u32 = darwin::NOTE_EXIT;
+pub const NOTE_EXITSTATUS: u32 = darwin::NOTE_EXITSTATUS;
 
 /// Apple Darwin thread Quality-of-Service class (`qos_class_t`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,6 +84,109 @@ pub fn set_qos(qos: QosClass) -> Result<(), OsError> {
 #[inline]
 pub fn barrier_fsync(fd: Fd) -> Result<(), OsError> {
     darwin::barrier_fsync(fd)
+}
+
+/// Issues `fcntl(fd, F_FULLFSYNC)` (media-durable flush for files and directories on APFS).
+#[inline]
+pub fn full_fsync(fd: Fd) -> Result<(), OsError> {
+    darwin::full_fsync(fd)
+}
+
+#[inline]
+pub fn pread(fd: Fd, buf: &mut [u8], offset: u64) -> Result<usize, OsError> {
+    darwin::os_pread(fd, buf, offset)
+}
+
+#[inline]
+pub fn pwrite(fd: Fd, buf: &[u8], offset: u64) -> Result<usize, OsError> {
+    darwin::os_pwrite(fd, buf, offset)
+}
+
+#[inline]
+pub fn preadv(fd: Fd, bufs: &mut [&mut [u8]], offset: u64) -> Result<usize, OsError> {
+    darwin::os_preadv(fd, bufs, offset)
+}
+
+#[inline]
+pub fn pwritev(fd: Fd, bufs: &[&[u8]], offset: u64) -> Result<usize, OsError> {
+    darwin::os_pwritev(fd, bufs, offset)
+}
+
+#[inline]
+pub fn fallocate(fd: Fd, mode: FallocateMode, offset: u64, len: u64) -> Result<(), OsError> {
+    darwin::os_fallocate(fd, mode, offset, len)
+}
+
+#[inline]
+pub fn set_cloexec(fd: Fd) -> Result<(), OsError> {
+    darwin::os_set_cloexec(fd)
+}
+
+#[inline]
+pub fn kqueue() -> Result<Fd, OsError> {
+    darwin::kqueue_create()
+}
+
+#[inline]
+pub fn kevent64(
+    kq: Fd,
+    changes: &[Kevent64],
+    events: &mut [Kevent64],
+    immediate: bool,
+    timeout_ns: Option<u64>,
+) -> Result<usize, OsError> {
+    darwin::kevent64_call(kq, changes, events, immediate, timeout_ns)
+}
+
+#[inline]
+pub fn net_accept(fd: Fd) -> Result<(Fd, Option<OsSockAddr>), OsError> {
+    darwin::net_accept(fd)
+}
+
+#[inline]
+pub fn net_connect(fd: Fd, addr: OsSockAddr) -> Result<bool, OsError> {
+    darwin::net_connect(fd, addr)
+}
+
+#[inline]
+pub fn net_take_so_error(fd: Fd) -> Result<(), OsError> {
+    darwin::net_take_so_error(fd)
+}
+
+#[inline]
+pub fn net_recv(fd: Fd, buf: &mut [u8], flags: u32) -> Result<usize, OsError> {
+    darwin::net_recv(fd, buf, flags)
+}
+
+#[inline]
+pub fn net_send(fd: Fd, buf: &[u8], flags: u32) -> Result<usize, OsError> {
+    darwin::net_send(fd, buf, flags)
+}
+
+#[inline]
+pub fn net_recvfrom(
+    fd: Fd,
+    buf: &mut [u8],
+    flags: u32,
+) -> Result<(usize, Option<OsSockAddr>), OsError> {
+    darwin::net_recvfrom(fd, buf, flags)
+}
+
+#[inline]
+pub fn net_sendto(fd: Fd, buf: &[u8], addr: OsSockAddr, flags: u32) -> Result<usize, OsError> {
+    darwin::net_sendto(fd, buf, addr, flags)
+}
+
+#[inline]
+pub fn net_shutdown(fd: Fd, how: u8) -> Result<(), OsError> {
+    darwin::net_shutdown(fd, how)
+}
+
+/// Returns the number of currently open file descriptors in this process (`proc_pidinfo(PROC_PIDLISTFDS)`).
+#[cfg(not(target_os = "ios"))]
+#[inline]
+pub fn open_fd_count() -> Result<usize, OsError> {
+    darwin::open_fd_count()
 }
 
 /// Verifies that the host XNU kernel enforces `O_RESOLVE_BENEATH` (macOS 15.4+ / iOS 18.4+)

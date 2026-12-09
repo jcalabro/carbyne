@@ -12,8 +12,8 @@
     clippy::indexing_slicing
 )]
 
-#[cfg(all(target_os = "linux", not(miri)))]
-mod linux_only {
+#[cfg(all(any(target_os = "linux", target_vendor = "apple"), not(miri)))]
+mod os_reactor_tests {
     use core::cell::Cell;
     use core::mem::MaybeUninit;
 
@@ -23,9 +23,7 @@ mod linux_only {
     use carbyne_io::{IoPool, IoPoolConfig, bind_tcp_listener, open_tcp_socket};
     use carbyne_net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
     use carbyne_rand::{Rng, Seed};
-    use carbyne_runtime::{
-        RuntimeError, ShardConfig, TimerPrecision, UringReactor, UringReactorConfig,
-    };
+    use carbyne_runtime::{OsReactor, OsReactorConfig, RuntimeError, ShardConfig, TimerPrecision};
     use carbyne_sys::{ProcessArgs, ShardId, invariant, invariant_eq, write_stdout_all};
     use carbyne_time::{OsClock, UnixTimestamp};
     use carbyne_tls::{
@@ -76,10 +74,9 @@ mod linux_only {
         shard_cfg.max_tasks = 16;
         shard_cfg.max_timers = 16;
         shard_cfg.max_inflight_io = 32;
-        let rcfg_u = UringReactorConfig::new(shard_cfg, TimerPrecision::Precise);
+        let rcfg_u = OsReactorConfig::new(shard_cfg, TimerPrecision::Precise);
 
-        let mut reactor = match UringReactor::new_in(&mut arena, OsClock::from_args(*args), rcfg_u)
-        {
+        let mut reactor = match OsReactor::new_in(&mut arena, OsClock::from_args(*args), rcfg_u) {
             Ok(r) => r,
             Err(RuntimeError::UnsupportedKernel) if allow_enosys => return,
             Err(_) => carbyne_sys::exit(201),
@@ -240,14 +237,14 @@ mod linux_only {
     }
 }
 
-#[cfg(all(target_os = "linux", not(miri)))]
+#[cfg(all(any(target_os = "linux", target_vendor = "apple"), not(miri)))]
 fn main(args: carbyne_sys::ProcessArgs) -> i32 {
-    linux_only::run(&args)
+    os_reactor_tests::run(&args)
 }
 
-#[cfg(not(all(target_os = "linux", not(miri))))]
+#[cfg(not(all(any(target_os = "linux", target_vendor = "apple"), not(miri))))]
 fn main(_args: carbyne_sys::ProcessArgs) -> i32 {
-    let _ = carbyne_sys::write_stdout_all(b"tls_os_suite skipped (linux-only)\n");
+    let _ = carbyne_sys::write_stdout_all(b"tls_os_suite skipped\n");
     0
 }
 

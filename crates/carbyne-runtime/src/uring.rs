@@ -589,21 +589,7 @@ pub enum UringTier {
     Tier3Baseline,
 }
 
-/// Outcome of registering an [`IoPool`] with [`LinuxUring`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BufRegMode {
-    /// No pool registered yet.
-    None,
-
-    /// Locked via `IORING_REGISTER_BUFFERS` / `BUFFERS2` (`READ_FIXED` / `WRITE_FIXED` active).
-    PinnedFixed,
-
-    /// Cloned zero-copy from a peer shard's ring via `IORING_REGISTER_CLONE_BUFFERS` (6.12+).
-    ClonedFixed,
-
-    /// Unpinned fallback (`RLIMIT_MEMLOCK` exceeded or disabled by [`KernelCapMask`]).
-    UnpinnedFallback,
-}
+pub use crate::BufRegMode;
 
 /// Capability mask allowing tests to force Tier 1, Tier 2, Tier 3, memlock fallback, or `ENOSYS`
 /// deterministically on any host kernel.

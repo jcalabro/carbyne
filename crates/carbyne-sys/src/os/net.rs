@@ -97,6 +97,12 @@ pub fn set_keepalive(fd: Fd, enabled: bool) -> Result<(), OsError> {
     active::net_set_keepalive(fd, enabled)
 }
 
+/// Configures `SO_LINGER` (`Some(secs)` enables linger for `secs`; `None` disables it).
+#[inline]
+pub fn set_linger(fd: Fd, linger_secs: Option<u16>) -> Result<(), OsError> {
+    active::net_set_linger(fd, linger_secs)
+}
+
 #[inline]
 pub fn bind(fd: Fd, addr: OsSockAddr) -> Result<(), OsError> {
     active::net_bind(fd, addr)

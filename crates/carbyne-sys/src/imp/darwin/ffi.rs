@@ -25,6 +25,7 @@ pub(super) const AT_REMOVEDIR: c_int = 0x0080;
 pub(super) const O_RDONLY: c_int = 0x0000;
 pub(super) const O_WRONLY: c_int = 0x0001;
 pub(super) const O_RDWR: c_int = 0x0002;
+pub(super) const O_ACCMODE: c_int = 0x0003;
 pub(super) const O_NONBLOCK: c_int = 0x0004;
 pub(super) const O_APPEND: c_int = 0x0008;
 pub(super) const O_NOFOLLOW: c_int = 0x0100;
@@ -39,8 +40,13 @@ pub(super) const O_NOFOLLOW_ANY: c_int = 0x2000_0000;
 pub(super) const F_SETFD: c_int = 2;
 pub(super) const F_GETFL: c_int = 3;
 pub(super) const F_SETFL: c_int = 4;
+pub(super) const F_PREALLOCATE: c_int = 42;
 pub(super) const F_NOCACHE: c_int = 48;
+pub(super) const F_FULLFSYNC: c_int = 51;
 pub(super) const F_BARRIERFSYNC: c_int = 85;
+pub(super) const F_PUNCHHOLE: c_int = 99;
+pub(super) const F_ALLOCATEALL: c_uint = 0x0000_0004;
+pub(super) const F_PEOFPOSMODE: c_int = 3;
 pub(super) const FD_CLOEXEC: c_int = 1;
 
 pub(super) const RENAME_SWAP: c_uint = 0x0002;
@@ -59,6 +65,33 @@ pub(super) const QOS_CLASS_DEFAULT: c_uint = 0x15;
 pub(super) const QOS_CLASS_UTILITY: c_uint = 0x11;
 pub(super) const QOS_CLASS_BACKGROUND: c_uint = 0x09;
 
+pub(super) const EVFILT_READ: i16 = -1;
+pub(super) const EVFILT_WRITE: i16 = -2;
+pub(super) const EVFILT_PROC: i16 = -5;
+pub(super) const EVFILT_SIGNAL: i16 = -6;
+pub(super) const EVFILT_TIMER: i16 = -7;
+pub(super) const EVFILT_USER: i16 = -10;
+
+pub(super) const EV_ADD: u16 = 0x0001;
+pub(super) const EV_DELETE: u16 = 0x0002;
+pub(super) const EV_ENABLE: u16 = 0x0004;
+pub(super) const EV_DISABLE: u16 = 0x0008;
+pub(super) const EV_ONESHOT: u16 = 0x0010;
+pub(super) const EV_CLEAR: u16 = 0x0020;
+pub(super) const EV_DISPATCH: u16 = 0x0080;
+pub(super) const EV_ERROR: u16 = 0x4000;
+pub(super) const EV_EOF: u16 = 0x8000;
+
+pub(super) const KEVENT_FLAG_NONE: c_uint = 0x0000;
+pub(super) const KEVENT_FLAG_IMMEDIATE: c_uint = 0x0001;
+
+pub(super) const NOTE_TRIGGER: u32 = 0x0100_0000;
+pub(super) const NOTE_NSECONDS: u32 = 0x0000_0004;
+pub(super) const NOTE_LEEWAY: u32 = 0x0000_0010;
+pub(super) const NOTE_CRITICAL: u32 = 0x0000_0020;
+pub(super) const NOTE_EXIT: u32 = 0x8000_0000;
+pub(super) const NOTE_EXITSTATUS: u32 = 0x0400_0000;
+
 pub(super) const AF_INET: c_int = 2;
 pub(super) const AF_INET6: c_int = 30;
 pub(super) const SOCK_STREAM: c_int = 1;
@@ -69,15 +102,25 @@ pub(super) const IPPROTO_IPV6: c_int = 41;
 pub(super) const SOL_SOCKET: c_int = 0xffff;
 pub(super) const SO_REUSEADDR: c_int = 0x0004;
 pub(super) const SO_KEEPALIVE: c_int = 0x0008;
+pub(super) const SO_LINGER: c_int = 0x0080;
 pub(super) const SO_REUSEPORT: c_int = 0x0200;
+pub(super) const SO_ERROR: c_int = 0x1007;
 pub(super) const SO_NOSIGPIPE: c_int = 0x1022;
 pub(super) const IPV6_V6ONLY: c_int = 27;
 pub(super) const TCP_NODELAY: c_int = 1;
+pub(super) const MSG_NOSIGNAL: c_int = 0x8_0000;
+pub(super) const SHUT_RD: c_int = 0;
+pub(super) const SHUT_WR: c_int = 1;
+pub(super) const SHUT_RDWR: c_int = 2;
 
 #[cfg(not(target_os = "ios"))]
 pub(super) const WNOHANG: c_int = 1;
+#[cfg(not(target_os = "ios"))]
+pub(super) const PROC_PIDLISTFDS: c_int = 1;
 
+pub(super) const EPERM: c_int = 1;
 pub(super) const ENOENT: c_int = 2;
+pub(super) const EINPROGRESS: c_int = 36;
 
 pub(super) type PthreadT = *mut c_void;
 
@@ -184,6 +227,83 @@ const _: () = {
     assert!(core::mem::offset_of!(Stat, st_blksize) == 112);
 };
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Kevent64 {
+    pub ident: u64,
+    pub filter: i16,
+    pub flags: u16,
+    pub fflags: u32,
+    pub data: i64,
+    pub udata: u64,
+    pub ext: [u64; 2],
+}
+
+const _: () = {
+    assert!(size_of::<Kevent64>() == 48);
+    assert!(align_of::<Kevent64>() == 8);
+    assert!(core::mem::offset_of!(Kevent64, ident) == 0);
+    assert!(core::mem::offset_of!(Kevent64, filter) == 8);
+    assert!(core::mem::offset_of!(Kevent64, flags) == 10);
+    assert!(core::mem::offset_of!(Kevent64, fflags) == 12);
+    assert!(core::mem::offset_of!(Kevent64, data) == 16);
+    assert!(core::mem::offset_of!(Kevent64, udata) == 24);
+    assert!(core::mem::offset_of!(Kevent64, ext) == 32);
+};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(clippy::struct_field_names)]
+pub(super) struct Fstore {
+    pub(super) fst_flags: c_uint,
+    pub(super) fst_posmode: c_int,
+    pub(super) fst_offset: i64,
+    pub(super) fst_length: i64,
+    pub(super) fst_bytesalloc: i64,
+}
+
+const _: () = {
+    assert!(size_of::<Fstore>() == 32);
+    assert!(align_of::<Fstore>() == 8);
+    assert!(core::mem::offset_of!(Fstore, fst_flags) == 0);
+    assert!(core::mem::offset_of!(Fstore, fst_posmode) == 4);
+    assert!(core::mem::offset_of!(Fstore, fst_offset) == 8);
+    assert!(core::mem::offset_of!(Fstore, fst_length) == 16);
+    assert!(core::mem::offset_of!(Fstore, fst_bytesalloc) == 24);
+};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct Fpunchhole {
+    pub(super) fp_flags: c_uint,
+    pub(super) reserved: c_uint,
+    pub(super) fp_offset: i64,
+    pub(super) fp_length: i64,
+}
+
+const _: () = {
+    assert!(size_of::<Fpunchhole>() == 24);
+    assert!(align_of::<Fpunchhole>() == 8);
+    assert!(core::mem::offset_of!(Fpunchhole, fp_flags) == 0);
+    assert!(core::mem::offset_of!(Fpunchhole, reserved) == 4);
+    assert!(core::mem::offset_of!(Fpunchhole, fp_offset) == 8);
+    assert!(core::mem::offset_of!(Fpunchhole, fp_length) == 16);
+};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct Iovec {
+    pub(super) iov_base: *mut c_void,
+    pub(super) iov_len: usize,
+}
+
+const _: () = {
+    assert!(size_of::<Iovec>() == 16);
+    assert!(align_of::<Iovec>() == 8);
+    assert!(core::mem::offset_of!(Iovec, iov_base) == 0);
+    assert!(core::mem::offset_of!(Iovec, iov_len) == 8);
+};
+
 #[link(name = "System", kind = "dylib")]
 unsafe extern "C" {
     pub(super) fn _exit(status: c_int) -> !;
@@ -192,6 +312,10 @@ unsafe extern "C" {
     pub(super) fn close(fd: c_int) -> c_int;
     pub(super) fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     pub(super) fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+    pub(super) fn pread(fd: c_int, buf: *mut c_void, count: usize, offset: i64) -> isize;
+    pub(super) fn pwrite(fd: c_int, buf: *const c_void, count: usize, offset: i64) -> isize;
+    pub(super) fn preadv(fd: c_int, iov: *const Iovec, iovcnt: c_int, offset: i64) -> isize;
+    pub(super) fn pwritev(fd: c_int, iov: *const Iovec, iovcnt: c_int, offset: i64) -> isize;
     pub(super) fn ftruncate(fd: c_int, length: i64) -> c_int;
     pub(super) fn pipe(fds: *mut c_int) -> c_int;
     pub(super) fn openat(dirfd: c_int, path: *const c_char, oflag: c_int, ...) -> c_int;
@@ -212,6 +336,16 @@ unsafe extern "C" {
     ) -> c_int;
     pub(super) fn fstat(fd: c_int, buf: *mut Stat) -> c_int;
     pub(super) fn fstatat(dirfd: c_int, path: *const c_char, buf: *mut Stat, flag: c_int) -> c_int;
+    pub(super) fn kqueue() -> c_int;
+    pub(super) fn kevent64(
+        kq: c_int,
+        changelist: *const Kevent64,
+        nchanges: c_int,
+        eventlist: *mut Kevent64,
+        nevents: c_int,
+        flags: c_uint,
+        timeout: *const Timespec,
+    ) -> c_int;
     pub(super) fn confstr(name: c_int, buf: *mut c_char, len: usize) -> usize;
     pub(super) fn getpagesize() -> c_int;
     pub(super) fn mmap(
@@ -288,8 +422,36 @@ unsafe extern "C" {
         option_value: *const c_void,
         option_len: u32,
     ) -> c_int;
+    pub(super) fn getsockopt(
+        socket: c_int,
+        level: c_int,
+        option_name: c_int,
+        option_value: *mut c_void,
+        option_len: *mut u32,
+    ) -> c_int;
     pub(super) fn bind(socket: c_int, address: *const c_void, address_len: u32) -> c_int;
     pub(super) fn listen(socket: c_int, backlog: c_int) -> c_int;
+    pub(super) fn accept(socket: c_int, address: *mut c_void, address_len: *mut u32) -> c_int;
+    pub(super) fn connect(socket: c_int, address: *const c_void, address_len: u32) -> c_int;
+    pub(super) fn recv(socket: c_int, buffer: *mut c_void, length: usize, flags: c_int) -> isize;
+    pub(super) fn send(socket: c_int, buffer: *const c_void, length: usize, flags: c_int) -> isize;
+    pub(super) fn recvfrom(
+        socket: c_int,
+        buffer: *mut c_void,
+        length: usize,
+        flags: c_int,
+        address: *mut c_void,
+        address_len: *mut u32,
+    ) -> isize;
+    pub(super) fn sendto(
+        socket: c_int,
+        buffer: *const c_void,
+        length: usize,
+        flags: c_int,
+        dest_addr: *const c_void,
+        dest_len: u32,
+    ) -> isize;
+    pub(super) fn shutdown(socket: c_int, how: c_int) -> c_int;
     pub(super) fn getsockname(socket: c_int, address: *mut c_void, address_len: *mut u32) -> c_int;
     pub(super) fn getpeername(socket: c_int, address: *mut c_void, address_len: *mut u32) -> c_int;
     #[cfg(not(target_os = "ios"))]
@@ -300,6 +462,14 @@ unsafe extern "C" {
     pub(super) fn kill(pid: c_int, sig: c_int) -> c_int;
     #[cfg(not(target_os = "ios"))]
     pub(super) fn waitpid(pid: c_int, stat_loc: *mut c_int, options: c_int) -> c_int;
+    #[cfg(not(target_os = "ios"))]
+    pub(super) fn proc_pidinfo(
+        pid: c_int,
+        flavor: c_int,
+        arg: u64,
+        buffer: *mut c_void,
+        buffersize: c_int,
+    ) -> c_int;
     pub(super) fn __error() -> *mut c_int;
 }
 
@@ -319,6 +489,7 @@ pub(crate) const fn abi_probe_entries() -> &'static [(&'static str, i64)] {
         ("const:O_RDONLY", O_RDONLY as i64),
         ("const:O_WRONLY", O_WRONLY as i64),
         ("const:O_RDWR", O_RDWR as i64),
+        ("const:O_ACCMODE", O_ACCMODE as i64),
         ("const:O_NONBLOCK", O_NONBLOCK as i64),
         ("const:O_APPEND", O_APPEND as i64),
         ("const:O_NOFOLLOW", O_NOFOLLOW as i64),
@@ -332,8 +503,13 @@ pub(crate) const fn abi_probe_entries() -> &'static [(&'static str, i64)] {
         ("const:F_SETFD", F_SETFD as i64),
         ("const:F_GETFL", F_GETFL as i64),
         ("const:F_SETFL", F_SETFL as i64),
+        ("const:F_PREALLOCATE", F_PREALLOCATE as i64),
         ("const:F_NOCACHE", F_NOCACHE as i64),
+        ("const:F_FULLFSYNC", F_FULLFSYNC as i64),
         ("const:F_BARRIERFSYNC", F_BARRIERFSYNC as i64),
+        ("const:F_PUNCHHOLE", F_PUNCHHOLE as i64),
+        ("const:F_ALLOCATEALL", F_ALLOCATEALL as i64),
+        ("const:F_PEOFPOSMODE", F_PEOFPOSMODE as i64),
         ("const:FD_CLOEXEC", FD_CLOEXEC as i64),
         ("const:RENAME_SWAP", RENAME_SWAP as i64),
         ("const:RENAME_EXCL", RENAME_EXCL as i64),
@@ -368,6 +544,29 @@ pub(crate) const fn abi_probe_entries() -> &'static [(&'static str, i64)] {
         ("const:QOS_CLASS_DEFAULT", QOS_CLASS_DEFAULT as i64),
         ("const:QOS_CLASS_UTILITY", QOS_CLASS_UTILITY as i64),
         ("const:QOS_CLASS_BACKGROUND", QOS_CLASS_BACKGROUND as i64),
+        ("const:EVFILT_READ", EVFILT_READ as i64),
+        ("const:EVFILT_WRITE", EVFILT_WRITE as i64),
+        ("const:EVFILT_PROC", EVFILT_PROC as i64),
+        ("const:EVFILT_SIGNAL", EVFILT_SIGNAL as i64),
+        ("const:EVFILT_TIMER", EVFILT_TIMER as i64),
+        ("const:EVFILT_USER", EVFILT_USER as i64),
+        ("const:EV_ADD", EV_ADD as i64),
+        ("const:EV_DELETE", EV_DELETE as i64),
+        ("const:EV_ENABLE", EV_ENABLE as i64),
+        ("const:EV_DISABLE", EV_DISABLE as i64),
+        ("const:EV_ONESHOT", EV_ONESHOT as i64),
+        ("const:EV_CLEAR", EV_CLEAR as i64),
+        ("const:EV_DISPATCH", EV_DISPATCH as i64),
+        ("const:EV_ERROR", EV_ERROR as i64),
+        ("const:EV_EOF", EV_EOF as i64),
+        ("const:KEVENT_FLAG_NONE", KEVENT_FLAG_NONE as i64),
+        ("const:KEVENT_FLAG_IMMEDIATE", KEVENT_FLAG_IMMEDIATE as i64),
+        ("const:NOTE_TRIGGER", NOTE_TRIGGER as i64),
+        ("const:NOTE_NSECONDS", NOTE_NSECONDS as i64),
+        ("const:NOTE_CRITICAL", NOTE_CRITICAL as i64),
+        ("const:NOTE_LEEWAY", NOTE_LEEWAY as i64),
+        ("const:NOTE_EXIT", NOTE_EXIT as i64),
+        ("const:NOTE_EXITSTATUS", NOTE_EXITSTATUS as i64),
         ("const:AF_INET", AF_INET as i64),
         ("const:AF_INET6", AF_INET6 as i64),
         ("const:SOCK_STREAM", SOCK_STREAM as i64),
@@ -378,13 +577,23 @@ pub(crate) const fn abi_probe_entries() -> &'static [(&'static str, i64)] {
         ("const:SOL_SOCKET", SOL_SOCKET as i64),
         ("const:SO_REUSEADDR", SO_REUSEADDR as i64),
         ("const:SO_KEEPALIVE", SO_KEEPALIVE as i64),
+        ("const:SO_LINGER", SO_LINGER as i64),
         ("const:SO_REUSEPORT", SO_REUSEPORT as i64),
+        ("const:SO_ERROR", SO_ERROR as i64),
         ("const:SO_NOSIGPIPE", SO_NOSIGPIPE as i64),
         ("const:IPV6_V6ONLY", IPV6_V6ONLY as i64),
         ("const:TCP_NODELAY", TCP_NODELAY as i64),
+        ("const:MSG_NOSIGNAL", MSG_NOSIGNAL as i64),
+        ("const:SHUT_RD", SHUT_RD as i64),
+        ("const:SHUT_WR", SHUT_WR as i64),
+        ("const:SHUT_RDWR", SHUT_RDWR as i64),
         #[cfg(not(target_os = "ios"))]
         ("const:WNOHANG", WNOHANG as i64),
+        #[cfg(not(target_os = "ios"))]
+        ("const:PROC_PIDLISTFDS", PROC_PIDLISTFDS as i64),
+        ("const:EPERM", EPERM as i64),
         ("const:ENOENT", ENOENT as i64),
+        ("const:EINPROGRESS", EINPROGRESS as i64),
         ("const:ENOTCAPABLE", 107),
         ("size:pthread_t", size_of::<PthreadT>() as i64),
         ("align:pthread_t", align_of::<PthreadT>() as i64),
@@ -477,6 +686,82 @@ pub(crate) const fn abi_probe_entries() -> &'static [(&'static str, i64)] {
         (
             "offset:stat.st_blksize",
             core::mem::offset_of!(Stat, st_blksize) as i64,
+        ),
+        ("size:kevent64_s", size_of::<Kevent64>() as i64),
+        ("align:kevent64_s", align_of::<Kevent64>() as i64),
+        (
+            "offset:kevent64_s.ident",
+            core::mem::offset_of!(Kevent64, ident) as i64,
+        ),
+        (
+            "offset:kevent64_s.filter",
+            core::mem::offset_of!(Kevent64, filter) as i64,
+        ),
+        (
+            "offset:kevent64_s.flags",
+            core::mem::offset_of!(Kevent64, flags) as i64,
+        ),
+        (
+            "offset:kevent64_s.fflags",
+            core::mem::offset_of!(Kevent64, fflags) as i64,
+        ),
+        (
+            "offset:kevent64_s.data",
+            core::mem::offset_of!(Kevent64, data) as i64,
+        ),
+        (
+            "offset:kevent64_s.udata",
+            core::mem::offset_of!(Kevent64, udata) as i64,
+        ),
+        (
+            "offset:kevent64_s.ext",
+            core::mem::offset_of!(Kevent64, ext) as i64,
+        ),
+        ("size:fstore_t", size_of::<Fstore>() as i64),
+        ("align:fstore_t", align_of::<Fstore>() as i64),
+        (
+            "offset:fstore_t.fst_flags",
+            core::mem::offset_of!(Fstore, fst_flags) as i64,
+        ),
+        (
+            "offset:fstore_t.fst_posmode",
+            core::mem::offset_of!(Fstore, fst_posmode) as i64,
+        ),
+        (
+            "offset:fstore_t.fst_offset",
+            core::mem::offset_of!(Fstore, fst_offset) as i64,
+        ),
+        (
+            "offset:fstore_t.fst_length",
+            core::mem::offset_of!(Fstore, fst_length) as i64,
+        ),
+        (
+            "offset:fstore_t.fst_bytesalloc",
+            core::mem::offset_of!(Fstore, fst_bytesalloc) as i64,
+        ),
+        ("size:fpunchhole_t", size_of::<Fpunchhole>() as i64),
+        ("align:fpunchhole_t", align_of::<Fpunchhole>() as i64),
+        (
+            "offset:fpunchhole_t.fp_flags",
+            core::mem::offset_of!(Fpunchhole, fp_flags) as i64,
+        ),
+        (
+            "offset:fpunchhole_t.fp_offset",
+            core::mem::offset_of!(Fpunchhole, fp_offset) as i64,
+        ),
+        (
+            "offset:fpunchhole_t.fp_length",
+            core::mem::offset_of!(Fpunchhole, fp_length) as i64,
+        ),
+        ("size:iovec", size_of::<Iovec>() as i64),
+        ("align:iovec", align_of::<Iovec>() as i64),
+        (
+            "offset:iovec.iov_base",
+            core::mem::offset_of!(Iovec, iov_base) as i64,
+        ),
+        (
+            "offset:iovec.iov_len",
+            core::mem::offset_of!(Iovec, iov_len) as i64,
         ),
     ]
 }

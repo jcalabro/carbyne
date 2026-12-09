@@ -8,17 +8,17 @@
 
 //! Live OS-reactor `carbyne-storage` E2E verification suite (`storage_os_suite`).
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 carbyne_sys::entry!(main);
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 fn main(_args: carbyne_sys::ProcessArgs) -> i32 {
-    let _ = carbyne_sys::write_stdout_all(b"storage_os_suite skipped (linux-only)\n");
+    let _ = carbyne_sys::write_stdout_all(b"storage_os_suite skipped\n");
     0
 }
 
-#[cfg(target_os = "linux")]
-mod linux_os {
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+mod os_reactor_tests {
     #[cfg(not(miri))]
     use core::mem::MaybeUninit;
 
@@ -35,7 +35,7 @@ mod linux_os {
     #[cfg(not(miri))]
     use carbyne_rand::Seed;
     #[cfg(not(miri))]
-    use carbyne_runtime::{ShardConfig, TimerPrecision, UringReactor, UringReactorConfig};
+    use carbyne_runtime::{OsReactor, OsReactorConfig, ShardConfig, TimerPrecision};
     #[cfg(not(miri))]
     use carbyne_storage::{
         AppendEntry, CheckpointHeader, CheckpointStore, LogIdentity, RecordLog, StorageError,
@@ -136,17 +136,17 @@ mod linux_os {
         let done_ref = &done;
 
         let allow_enosys = args.args().any(|a| a == b"--allow-enosys");
-        let rcfg = UringReactorConfig::new(
+        let rcfg = OsReactorConfig::new(
             ShardConfig::new(ShardId::new(0), Seed::from_u64(0x707)),
             TimerPrecision::Precise,
         );
-        let mut reactor = match UringReactor::new_in(&mut arena, OsClock::from_args(*args), rcfg) {
+        let mut reactor = match OsReactor::new_in(&mut arena, OsClock::from_args(*args), rcfg) {
             Ok(r) => r,
             Err(_) if allow_enosys => {
                 cleanup_dir(dir_path, &[]);
                 return;
             }
-            Err(_) => fail(52, b"UringReactor init failed"),
+            Err(_) => fail(52, b"OsReactor init failed"),
         };
 
         let ctx = reactor.ctx();

@@ -212,14 +212,286 @@ mod darwin_audit {
         let _ = sim.run_until(Instant::from_nanos(1_000_000), 1_000);
         assert_zero_allocs(b"carbyne-sim");
 
+        // 6. M2 Exit Criterion: 10,000-request post-warmup `ShardedRuntime` HTTP + WAL storage run
+        // asserting 0 `libSystem` malloc calls, 0 major faults, 0 steady-state minor page faults,
+        // full `IoPool` conservation, and unchanged `open_fd_count()`.
+        verify_steady_state_http_and_wal(args);
+
         // SAFETY: Clear global hook before exit.
         #[allow(unsafe_code)]
         unsafe {
             malloc_logger = None;
         }
 
-        let _ = carbyne::write_stdout_all(b"darwin_heap_quiet ok (0 libSystem malloc calls)\n");
+        let _ = carbyne::write_stdout_all(
+            b"darwin_heap_quiet ok (0 libSystem malloc calls, 0 steady-state page faults)\n",
+        );
         0
+    }
+
+    fn verify_steady_state_http_and_wal(args: ProcessArgs) {
+        use core::cell::Cell;
+        use core::mem::MaybeUninit;
+        use core::sync::atomic::{AtomicBool, Ordering as AtmOrd};
+
+        use carbyne::bytes::ByteBuf;
+        use carbyne::http::{ClientRequest, HttpServer, ServerConfig, StatusCode, http1_request};
+        use carbyne::io::{
+            IoPoolConfig, RawIoHandle, bind_tcp_listener, mkdir_at_sync, open_dir_sync,
+            open_tcp_socket, unlink_at_sync,
+        };
+        use carbyne::net::{IpVersion, Ipv4Addr, SocketAddr, SocketAddrV4};
+        use carbyne::path::{DirFd, FileMode, LeafName, ResolveFlags, UnlinkFlags};
+        use carbyne::runtime::{
+            InlineSlabConfig, ShardedConfig, ShardedMaps, ShardedRuntime, TimerPrecision,
+        };
+        use carbyne::storage::{AppendEntry, LogIdentity, RecordLog, SyncMode, WalRecoveryAnchor};
+        use carbyne::time::OsClock;
+
+        static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+        SHUTDOWN.store(false, AtmOrd::Release);
+
+        #[cfg(target_os = "macos")]
+        let fds_before = os::darwin::open_fd_count().ok();
+
+        // Create temporary directory for WAL.
+        let ts = time::now_nanos(time::ClockId::Monotonic).unwrap_or(1) & 0xFFFF_FFFF;
+        let mut dir_raw = [MaybeUninit::<u8>::uninit(); 96];
+        let mut dir_bb = ByteBuf::from_uninit_slice(&mut dir_raw);
+        let _ = core::fmt::write(&mut dir_bb, format_args!("/tmp/carbyne_hq_wal_{ts}"));
+        let dlen = dir_bb.len().min(95);
+        let mut dir_bytes = [0u8; 96];
+        dir_bytes[..dlen].copy_from_slice(&dir_bb.as_bytes()[..dlen]);
+        let dir_path = &dir_bytes[..dlen];
+
+        let mut leaf_bytes = [0u8; 64];
+        let dir_leaf = dir_path
+            .strip_prefix(b"/tmp/")
+            .and_then(|b| {
+                let l = b.len().min(63);
+                leaf_bytes[..l].copy_from_slice(&b[..l]);
+                leaf_bytes[l] = 0;
+                core::ffi::CStr::from_bytes_until_nul(&leaf_bytes[..=l]).ok()
+            })
+            .and_then(LeafName::from_cstr)
+            .expect("wal temp dir leaf");
+
+        if let Ok(tmp) = open_dir_sync(DirFd::CWD, b"/tmp", ResolveFlags::NONE)
+            && let RawIoHandle::OsFd(tfd) = tmp.into_raw()
+        {
+            let _ = mkdir_at_sync(DirFd::from_fd(tfd), dir_leaf, FileMode::PRIVATE_DIR);
+            let _ = fs::close(tfd);
+        }
+
+        let clock = OsClock::from_args(args);
+        let mut cfg = ShardedConfig::for_args(
+            &args,
+            1,
+            Seed::from_u64(0x4851_0001),
+            TimerPrecision::Precise,
+        );
+        cfg.shard_arena_bytes = 8 * 1024 * 1024;
+        cfg.io_pool = Some(IoPoolConfig::page_4k(32, 16 * 1024));
+        cfg.reactor.shard.max_inflight_io = 64;
+        cfg.reactor.shard.max_tasks = 32;
+        cfg.reactor.shard.inline_slabs = InlineSlabConfig::new(16, 16, 16);
+
+        let mut maps = ShardedMaps::new_numa_local(512 * 1024, &cfg).expect("sharded maps");
+        let dir_slice: &[u8] = dir_path;
+
+        let res =
+            ShardedRuntime::run_with_maps::<u64, u64, _>(&mut maps, clock, &cfg, move |shard| {
+                let io_pool = shard
+                    .io_pool()
+                    .ok_or_else(carbyne::OsError::out_of_memory)?;
+                let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+                let (listener, bound) = bind_tcp_listener(bind_addr, 64, false)?;
+
+                let srv_val =
+                    HttpServer::new_in(shard.arena_mut(), io_pool, ServerConfig::STANDARD, 8)
+                        .map_err(|_| carbyne::OsError::out_of_memory())?;
+                let server: &_ = shard
+                    .arena_mut()
+                    .alloc_val(srv_val)
+                    .map_err(|_| carbyne::OsError::out_of_memory())?;
+                let clock_ref: &_ = shard
+                    .arena_mut()
+                    .alloc_val(clock)
+                    .map_err(|_| carbyne::OsError::out_of_memory())?;
+                let client_ok: &_ = shard
+                    .arena_mut()
+                    .alloc_val(Cell::new(false))
+                    .map_err(|_| carbyne::OsError::out_of_memory())?;
+                let wal_dir = open_dir_sync(DirFd::CWD, dir_slice, ResolveFlags::NONE)?;
+                let ctx = shard.reactor().ctx();
+
+                let _ = shard.spawn(async move {
+                    server
+                        .serve_listener(
+                            ctx,
+                            &listener,
+                            clock_ref,
+                            Some(&SHUTDOWN),
+                            None,
+                            |_req, res| {
+                                res.text(StatusCode::OK, "ok");
+                            },
+                        )
+                        .await;
+                    let _ = ctx.close_raw(listener.into_raw(), None).await;
+                });
+
+                let _ = shard.spawn(async move {
+                    const WARMUP_REQS: u32 = 100;
+                    const STEADY_REQS: u32 = 10_000;
+
+                    let Some(mut wal_buf) = io_pool.acquire_one() else {
+                        SHUTDOWN.store(true, AtmOrd::Release);
+                        return;
+                    };
+                    let wal_id = LogIdentity::new(0x4851_0001, 0, 0, 0x5741_4C00);
+                    let (w_res, b1) = RecordLog::open_or_recover(
+                        ctx,
+                        &wal_dir,
+                        b"hq.wal",
+                        wal_id,
+                        WalRecoveryAnchor::Genesis,
+                        wal_buf,
+                        None,
+                        |_| Ok(()),
+                    )
+                    .await;
+                    wal_buf = b1;
+                    let Ok((mut wal, _)) = w_res else {
+                        drop(wal_buf);
+                        let _ = ctx.close_raw(wal_dir.into_raw(), None).await;
+                        SHUTDOWN.store(true, AtmOrd::Release);
+                        return;
+                    };
+
+                    let Ok(conn) = open_tcp_socket(IpVersion::V4) else {
+                        let _ = wal.close(ctx).await;
+                        drop(wal_buf);
+                        let _ = ctx.close_raw(wal_dir.into_raw(), None).await;
+                        SHUTDOWN.store(true, AtmOrd::Release);
+                        return;
+                    };
+                    if ctx.connect(&conn, bound, None).await.is_err() {
+                        let _ = ctx.close_raw(conn.into_raw(), None).await;
+                        let _ = wal.close(ctx).await;
+                        drop(wal_buf);
+                        let _ = ctx.close_raw(wal_dir.into_raw(), None).await;
+                        SHUTDOWN.store(true, AtmOrd::Release);
+                        return;
+                    }
+
+                    let mut body_raw = [MaybeUninit::<u8>::uninit(); 128];
+                    let mut body = ByteBuf::from_uninit_slice(&mut body_raw);
+                    let req = ClientRequest::get("/ping").host("127.0.0.1");
+                    let wal_batch = [
+                        AppendEntry {
+                            term: 1,
+                            user_tag: 1,
+                            flags: 0,
+                            payload: b"hq_steady_entry_0",
+                        },
+                        AppendEntry {
+                            term: 1,
+                            user_tag: 2,
+                            flags: 0,
+                            payload: b"hq_steady_entry_1",
+                        },
+                    ];
+
+                    // Warmup: touch all code paths, server buffers, socket buffers, and disk workers.
+                    for i in 0..WARMUP_REQS {
+                        body.clear();
+                        let Ok(r) = http1_request(ctx, &conn, io_pool, &req, &mut body).await
+                        else {
+                            break;
+                        };
+                        invariant_eq!(r.status, StatusCode::OK);
+                        if i == WARMUP_REQS - 1 {
+                            let (ar, b2) = wal
+                                .append_batch(ctx, wal_buf, &wal_batch, SyncMode::DataSync, None)
+                                .await;
+                            wal_buf = b2;
+                            invariant!(ar.is_ok());
+                        }
+                    }
+
+                    // Arm strict steady-state zero-alloc & zero-page-fault gate!
+                    reset_counts();
+                    let pf_before = mem::page_fault_counts().expect("rusage before");
+
+                    let mut ok_reqs = 0u32;
+                    for i in 0..STEADY_REQS {
+                        body.clear();
+                        let Ok(r) = http1_request(ctx, &conn, io_pool, &req, &mut body).await
+                        else {
+                            break;
+                        };
+                        if r.status != StatusCode::OK || body.as_bytes() != b"ok" {
+                            break;
+                        }
+                        ok_reqs += 1;
+
+                        // Amortized group-commit WAL batch every 500 HTTP requests (20 F_FULLFSYNCs).
+                        if (i + 1) % 500 == 0 {
+                            let (ar, b2) = wal
+                                .append_batch(ctx, wal_buf, &wal_batch, SyncMode::DataSync, None)
+                                .await;
+                            wal_buf = b2;
+                            if ar.is_err() {
+                                ok_reqs = 0;
+                                break;
+                            }
+                        }
+                    }
+
+                    let pf_after = mem::page_fault_counts().expect("rusage after");
+                    assert_zero_allocs(b"ShardedRuntime 10k HTTP + WAL steady-state");
+                    invariant_eq!(pf_after.major, pf_before.major);
+                    invariant_eq!(pf_after.minor, pf_before.minor);
+                    invariant_eq!(ok_reqs, STEADY_REQS);
+
+                    let _ = ctx.close_raw(conn.into_raw(), None).await;
+                    let _ = wal.close(ctx).await;
+                    drop(wal_buf);
+                    let _ = ctx.close_raw(wal_dir.into_raw(), None).await;
+                    client_ok.set(true);
+                    SHUTDOWN.store(true, AtmOrd::Release);
+                });
+
+                let _ = shard.run_until_done()?;
+                invariant!(client_ok.get());
+                invariant_eq!(io_pool.available(), io_pool.capacity());
+                Ok(1)
+            });
+
+        invariant!(res.is_ok());
+        drop(maps);
+
+        // Cleanup WAL temp directory.
+        if let Ok(d) = open_dir_sync(DirFd::CWD, dir_path, ResolveFlags::NONE)
+            && let RawIoHandle::OsFd(fd) = d.into_raw()
+        {
+            if let Some(leaf) = LeafName::from_cstr(c"hq.wal") {
+                let _ = unlink_at_sync(DirFd::from_fd(fd), leaf, UnlinkFlags::NONE);
+            }
+            let _ = fs::close(fd);
+        }
+        if let Ok(tmp) = open_dir_sync(DirFd::CWD, b"/tmp", ResolveFlags::NONE)
+            && let RawIoHandle::OsFd(tfd) = tmp.into_raw()
+        {
+            let _ = unlink_at_sync(DirFd::from_fd(tfd), dir_leaf, UnlinkFlags::REMOVEDIR);
+            let _ = fs::close(tfd);
+        }
+
+        #[cfg(target_os = "macos")]
+        if let (Some(before), Ok(after)) = (fds_before, os::darwin::open_fd_count()) {
+            invariant_eq!(after, before);
+        }
     }
 }
 
