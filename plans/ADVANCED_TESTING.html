@@ -1,0 +1,647 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>carbyne — Advanced Testing Plan</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --bg-elev: #151b23;
+      --bg-code: #0b0f14;
+      --border: #2a3441;
+      --border-subtle: #1f2733;
+      --text: #e6edf3;
+      --text-muted: #9198a1;
+      --accent: #58a6ff;
+      --accent-soft: rgba(88, 166, 255, 0.12);
+      --warn: #d29922;
+      --warn-bg: rgba(210, 153, 34, 0.13);
+      --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8fafc;
+        --bg-elev: #ffffff;
+        --bg-code: #f1f5f9;
+        --border: #cbd5e1;
+        --border-subtle: #e2e8f0;
+        --text: #0f172a;
+        --text-muted: #475569;
+        --accent: #0969da;
+        --accent-soft: rgba(9, 105, 218, 0.09);
+        --warn: #9a6700;
+        --warn-bg: rgba(154, 103, 0, 0.10);
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    html {
+      scroll-behavior: smooth;
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.62;
+      font-size: 15px;
+    }
+
+    body { margin: 0; }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    code, pre { font-family: var(--font-mono); font-size: 0.89em; }
+
+    code {
+      background: var(--bg-code);
+      border: 1px solid var(--border-subtle);
+      padding: 0.1em 0.36em;
+      border-radius: 4px;
+    }
+
+    pre {
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.9rem 1.1rem;
+      overflow-x: auto;
+      line-height: 1.46;
+    }
+
+    pre code { background: none; border: 0; padding: 0; }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 260px minmax(0, 1fr);
+      max-width: 1320px;
+      margin: 0 auto;
+    }
+
+    aside.toc {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      overflow-y: auto;
+      padding: 1.6rem 1.1rem;
+      border-right: 1px solid var(--border);
+      background: var(--bg-elev);
+    }
+
+    aside.toc .brand {
+      font-family: var(--font-mono);
+      font-weight: 700;
+      font-size: 1.1rem;
+    }
+
+    aside.toc .brand-sub {
+      color: var(--text-muted);
+      font-size: 0.8rem;
+      margin-bottom: 1rem;
+    }
+
+    aside.toc ul { list-style: none; padding: 0; margin: 0; }
+
+    aside.toc a {
+      display: block;
+      padding: 0.28rem 0.55rem;
+      border-radius: 5px;
+      color: var(--text-muted);
+      font-size: 0.84rem;
+    }
+
+    aside.toc a:hover {
+      background: var(--accent-soft);
+      color: var(--text);
+      text-decoration: none;
+    }
+
+    main { padding: 2.2rem 3rem 5rem; min-width: 0; max-width: 100ch; }
+
+    h1 { font-size: 2rem; line-height: 1.2; margin: 0 0 0.6rem; }
+
+    .lead { font-size: 1.04rem; color: var(--text-muted); margin: 0 0 1.2rem; }
+
+    h2 {
+      font-size: 1.4rem;
+      margin: 2.8rem 0 0.8rem;
+      padding-bottom: 0.4rem;
+      border-bottom: 1px solid var(--border);
+    }
+
+    h3 { font-size: 1.08rem; margin: 1.5rem 0 0.4rem; }
+
+    p { margin: 0.5rem 0 0.9rem; }
+    ul, ol { margin: 0.5rem 0 1rem; padding-left: 1.35rem; }
+    li { margin: 0.28rem 0; }
+
+    .table-wrap { overflow-x: auto; margin: 0.8rem 0 1.2rem; }
+
+    table { border-collapse: collapse; width: 100%; font-size: 0.92rem; }
+
+    th, td {
+      text-align: left;
+      vertical-align: top;
+      padding: 0.5rem 0.7rem;
+      border: 1px solid var(--border);
+    }
+
+    th { background: var(--bg-elev); font-weight: 600; }
+
+    .note {
+      border-left: 3px solid var(--warn);
+      background: var(--warn-bg);
+      padding: 0.6rem 0.9rem;
+      border-radius: 0 6px 6px 0;
+      margin: 1rem 0;
+    }
+
+    footer {
+      margin-top: 3.5rem;
+      padding-top: 1rem;
+      border-top: 1px solid var(--border);
+      color: var(--text-muted);
+      font-size: 0.82rem;
+    }
+
+    @media (max-width: 860px) {
+      .layout { grid-template-columns: 1fr; }
+      aside.toc { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--border); }
+      main { padding: 1.5rem 1.1rem 4rem; }
+    }
+  </style>
+</head>
+<body>
+<div class="layout">
+  <aside class="toc">
+    <div class="brand">carbyne</div>
+    <div class="brand-sub">Advanced testing plan</div>
+    <nav>
+      <ul>
+        <li><a href="#why">1. Why</a></li>
+        <li><a href="#today">2. What we have today</a></li>
+        <li><a href="#gaps">3. What is missing</a></li>
+        <li><a href="#order">4. Order of work</a></li>
+        <li><a href="#mutants">5. Step 1: mutation testing</a></li>
+        <li><a href="#property">6. Step 2: property testing</a></li>
+        <li><a href="#kani">7. Step 3: Kani</a></li>
+        <li><a href="#explore">8. Step 4: exhaustive interleaving</a></li>
+        <li><a href="#saw">9. Step 5: SAW for crypto</a></li>
+        <li><a href="#tooling">10. Tooling rules</a></li>
+        <li><a href="#agents">11. AGENTS.md note</a></li>
+        <li><a href="#rejected">12. What we did not pick</a></li>
+        <li><a href="#open">13. Open questions</a></li>
+      </ul>
+    </nav>
+  </aside>
+
+  <main>
+    <h1>Advanced Testing Plan</h1>
+    <p class="lead">
+      Five additions to how we test carbyne, in the order we will do them. Each one
+      covers a kind of bug that our current tests are unlikely to find.
+    </p>
+
+    <section id="why">
+      <h2>1. Why</h2>
+      <p>
+        carbyne is a core library. Other code will sit on top of it, so a bug here
+        becomes a bug everywhere. We already test heavily, but almost all of that
+        testing runs the code on chosen or random inputs and checks the result. That
+        leaves three questions unanswered:
+      </p>
+      <ul>
+        <li><strong>Are the tests any good?</strong> A test suite can pass while checking very little. We have no measurement of this.</li>
+        <li><strong>What about the inputs we never tried?</strong> An off-by-one at one specific capacity, or a carry bug that needs one input in 2<sup>64</sup>, can survive any amount of random testing.</li>
+        <li><strong>What about the thread schedules we never saw?</strong> Lock-free code can be wrong only under one rare interleaving. Running it many times on real threads does not prove that interleaving was tried.</li>
+      </ul>
+      <p>
+        The techniques below answer those questions. We only want tools that report
+        real problems. If a tool turns out to be noisy, too slow, or does not work
+        with our <code>no_std</code> setup, we remove it and record why in this file.
+      </p>
+    </section>
+
+    <section id="today">
+      <h2>2. What we have today</h2>
+      <div class="table-wrap">
+        <table>
+          <tr><th>Technique</th><th>Recipe</th><th>What it covers</th></tr>
+          <tr><td>Integration suites</td><td><code>just test</code>, <code>just fast</code></td><td>One suite per crate, debug and release.</td></tr>
+          <tr><td>Miri</td><td><code>just miri</code>, <code>just miri-fast</code></td><td>Undefined behaviour and aliasing (Stacked and Tree Borrows, strict provenance) on the inputs the suites run.</td></tr>
+          <tr><td>Deterministic simulation</td><td><code>just sim</code></td><td>Whole-runtime runs from a seed, with swarm fault injection and a fault-schedule shrinker.</td></tr>
+          <tr><td>Crypto audit</td><td><code>just verify-crypto</code></td><td>Wycheproof vectors, differential tests against OpenSSL, Go and Python, constant-time checks (<code>ctgrind</code>, Dudect), disassembly checks, zeroize.</td></tr>
+          <tr><td>TLS and interop</td><td><code>just verify-tls</code>, <code>just fuzz-tls</code>, <code>just verify-interop</code></td><td>Protocol conformance, fuzzing of X.509 and TLS parsing, interop with other stacks.</td></tr>
+          <tr><td>Kernel and ABI</td><td><code>just test-qemu</code>, <code>just verify-elf</code>, <code>just verify-macho</code>, <code>just verify-darwin-abi</code></td><td>Other architectures and kernels, binary layout, syscall ABI.</td></tr>
+          <tr><td>Compile-fail</td><td><code>just verify-compile-fail</code></td><td>Code that must not compile does not compile.</td></tr>
+          <tr><td>Benchmarks</td><td><code>just bench</code></td><td>Performance.</td></tr>
+        </table>
+      </div>
+    </section>
+
+    <section id="gaps">
+      <h2>3. What is missing</h2>
+      <ul>
+        <li><strong>No measure of test quality.</strong> Nothing tells us which lines of carbyne could be changed without any test failing.</li>
+        <li><strong>Property tests are ad hoc.</strong> Most suites have randomised tests, but each one carries its own small RNG (<code>Rng</code>, <code>XorRng</code>, <code>TinyRng</code>) with seeds fixed in the source. There is no shared harness, so there is no common way to try new seeds, replay a failure, or shrink a failing case. Shrinking exists only in the simulator.</li>
+        <li><strong>Nothing checks all inputs.</strong> Miri checks the inputs we give it. Nothing checks every input, even for small sizes.</li>
+        <li><strong>The real lock-free code is not explored.</strong> <code>carbyne-sim</code> has a <code>ScheduleExplorer</code>, but the simulator swaps the real <code>SmpMesh</code> for a safe single-threaded stand-in. The exhaustive Dekker check in <code>smp_suite.rs</code> runs against a hand-written model of the algorithm, not the code in <code>carbyne-runtime/src/sync/smp.rs</code>. The model and the code can drift apart without any test noticing.</li>
+        <li><strong>Crypto arithmetic is tested, not proven.</strong> Test vectors and differential tests are strong, but carry and reduction bugs in field arithmetic can need inputs that random testing will not reach.</li>
+      </ul>
+    </section>
+
+    <section id="order">
+      <h2>4. Order of work</h2>
+      <div class="table-wrap">
+        <table>
+          <tr><th>#</th><th>Step</th><th>Question it answers</th><th>New tool</th><th>How often it runs</th></tr>
+          <tr><td>1</td><td>Mutation testing</td><td>Do the tests notice when the code is wrong?</td><td><code>cargo-mutants</code></td><td>On demand, per crate</td></tr>
+          <tr><td>2</td><td>Property testing</td><td>Can we try many more inputs and get small failing cases?</td><td>None (our own harness)</td><td>Every <code>just test</code></td></tr>
+          <tr><td>3</td><td>Kani</td><td>Is the unsafe code correct for every input up to a small size?</td><td>Kani</td><td><code>just ci</code></td></tr>
+          <tr><td>4</td><td>Exhaustive interleaving</td><td>Is the lock-free code correct under every schedule?</td><td>None (extends <code>carbyne-sim</code>)</td><td><code>just ci</code></td></tr>
+          <tr><td>5</td><td>SAW</td><td>Does the crypto arithmetic match its mathematical definition?</td><td>SAW, Cryptol</td><td>On demand, before releases</td></tr>
+        </table>
+      </div>
+      <p>
+        Mutation testing goes first because it is cheap and it tells us where the
+        existing tests are weak. That list guides where the later steps spend their
+        effort.
+      </p>
+    </section>
+
+    <section id="mutants">
+      <h2>5. Step 1: mutation testing with cargo-mutants</h2>
+      <h3>What it is</h3>
+      <p>
+        <code>cargo-mutants</code> makes one small change to the source at a time, for
+        example replacing a function body with a default value or flipping
+        <code>&lt;</code> to <code>&lt;=</code>. It then runs the tests. If the tests still
+        pass, that change was "missed": the tests do not check that code.
+      </p>
+      <h3>Why we want it</h3>
+      <p>
+        We rely on tests more than anything else. This is the only technique that
+        tests the tests. It needs no changes to carbyne's source.
+      </p>
+      <h3>Plan</h3>
+      <ol>
+        <li>Add <code>cargo-mutants</code> to the flake.</li>
+        <li>Add <code>just mutants &lt;crate&gt;</code>. It should pass our <code>--target</code> flag through and set a timeout per mutant.</li>
+        <li>Confirm it works with our suites. They use <code>harness = false</code> and report failure by exit code, which should be all it needs.</li>
+        <li>Run it crate by crate, lowest layers first: <code>carbyne-alloc</code>, <code>carbyne-collections</code>, <code>carbyne-bytes</code>, <code>carbyne-encoding</code>, <code>carbyne-math</code>, then upward.</li>
+        <li>For each missed mutant, do one of two things: add a test that catches it, or exclude it in the config file with a one-line reason. Use config exclusions, not source attributes, so no dependency is added to carbyne.</li>
+      </ol>
+      <h3>Done when</h3>
+      <p>
+        Every crate has been run once, and every missed mutant is either caught by a
+        new test or listed as excluded with a reason.
+      </p>
+      <div class="note">
+        This is slow: one test run per mutant. It stays out of <code>just check</code>
+        and <code>just ci</code>. Run it on a crate after large changes to that crate.
+      </div>
+    </section>
+
+    <section id="property">
+      <h2>6. Step 2: property testing</h2>
+      <h3>Where we are</h3>
+      <p>
+        We do this already, and in several places we do it well. The collections,
+        bytes and net suites compare against a simple reference model, and the
+        allocator suite varies its settings per seed. The weakness is that every suite
+        builds its own machinery, and the seeds never change.
+      </p>
+      <h3>Plan</h3>
+      <p>
+        Write one small dev-only harness and move the existing randomised tests onto
+        it. It should do four things:
+      </p>
+      <ul>
+        <li><strong>One seed source.</strong> A fixed default seed keeps <code>just test</code> repeatable. A command-line argument or environment variable overrides it.</li>
+        <li><strong>Scaled case counts.</strong> Few cases under Miri, a normal number in <code>just test</code>, many in a long "soak" run with fresh seeds.</li>
+        <li><strong>Replay.</strong> A failure prints the seed and case number. One command reruns exactly that case.</li>
+        <li><strong>Shrinking.</strong> On failure, try shorter and simpler versions of the input and report the smallest one that still fails. The simulator's <code>FaultShrinker</code> already does this for fault schedules; the same approach works for operation sequences.</li>
+      </ul>
+      <p>
+        Then use the missed mutants from step 1 to decide where new properties are
+        needed. Prefer model-based tests: run random operations against the real type
+        and a simple reference, and compare after every step.
+      </p>
+      <h3>Done when</h3>
+      <p>
+        No suite defines its own RNG. Any randomised failure can be replayed from one
+        printed line. <code>just soak</code> runs the property tests with fresh seeds
+        for a chosen time.
+      </p>
+    </section>
+
+    <section id="kani">
+      <h2>7. Step 3: Kani</h2>
+      <h3>What it is</h3>
+      <p>
+        Kani is a model checker for Rust. A Kani harness looks like a test, except
+        that inputs come from <code>kani::any()</code>, which stands for every possible
+        value. Kani then checks every input at once, up to a size limit we choose. It
+        reports out-of-bounds access, bad pointer use, overflow, panics, and any
+        assertion that can fail. A failure comes with a concrete input that we can
+        turn into a normal test.
+      </p>
+      <h3>Why we want it</h3>
+      <p>
+        It complements Miri. Miri checks one run with full aliasing rules. Kani
+        checks all inputs for small sizes. Most boundary bugs in a data structure
+        already show up at small sizes. Harnesses sit behind <code>cfg(kani)</code>, so
+        nothing ships and production code does not change.
+      </p>
+      <h3>Targets, in order</h3>
+      <div class="table-wrap">
+        <table>
+          <tr><th>File</th><th>What to prove</th></tr>
+          <tr><td><code>carbyne-alloc/src/pool.rs</code></td><td>Any sequence of allocate and release, up to a small bound, stays in bounds and never hands out the same slot twice.</td></tr>
+          <tr><td><code>carbyne-collections/src/ring_buf.rs</code></td><td>Any sequence of push and pop at small capacities matches a simple queue, including wrap-around.</td></tr>
+          <tr><td><code>carbyne-collections/src/slot_map.rs</code></td><td>Stale keys never resolve; live keys always do.</td></tr>
+          <tr><td><code>carbyne-collections/src/fixed_table.rs</code></td><td>Insert, lookup and remove agree with a simple map at small capacities.</td></tr>
+          <tr><td><code>carbyne-io/src/buf.rs</code></td><td>Every index and length computation stays in bounds.</td></tr>
+        </table>
+      </div>
+      <p>
+        Later candidates: <code>carbyne-sys/src/mem.rs</code>,
+        <code>carbyne-sys/src/args.rs</code>, <code>carbyne-bytes/src/byte_buf.rs</code>.
+      </p>
+      <h3>Limits</h3>
+      <ul>
+        <li><strong>Bounded.</strong> Loops need a limit. We prove a ring buffer for capacities up to, say, 8, not for all capacities.</li>
+        <li><strong>No threads.</strong> Kani treats code as sequential. Step 4 covers concurrency.</li>
+        <li><strong>No inline assembly.</strong> Syscalls must be stubbed out in harnesses.</li>
+        <li><strong>No aliasing model.</strong> Stacked and Tree Borrows stay Miri's job.</li>
+        <li><strong>Solver time varies.</strong> Wide multiplication is slow, so Kani is a poor fit for crypto arithmetic.</li>
+      </ul>
+      <h3>Plan</h3>
+      <ol>
+        <li>Add a <code>kani</code> shell to the flake. Kani ships its own pinned nightly compiler, so it gets its own shell, like <code>miri</code> does.</li>
+        <li>Make the two source accommodations listed under "Trial result" below.</li>
+        <li>Add <code>just kani [crate]</code>.</li>
+        <li>Write harnesses for the targets above. Give each a time limit.</li>
+        <li>Add it to <code>just ci</code> if the full run stays within a few minutes.</li>
+      </ol>
+      <h3>Trial result (2026-12-09): it works</h3>
+      <p>
+        Tested with Kani 0.68.0 (CBMC 6.11.0) on a scratch copy of the repo. Kani's
+        pinned compiler is <code>nightly-2026-08-21</code>, an early 1.100 nightly, so
+        our code compiles on it unchanged.
+      </p>
+      <ul>
+        <li>A harness for <code>Pool&lt;u64&gt;</code> (every capacity up to 3, four acquires with any values, release any one, reacquire) verified in about 5 seconds: 477 checks, none failed.</li>
+        <li>A deliberately wrong harness was refuted, and a reachability check passed, so the proof is not empty.</li>
+        <li>The whole workspace compiles under Kani's compiler in about 37 seconds.</li>
+      </ul>
+      <p>Out of the box it fails. Two accommodations are needed:</p>
+      <ol>
+        <li><strong>Panic handler.</strong> Kani links its own <code>std</code>, which clashes with the <code>#[panic_handler]</code> in <code>carbyne-sys</code>. Add <code>not(kani)</code> to that item's <code>cfg</code>.</li>
+        <li><strong>Global assembly.</strong> Kani rejects the <code>global_asm!</code> in <code>carbyne-sys</code> unless run with <code>-Z unstable-options --ignore-global-asm</code>. The recipe passes that flag. It is an unstable flag, so it may change between Kani versions.</li>
+      </ol>
+      <p>
+        Also needed: declare <code>cfg(kani)</code> in the workspace lints so it does
+        not warn. Kani is not in our pinned nixpkgs (CBMC is), so the flake has to
+        package the release archive and its nightly toolchain.
+      </p>
+      <h3>Done when</h3>
+      <p>The five targets have passing harnesses and <code>just kani</code> runs in CI.</p>
+    </section>
+
+    <section id="explore">
+      <h2>8. Step 4: exhaustive interleaving for the runtime</h2>
+      <h3>Decision: write it ourselves</h3>
+      <p>We will not use Loom. The reasons:</p>
+      <ul>
+        <li>Loom is built on the standard library. carbyne does not use it.</li>
+        <li>Loom needs the code under test to use Loom's atomic types instead of the real ones. That means adding a seam around our atomics either way, and the seam is most of the work.</li>
+        <li>We already have the other pieces: <code>ScheduleExplorer</code> walks every branch of a set of choices, and <code>carbyne-runtime</code> has its own threads.</li>
+      </ul>
+      <p>
+        The cost of this choice is that Loom already models weak memory orderings
+        and prunes equivalent schedules, and we will have to build what we need of
+        that ourselves.
+      </p>
+      <h3>Design</h3>
+      <ul>
+        <li><strong>An atomics seam.</strong> A thin wrapper type around each <code>core::sync::atomic</code> type used by the lock-free code. In normal builds it compiles to the plain atomic with no overhead. Under a <code>cfg</code> flag, every load, store and compare-exchange first hands control to the explorer.</li>
+        <li><strong>One thread runs at a time.</strong> In explore mode the test threads are real threads, but only the one the explorer picks may run. At each atomic operation the explorer picks who goes next. This makes each run repeatable.</li>
+        <li><strong>Walk every schedule.</strong> <code>ScheduleExplorer</code> enumerates the choices. Its depth limit of 32 is too low for this and has to grow.</li>
+        <li><strong>Keep the search small.</strong> Limit the number of forced thread switches per run (two or three finds most bugs), and keep scenarios tiny: two or three threads, one or two messages.</li>
+        <li><strong>Failures replay.</strong> A failing schedule prints its list of choices, and that list reruns the same schedule.</li>
+      </ul>
+      <h3>Scenarios</h3>
+      <ol>
+        <li>The sleep and wake handshake in <code>sync/smp.rs</code>: no lost wakeup. This replaces the hand-written model in <code>smp_suite.rs</code> with the real code.</li>
+        <li>The SPSC ring: every message arrives once, in order.</li>
+        <li><code>carbyne-runtime/src/waker.rs</code>.</li>
+        <li>Shutdown racing with send.</li>
+      </ol>
+      <div class="note">
+        The first version treats every atomic operation as sequentially consistent.
+        That is accurate for the <code>SeqCst</code> handshake. It will not find a bug
+        caused by an ordering that is too weak, such as <code>Relaxed</code> where
+        <code>Acquire</code> was needed. Modelling weak orderings is a second phase.
+        Until then, real-thread stress tests and Miri remain the cover for that.
+      </div>
+      <h3>Done when</h3>
+      <p>
+        The four scenarios run against the real code under <code>just explore</code>,
+        each reports that it visited every schedule within its bounds, and the
+        hand-written Dekker model is deleted.
+      </p>
+    </section>
+
+    <section id="saw">
+      <h2>9. Step 5: SAW for crypto</h2>
+      <h3>What it is</h3>
+      <p>
+        SAW (Software Analysis Workbench) proves that a piece of code computes the
+        same function as a specification written in Cryptol, a small language for
+        describing cryptographic maths. The proof covers every input. It has been
+        used on production crypto libraries.
+      </p>
+      <h3>Why we want it</h3>
+      <p>
+        Field arithmetic is written in limbs with manual carries. A carry mistake
+        can be wrong for a tiny fraction of inputs, and no test vector set is
+        guaranteed to include one. A proof removes that doubt. The proofs are slow
+        and the code changes rarely, so running them on demand is enough.
+      </p>
+      <h3>Targets, in order</h3>
+      <ol>
+        <li><code>curve25519.rs</code>: field multiply, square and reduce.</li>
+        <li><code>poly1305.rs</code>: the scalar multiply-and-reduce.</li>
+        <li><code>p256.rs</code> and <code>p384.rs</code>: field multiply and reduction.</li>
+      </ol>
+      <p>
+        Start with the scalar code paths. The SIMD paths are covered by differential
+        tests against the scalar ones.
+      </p>
+      <h3>Plan</h3>
+      <ol>
+        <li>Add a <code>saw</code> shell to the flake with SAW, Cryptol, the Rust front end (<code>mir-json</code>) and the solvers.</li>
+        <li>Prove Curve25519 field multiply equals multiplication modulo 2<sup>255</sup> &minus; 19, split into small steps as described under "Trial result" below.</li>
+        <li>Add <code>just verify-saw</code>.</li>
+        <li>Extend to the other targets.</li>
+      </ol>
+      <h3>Trial result (2026-12-09): it works, with more friction than Kani</h3>
+      <p>
+        Tested with SAW 1.6 and the <code>mir-json</code> commit it pins, on a scratch
+        copy of the repo. SAW loaded <code>carbyne-crypto</code> and proved two real
+        functions in <code>curve25519.rs</code> for all inputs within the stated limb
+        bounds:
+      </p>
+      <ul>
+        <li><code>Fe::add</code>: the result's value is exactly the sum of the inputs.</li>
+        <li><code>Fe::reduce</code>: the value changes by an exact multiple of <em>p</em>, and every output limb is below 2<sup>52</sup>.</li>
+        <li>A deliberately wrong claim (output limbs below 2<sup>51</sup>) was refuted with a concrete counterexample.</li>
+      </ul>
+      <p>The whole run took about 2.5 minutes.</p>
+      <h3>Workarounds SAW needs today</h3>
+      <p>
+        None of these touch the real source or manifests. <code>just verify-saw</code>
+        applies them to a temporary copy of the workspace, from one script.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <tr><th>#</th><th>Problem</th><th>Workaround</th><th>Remove when</th></tr>
+          <tr>
+            <td>1</td>
+            <td>SAW 1.6's front end pins <code>nightly-2026-03-21</code> (Rust 1.96). We are on 1.100 and use two features that were unstable then.</td>
+            <td>Build with <code>--ignore-rust-version</code> and <code>RUSTFLAGS</code> <code>-Zcrate-attr=feature(asm_experimental_reg)</code> (for <code>carbyne-sys</code>), <code>-Zcrate-attr=feature(uint_bit_width)</code> (for <code>carbyne-math</code>) and <code>-Aunused-features</code>.</td>
+            <td>The pinned SAW release ships a front end on a nightly at or past our toolchain. <code>mir-json</code> master already pins <code>nightly-2026-08-24</code> (1.100), so this should be the next SAW release after 1.6. Until then, each newly stabilised feature we adopt adds a flag here.</td>
+          </tr>
+          <tr>
+            <td>2</td>
+            <td>That nightly's cargo refuses <code>default-features = false</code> on a workspace-inherited dependency. Our manifests use it in <code>carbyne</code>, <code>carbyne-sim</code> and <code>carbyne-tls</code>.</td>
+            <td>Strip <code>, default-features = false</code> from the crate manifests in the temporary copy.</td>
+            <td>Same upgrade as #1. Check by running the front end on the unmodified manifests; if it loads them, delete this step.</td>
+          </tr>
+          <tr>
+            <td>3</td>
+            <td>The front end only writes the linked module SAW loads for a <code>rustc --test</code> build. <code>carbyne-crypto</code> has <code>[lib] test = false</code> and its suite uses <code>harness = false</code>, so nothing is linked.</td>
+            <td>Set <code>[lib] test = true</code> for <code>carbyne-crypto</code> in the temporary copy and run <code>cargo saw-build --lib</code>.</td>
+            <td>Not tied to a version. Keep it unless <code>mir-json</code> gains a way to link a library without <code>--test</code>.</td>
+          </tr>
+          <tr>
+            <td>4</td>
+            <td>Our <code>.cargo/config.toml</code> sets <code>mold</code> with <code>ld</code>-style arguments. Setting <code>RUSTFLAGS</code> for #1 drops those arguments, and the link fails.</td>
+            <td>Set <code>CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc</code> for the SAW build.</td>
+            <td>#1 is removed and <code>RUSTFLAGS</code> is no longer set.</td>
+          </tr>
+        </table>
+      </div>
+      <p>
+        <strong>Comments are the source of truth, not this file.</strong> The script
+        behind <code>just verify-saw</code> carries one comment per workaround, with the
+        same three facts as the table: what breaks, what the workaround does, and
+        the condition for deleting it. The SAW and <code>mir-json</code> pins in
+        <code>flake.nix</code> carry a comment that says: when you bump this pin,
+        re-check workarounds 1, 2 and 4 in that script and delete the ones that no
+        longer apply. The same rule covers Kani: the <code>not(kani)</code> gate on the
+        panic handler and the <code>--ignore-global-asm</code> flag each get a comment
+        saying why they exist.
+      </p>
+      <p>
+        <strong>Field multiply did not prove in one step.</strong> A direct "result
+        equals <em>a</em> &times; <em>b</em> mod <em>p</em>" query on <code>Fe::mul</code>
+        ran for 5 minutes without an answer. That is expected: solvers are poor at
+        comparing two different multiplier circuits. The usual fix is to split the
+        proof: show the limb products equal the integer product as a polynomial
+        identity, then show the carry chain preserves the value (as was done for
+        <code>reduce</code>). This is the main work of step 5.
+      </p>
+      <p>
+        Packaging: nixpkgs has <code>saw-tools</code> 1.5 but no Cryptol package or
+        <code>mir-json</code>. The flake has to build <code>mir-json</code> from source
+        (it vendors OpenSSL and needs Perl and zlib) and pin the SAW release archive.
+      </p>
+      <h3>Done when</h3>
+      <p>
+        <code>just verify-saw</code> proves the field arithmetic for Curve25519,
+        Poly1305, P-256 and P-384 against Cryptol specs that are checked into the repo.
+      </p>
+    </section>
+
+    <section id="tooling">
+      <h2>10. Tooling rules</h2>
+      <ul>
+        <li>Every tool is installed by the Nix flake and pinned. Nothing comes from the host.</li>
+        <li>A tool that brings its own compiler gets its own dev shell (<code>kani</code>, <code>saw</code>), as <code>miri</code> and <code>crypto</code> do today.</li>
+        <li>Every technique has one <code>just</code> recipe that runs it the same way each time.</li>
+        <li>No tool adds a dependency to a shipped crate. Harnesses live behind <code>cfg</code> flags or in test code.</li>
+        <li>A tool that is not paying its way gets removed: flake entry, recipe, harnesses, and the AGENTS.md line.</li>
+      </ul>
+      <div class="table-wrap">
+        <table>
+          <tr><th>Recipe</th><th>Shell</th><th>In <code>just ci</code>?</th></tr>
+          <tr><td><code>just mutants &lt;crate&gt;</code></td><td><code>default</code></td><td>No</td></tr>
+          <tr><td><code>just soak</code></td><td><code>default</code></td><td>No</td></tr>
+          <tr><td><code>just kani [crate]</code></td><td><code>kani</code></td><td>Yes, if fast enough</td></tr>
+          <tr><td><code>just explore</code></td><td><code>default</code></td><td>Yes</td></tr>
+          <tr><td><code>just verify-saw</code></td><td><code>saw</code></td><td>No</td></tr>
+        </table>
+      </div>
+    </section>
+
+    <section id="agents">
+      <h2>11. AGENTS.md note</h2>
+      <p>
+        Add a short section listing each technique and its recipe. Add the line for
+        a new technique in the same change that adds its recipe, so the file never
+        points at a command that does not exist. Proposed text:
+      </p>
+<pre><code>## Testing and verification
+
+- Integration suites: `just test` (one suite per crate, `harness = false`).
+- Miri: `just miri` (Stacked and Tree Borrows), `just miri-fast`.
+- Deterministic simulation: `just sim` (seeded, swarm faults, shrinking).
+- Crypto: `just verify-crypto`; TLS: `just verify-tls`, `just fuzz-tls`.
+- Other kernels and ABIs: `just test-qemu`, `just verify-elf`, `just verify-macho`.
+- Mutation testing: `just mutants &lt;crate&gt;` (slow; run after large changes).
+- Property tests: shared harness, replay from the printed seed; `just soak`.
+- Kani: `just kani [crate]` (all inputs up to a small bound, unsafe code).
+- Schedule exploration: `just explore` (every interleaving of the lock-free code).
+- SAW: `just verify-saw` (crypto field arithmetic against Cryptol specs).
+
+See plans/ADVANCED_TESTING.html for what each one is for.</code></pre>
+    </section>
+
+    <section id="rejected">
+      <h2>12. What we did not pick</h2>
+      <div class="table-wrap">
+        <table>
+          <tr><th>Tool</th><th>Why not</th></tr>
+          <tr><td>Anneal</td><td>Two weeks old and alpha. It refuses most of what our unsafe code does: mixed references and raw pointers, calls to <code>unsafe fn</code>, inline assembly, multi-crate builds, and any target other than x86-64 Linux. Worth another look once those land.</td></tr>
+          <tr><td>Verus</td><td>Proofs with no size limit, but the code must be written in its macro dialect against its own library. That conflicts with minimal macros and no external libraries.</td></tr>
+          <tr><td>VeriFast</td><td>Handles unsafe Rust, but needs heavy annotation. Reconsider for one or two core data structures if Kani's bounds prove too weak.</td></tr>
+          <tr><td>Creusot, Aeneas, Prusti</td><td>Aimed at safe Rust. Our risk is in the unsafe code.</td></tr>
+          <tr><td>Loom, Shuttle</td><td>See step 4.</td></tr>
+        </table>
+      </div>
+    </section>
+
+    <section id="open">
+      <h2>13. Open questions</h2>
+      <ul>
+        <li><s>Does Kani build our <code>no_std</code>, <code>no_main</code> crates?</s> Yes, with two accommodations. See step 3.</li>
+        <li><s>Does SAW's Rust front end accept our code?</s> Yes, with workarounds. See step 5.</li>
+        <li>How do we split the field multiply proof so it finishes? See step 5.</li>
+        <li>Where does the property harness live? It needs to be usable from every crate's tests without creating a dependency problem for the lowest crates.</li>
+        <li>Neither Kani nor the full SAW tool set is in our pinned nixpkgs. Both need custom flake packaging with pinned archives and nightlies.</li>
+        <li>How far do we take weak memory orderings in the explorer? Decide after the first version has run on the real code.</li>
+        <li>The raw syscall assembly is covered by none of these. It stays with <code>just test-qemu</code> and the ABI checks.</li>
+      </ul>
+    </section>
+
+    <footer>
+      <code>carbyne</code> · Advanced testing plan · written 2026-12-09
+    </footer>
+  </main>
+</div>
+</body>
+</html>
