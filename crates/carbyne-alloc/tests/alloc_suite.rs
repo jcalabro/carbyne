@@ -540,87 +540,76 @@ fn test_e2e_engine_simulation(args: &ProcessArgs) -> Result<(), i32> {
     Ok(())
 }
 
-const fn next_u64(state: &mut u64) -> u64 {
-    let mut x = *state;
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    *state = x;
-    x
-}
-
-fn test_property_invariants(args: &ProcessArgs) -> Result<(), i32> {
-    #[cfg(miri)]
-    const ROUNDS: usize = 8;
-    #[cfg(not(miri))]
-    const ROUNDS: usize = 64;
-
+fn test_property_invariants(
+    args: &ProcessArgs,
+    runner: &mut carbyne_prop::PropRunner,
+) -> Result<(), i32> {
     let mut map = MemoryMap::new(256 * 1024, args).map_err(|_| 120)?;
-    let mut rng = 0x243f_6a88_85a3_08d3_u64;
 
-    for _ in 0..ROUNDS {
-        let mut root = map.arena();
-        let align_shift = usize::try_from(next_u64(&mut rng) % 13).unwrap_or(0); // 1..=4096
-        let align = Align::new(1usize << align_shift).ok_or(121)?;
-        let count = usize::try_from((next_u64(&mut rng) % 64) + 1).unwrap_or(1);
+    runner
+        .check("arena_pool_invariants", 64, 8, |rng| {
+            let mut root = map.arena();
+            let align_shift = rng.range_usize(13); // 1..=4096
+            let align = Align::new(1usize << align_shift).ok_or(121)?;
+            let count = rng.range_usize(64) + 1;
 
-        let slice_a = root
-            .alloc_zeroed_aligned::<u64>(count, align)
-            .map_err(|_| 122)?;
-        check(
-            slice_a.as_ptr().addr().is_multiple_of(align.as_usize()),
-            123,
-        )?;
+            let slice_a = root
+                .alloc_zeroed_aligned::<u64>(count, align)
+                .map_err(|_| 122)?;
+            check(
+                slice_a.as_ptr().addr().is_multiple_of(align.as_usize()),
+                123,
+            )?;
 
-        check(slice_a.iter().all(|&v| v == 0), 124)?;
-        for (i, v) in slice_a.iter_mut().enumerate() {
-            *v = u64::try_from(i).unwrap_or(0) ^ 0xa5a5_5a5a_f0f0_0f0f;
-        }
+            check(slice_a.iter().all(|&v| v == 0), 124)?;
+            for (i, v) in slice_a.iter_mut().enumerate() {
+                *v = u64::try_from(i).unwrap_or(0) ^ 0xa5a5_5a5a_f0f0_0f0f;
+            }
 
-        // Pool cold-start sequential property + LIFO hot-reuse property.
-        let cap = u32::try_from((next_u64(&mut rng) % 12) + 4).unwrap_or(4);
-        let pool = root.carve_pool::<u64>(cap).map_err(|_| 125)?;
-        let l0 = pool.acquire_one(10).ok_or(126)?;
-        let l1 = pool.acquire_one(20).ok_or(127)?;
-        let addr0 = (&raw const *l0).addr();
-        let addr1 = (&raw const *l1).addr();
-        check(addr1 == addr0 + size_of::<u64>(), 128)?;
+            // Pool cold-start sequential property + LIFO hot-reuse property.
+            let cap = rng.range_u32(12) + 4;
+            let pool = root.carve_pool::<u64>(cap).map_err(|_| 125)?;
+            let l0 = pool.acquire_one(10).ok_or(126)?;
+            let l1 = pool.acquire_one(20).ok_or(127)?;
+            let addr0 = (&raw const *l0).addr();
+            let addr1 = (&raw const *l1).addr();
+            check(addr1 == addr0 + size_of::<u64>(), 128)?;
 
-        // Returning `l1` then re-acquiring must hand back `addr1` (LIFO cache-hot reuse).
-        drop(l1);
-        let l1_reused = pool.acquire_one(30).ok_or(129)?;
-        check(
-            (&raw const *l1_reused).addr() == addr1 && *l1_reused == 30,
-            130,
-        )?;
+            // Returning `l1` then re-acquiring must hand back `addr1` (LIFO cache-hot reuse).
+            drop(l1);
+            let l1_reused = pool.acquire_one(30).ok_or(129)?;
+            check(
+                (&raw const *l1_reused).addr() == addr1 && *l1_reused == 30,
+                130,
+            )?;
 
-        check(*l0 == 10, 131)?;
-    }
-
-    Ok(())
+            check(*l0 == 10, 131)?;
+            Ok::<(), i32>(())
+        })
+        .map_err(|_| 132)
 }
 
 /// Multi-subsystem swarm & structure-aware fuzz test: randomizes pool capacities, scratch sizes,
 /// alignments, odd-padded structs, cache-line blocks, batch sizes, and out-of-order releases while
 /// verifying canary checksums and destructor counts against a reference model.
 #[allow(clippy::too_many_lines)]
-fn run_swarm_seed(map: &mut MemoryMap, seed: u64) -> Result<(), i32> {
+fn run_swarm_seed(map: &mut MemoryMap, rng: &mut carbyne_prop::PropRng) -> Result<(), i32> {
     #[cfg(miri)]
     const STEPS: usize = 32;
     #[cfg(not(miri))]
     const STEPS: usize = 600;
 
-    let mut rng = seed | 1;
+    let canary_base = rng.next_u64();
     let mut root = map.arena();
 
     // Swarm feature weights per seed: vary tight vs roomy budgets and alignments.
-    let scratch_cap = usize::try_from(1024 + (next_u64(&mut rng) % 8192)).unwrap_or(2048);
-    let odd_cap = u32::try_from(4 + (next_u64(&mut rng) % 20)).unwrap_or(8);
-    let line_cap = u32::try_from(2 + (next_u64(&mut rng) % 12)).unwrap_or(4);
+    let scratch_cap = 1024 + rng.range_usize(8192);
+    let odd_cap = 4 + rng.range_u32(20);
+    let line_cap = 2 + rng.range_u32(12);
 
     let permanent = root
         .alloc_with::<OddPadded, _>(16, |i| OddPadded {
-            a: seed.wrapping_add(u64::try_from(i).unwrap_or(0)),
+            a: canary_base.wrapping_add(u64::try_from(i).unwrap_or(0)),
             b: u8::try_from(i & 0xff).unwrap_or(0),
             c: u32::try_from(i * 7).unwrap_or(0),
         })
@@ -645,12 +634,11 @@ fn run_swarm_seed(map: &mut MemoryMap, seed: u64) -> Result<(), i32> {
     let mut drop_held: [Option<(Lease<'_, DropRecord<'_>>, u64)>; 24] = [const { None }; 24];
 
     for step in 0..STEPS {
-        let op = next_u64(&mut rng) % 5;
-        match op {
+        match rng.range_u32(5) {
             // Batch acquire / overwrite in `odd_pool`
             0 => {
-                let slot = usize::try_from(next_u64(&mut rng)).unwrap_or(0) % odd_held.len();
-                let tag = next_u64(&mut rng);
+                let slot = rng.range_usize(odd_held.len());
+                let tag = rng.next_u64();
                 let val = OddPadded {
                     a: tag,
                     b: u8::try_from(tag & 0xff).unwrap_or(0),
@@ -663,7 +651,7 @@ fn run_swarm_seed(map: &mut MemoryMap, seed: u64) -> Result<(), i32> {
             }
             // Out-of-order release + canary check on `odd_held`
             1 => {
-                let slot = usize::try_from(next_u64(&mut rng)).unwrap_or(0) % odd_held.len();
+                let slot = rng.range_usize(odd_held.len());
                 if let Some((lease, tag)) = odd_held[slot].take() {
                     check(lease.a == tag, 145)?;
                     check(lease.b == u8::try_from(tag & 0xff).unwrap_or(0), 146)?;
@@ -673,25 +661,24 @@ fn run_swarm_seed(map: &mut MemoryMap, seed: u64) -> Result<(), i32> {
             // Batch acquire on `line_pool`
             2 => {
                 let mut batch: [Option<Lease<'_, CacheLineBlock>>; 4] = [const { None }; 4];
-                let tag = next_u64(&mut rng);
+                let tag = rng.next_u64();
                 let got = line_pool.acquire_copied(&mut batch, CacheLineBlock([tag; 8]));
 
                 for lease in batch.into_iter().take(got).flatten() {
                     check((&raw const *lease).addr().is_multiple_of(64), 148)?;
-                    let dst_idx =
-                        usize::try_from(next_u64(&mut rng)).unwrap_or(0) % line_held.len();
+                    let dst_idx = rng.range_usize(line_held.len());
                     line_held[dst_idx] = Some((lease, tag));
                 }
             }
             // Acquire / release `DropRecord` and verify exact destructor count
             3 => {
-                let slot = usize::try_from(next_u64(&mut rng)).unwrap_or(0) % drop_held.len();
+                let slot = rng.range_usize(drop_held.len());
                 if drop_held[slot].is_some() {
                     drop_held[slot] = None;
                     expected_drops += 1;
                     check(drop_counter.get() == expected_drops, 149)?;
                 } else if let Some(uninit) = drop_pool.acquire_one_uninit() {
-                    let tag = next_u64(&mut rng);
+                    let tag = rng.next_u64();
                     let lease = uninit.write(DropRecord {
                         counter: &drop_counter,
                         tag,
@@ -703,7 +690,7 @@ fn run_swarm_seed(map: &mut MemoryMap, seed: u64) -> Result<(), i32> {
             // Scoped scratch + nested checkpoint stress
             _ => {
                 let mut scope = scratch.scope();
-                let n = usize::try_from((next_u64(&mut rng) % 32) + 1).unwrap_or(1);
+                let n = rng.range_usize(32) + 1;
                 if let Ok(buf) = scope.alloc_zeroed::<u64>(n) {
                     check(buf.iter().all(|&x| x == 0), 150)?;
                     buf[0] = u64::try_from(step).unwrap_or(0);
@@ -721,7 +708,7 @@ fn run_swarm_seed(map: &mut MemoryMap, seed: u64) -> Result<(), i32> {
     // Verify all surviving leases and permanent allocations have intact canaries!
     for (i, item) in permanent.iter().enumerate() {
         check(
-            item.a == seed.wrapping_add(u64::try_from(i).unwrap_or(0)),
+            item.a == canary_base.wrapping_add(u64::try_from(i).unwrap_or(0)),
             153,
         )?;
     }
@@ -747,19 +734,15 @@ fn run_swarm_seed(map: &mut MemoryMap, seed: u64) -> Result<(), i32> {
     Ok(())
 }
 
-fn test_swarm_fuzzer(args: &ProcessArgs) -> Result<(), i32> {
-    #[cfg(miri)]
-    const SEEDS: u64 = 4;
-    #[cfg(not(miri))]
-    const SEEDS: u64 = 32;
-
+fn test_swarm_fuzzer(args: &ProcessArgs, runner: &mut carbyne_prop::PropRunner) -> Result<(), i32> {
     let map_size = if cfg!(miri) { 64 * 1024 } else { 128 * 1024 };
     let mut map = MemoryMap::new(map_size, args).map_err(|_| 139)?;
 
-    for s in 0..SEEDS {
-        let seed = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(s + 1);
-        run_swarm_seed(&mut map, seed)?;
-    }
+    runner
+        .check("alloc_swarm_fuzzer", 32, 4, |rng| {
+            run_swarm_seed(&mut map, rng)
+        })
+        .map_err(|_| 162)?;
 
     map.unmap().map_err(|_| 161)?;
     Ok(())
@@ -1269,8 +1252,9 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_arena_zero_sized_and_layout_bounds(args)?;
     test_pool_batch_and_lease_equality(args)?;
     test_e2e_engine_simulation(args)?;
-    test_property_invariants(args)?;
-    test_swarm_fuzzer(args)?;
+    let mut runner = carbyne_prop::PropRunner::new(*args, "carbyne-alloc", "alloc_suite");
+    test_property_invariants(args, &mut runner)?;
+    test_swarm_fuzzer(args, &mut runner)?;
     Ok(())
 }
 

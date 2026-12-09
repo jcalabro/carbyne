@@ -24,6 +24,9 @@ carbyne-bytes = { workspace = true }
 carbyne-collections = { workspace = true }
 carbyne-time = { workspace = true }
 
+[dev-dependencies]
+carbyne-prop = { workspace = true }
+
 [[test]]
 name = "text_suite"
 harness = false

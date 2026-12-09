@@ -45,30 +45,23 @@ fn assert_fused<I: FusedIterator>(mut it: I) -> bool {
     it.next().is_none() && it.next().is_none()
 }
 
-struct Rng(u64);
+#[derive(Debug, Clone, Copy)]
+enum InlineVecOp {
+    Push(u32),
+    Insert(usize, u32),
+    Pop,
+    Remove(usize),
+    SwapRemove(usize),
+    RetainGe(u32),
+}
 
-impl Rng {
-    const fn new(seed: u64) -> Self {
-        Self(seed ^ 0x9e37_79b9_7f4a_7c15)
-    }
-
-    const fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
-
-    #[allow(clippy::cast_possible_truncation)]
-    const fn next_usize(&mut self, bound: usize) -> usize {
-        if bound == 0 {
-            return 0;
-        }
-
-        (self.next_u64() as usize) % bound
-    }
+#[derive(Debug, Clone, Copy)]
+enum RingOp {
+    Push(u64),
+    Pop,
+    Enqueue(usize, u64),
+    Dequeue(usize),
+    ConsumeFront(usize),
 }
 
 #[derive(Debug)]
@@ -1133,7 +1126,10 @@ fn test_bytes_and_str(args: &ProcessArgs) -> Result<(), i32> {
 // =============================================================================
 // 7. Differential Property & Swarm Fuzz Tests (multi-capacity across debug/release/Miri)
 // =============================================================================
-fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
+fn test_differential_fuzz(
+    args: &ProcessArgs,
+    runner: &mut carbyne_prop::PropRunner,
+) -> Result<(), i32> {
     let map_bytes = if cfg!(miri) { 32 * 1024 } else { 128 * 1024 };
     let scratch_bytes = if cfg!(miri) { 16 * 1024 } else { 64 * 1024 };
     let mut map = MemoryMap::new(map_bytes, args).map_err(|_| 700)?;
@@ -1142,13 +1138,14 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
         .carve_scratch(scratch_bytes, Align::CACHE_LINE)
         .map_err(|_| 701)?;
 
-    let (seeds, ops): (usize, usize) = if cfg!(miri) {
-        (2, 16)
+    let ops: usize = if cfg!(miri) {
+        16
     } else if cfg!(debug_assertions) {
-        (15, 250)
+        250
     } else {
-        (30, 600)
+        600
     };
+    let default_cases: u32 = if cfg!(debug_assertions) { 15 } else { 30 };
 
     let vec_caps = [1usize, 8, 16, 32];
     let ring_caps = [1usize, 2, 8, 16, 32];
@@ -1156,341 +1153,437 @@ fn test_differential_fuzz(args: &ProcessArgs) -> Result<(), i32> {
     let slot_caps = [1u32, 8, 16, 24];
     let table_caps = [1usize, 7, 14, 28, 56];
 
-    for seed in 0..seeds {
-        let mut rng = Rng::new((seed as u64).wrapping_add(0x5555_aaaa_1234_5678));
-        let mut sc = scratch.scope();
+    let mut seed_idx = 0usize;
+    runner
+        .check("collections_differential_fuzz", default_cases, 2, |rng| {
+            let seed = seed_idx;
+            seed_idx += 1;
+            let mut sc = scratch.scope();
 
-        // A) FixedVec vs reference array across varying capacities
-        {
-            const MAX_CAP: usize = 32;
-            let cap = vec_caps[seed % vec_caps.len()];
-            let mut vec = sc.carve_vec::<u64>(cap).map_err(|_| 702)?;
-            let mut model = [0u64; MAX_CAP];
-            let mut mlen = 0usize;
+            // A) FixedVec vs reference array across varying capacities
+            {
+                const MAX_CAP: usize = 32;
+                let cap = vec_caps[seed % vec_caps.len()];
+                let mut vec = sc.carve_vec::<u64>(cap).map_err(|_| 702)?;
+                let mut model = [0u64; MAX_CAP];
+                let mut mlen = 0usize;
 
-            for _ in 0..ops {
-                match rng.next_usize(7) {
-                    0 => {
-                        let v = rng.next_u64();
-                        let res = vec.try_push(v);
-                        if mlen < cap {
-                            check(res.is_ok(), 703)?;
-                            model[mlen] = v;
-                            mlen += 1;
-                        } else {
-                            check(res == Err(FullError(v)), 704)?;
-                        }
-                    }
-                    1 => {
-                        let got = vec.pop();
-                        if mlen > 0 {
-                            mlen -= 1;
-                            check(got == Some(model[mlen]), 705)?;
-                        } else {
-                            check(got.is_none(), 706)?;
-                        }
-                    }
-                    2 => {
-                        let idx = rng.next_usize(mlen + 2);
-                        let got = vec.swap_remove(idx);
-                        if idx < mlen {
-                            let exp = model[idx];
-                            mlen -= 1;
-                            model[idx] = model[mlen];
-                            check(got == Some(exp), 707)?;
-                        } else {
-                            check(got.is_none(), 708)?;
-                        }
-                    }
-                    3 => {
-                        let idx = rng.next_usize(mlen + 2);
-                        let got = vec.remove(idx);
-                        if idx < mlen {
-                            let exp = model[idx];
-                            let mut j = idx;
-                            while j + 1 < mlen {
-                                model[j] = model[j + 1];
-                                j += 1;
-                            }
-
-                            mlen -= 1;
-                            check(got == Some(exp), 709)?;
-                        } else {
-                            check(got.is_none(), 710)?;
-                        }
-                    }
-                    4 => {
-                        let batch_len = rng.next_usize(8);
-                        let mut batch = [0u64; 8];
-                        for b in &mut batch[..batch_len] {
-                            *b = rng.next_u64();
-                        }
-
-                        let copied = vec.extend_copied(&batch[..batch_len]);
-                        let exp = batch_len.min(cap - mlen);
-                        check(copied == exp, 711)?;
-                        model[mlen..mlen + exp].copy_from_slice(&batch[..exp]);
-                        mlen += exp;
-                    }
-                    5 => {
-                        let new_len = rng.next_usize(cap + 4);
-                        vec.truncate(new_len);
-                        if new_len < mlen {
-                            mlen = new_len;
-                        }
-                    }
-                    _ => {
-                        vec.retain(|x| (*x & 1) == 0);
-                        let mut w = 0usize;
-                        for r in 0..mlen {
-                            if (model[r] & 1) == 0 {
-                                model[w] = model[r];
-                                w += 1;
+                for _ in 0..ops {
+                    match rng.range_usize(7) {
+                        0 => {
+                            let v = rng.next_u64();
+                            let res = vec.try_push(v);
+                            if mlen < cap {
+                                check(res.is_ok(), 703)?;
+                                model[mlen] = v;
+                                mlen += 1;
+                            } else {
+                                check(res == Err(FullError(v)), 704)?;
                             }
                         }
-
-                        mlen = w;
-                    }
-                }
-
-                check(vec.as_slice() == &model[..mlen], 712)?;
-            }
-        }
-
-        // B) RingBuf vs linear model across power-of-two capacities
-        {
-            const MAX_CAP: usize = 32;
-            let cap = ring_caps[seed % ring_caps.len()];
-            let mut rb = sc.carve_ring::<u64>(cap).map_err(|_| 713)?;
-            let mut model = [0u64; MAX_CAP];
-            let mut mlen = 0usize;
-
-            for _ in 0..ops {
-                match rng.next_usize(5) {
-                    0 => {
-                        let v = rng.next_u64();
-                        let res = rb.try_push(v);
-                        if mlen < cap {
-                            check(res.is_ok(), 714)?;
-                            model[mlen] = v;
-                            mlen += 1;
-                        } else {
-                            check(res == Err(FullError(v)), 715)?;
-                        }
-                    }
-                    1 => {
-                        let got = rb.pop();
-                        if mlen > 0 {
-                            let exp = model[0];
-                            model.copy_within(1..mlen, 0);
-                            mlen -= 1;
-                            check(got == Some(exp), 716)?;
-                        } else {
-                            check(got.is_none(), 717)?;
-                        }
-                    }
-                    2 => {
-                        let blen = rng.next_usize(10);
-                        let mut batch = [0u64; 10];
-                        for b in &mut batch[..blen] {
-                            *b = rng.next_u64();
-                        }
-
-                        let enq = rb.enqueue_copied(&batch[..blen]);
-                        let exp = blen.min(cap - mlen);
-                        check(enq == exp, 718)?;
-                        model[mlen..mlen + exp].copy_from_slice(&batch[..exp]);
-                        mlen += exp;
-                    }
-                    3 => {
-                        let want = rng.next_usize(10);
-                        let mut out = [0u64; 10];
-                        let deq = rb.dequeue_copied(&mut out[..want]);
-                        let exp = want.min(mlen);
-                        check(deq == exp && out[..deq] == model[..deq], 719)?;
-                        model.copy_within(exp..mlen, 0);
-                        mlen -= exp;
-                    }
-                    _ => {
-                        let n = rng.next_usize(6);
-                        let dropped = rb.consume_front(n);
-                        let exp = n.min(mlen);
-                        check(dropped == exp, 720)?;
-                        model.copy_within(exp..mlen, 0);
-                        mlen -= exp;
-                    }
-                }
-
-                check(rb.len() == mlen, 721)?;
-                let (s1, s2) = rb.as_slices();
-                check(
-                    s1 == &model[..s1.len()] && s2 == &model[s1.len()..mlen],
-                    722,
-                )?;
-            }
-        }
-
-        // C) BitSet vs bool model across word-aligned and partial-tail bit lengths
-        {
-            const MAX_BITS: usize = 200;
-            let bits = bit_lens[seed % bit_lens.len()];
-            let mut bs = sc.carve_bitset(bits).map_err(|_| 723)?;
-            let mut model = [false; MAX_BITS];
-
-            for _ in 0..(ops / 2) {
-                match rng.next_usize(4) {
-                    0 => {
-                        let b = rng.next_usize(bits);
-                        let prev = bs.set(b);
-                        check(prev == model[b], 724)?;
-                        model[b] = true;
-                    }
-                    1 => {
-                        let b = rng.next_usize(bits);
-                        let prev = bs.clear_bit(b);
-                        check(prev == model[b], 725)?;
-                        model[b] = false;
-                    }
-                    2 => {
-                        let want = rng.next_usize(16);
-                        let mut out = [0u32; 16];
-                        let got = bs.claim_next_zeros(&mut out[..want]);
-                        let mut exp_count = 0usize;
-
-                        for (i, m) in model.iter_mut().take(bits).enumerate() {
-                            if !*m && exp_count < want {
-                                *m = true;
-                                check(out[exp_count] as usize == i, 726)?;
-                                exp_count += 1;
+                        1 => {
+                            let got = vec.pop();
+                            if mlen > 0 {
+                                mlen -= 1;
+                                check(got == Some(model[mlen]), 705)?;
+                            } else {
+                                check(got.is_none(), 706)?;
                             }
                         }
-
-                        check(got == exp_count, 727)?;
-                    }
-                    _ => {
-                        let mut ones = 0usize;
-                        for (i, &m) in model.iter().take(bits).enumerate() {
-                            check(bs.contains(i) == m, 728)?;
-                            if m {
-                                ones += 1;
+                        2 => {
+                            let idx = rng.range_usize(mlen + 2);
+                            let got = vec.swap_remove(idx);
+                            if idx < mlen {
+                                let exp = model[idx];
+                                mlen -= 1;
+                                model[idx] = model[mlen];
+                                check(got == Some(exp), 707)?;
+                            } else {
+                                check(got.is_none(), 708)?;
                             }
                         }
+                        3 => {
+                            let idx = rng.range_usize(mlen + 2);
+                            let got = vec.remove(idx);
+                            if idx < mlen {
+                                let exp = model[idx];
+                                let mut j = idx;
+                                while j + 1 < mlen {
+                                    model[j] = model[j + 1];
+                                    j += 1;
+                                }
 
-                        check(bs.count_ones() == ones, 729)?;
+                                mlen -= 1;
+                                check(got == Some(exp), 709)?;
+                            } else {
+                                check(got.is_none(), 710)?;
+                            }
+                        }
+                        4 => {
+                            let batch_len = rng.range_usize(8);
+                            let mut batch = [0u64; 8];
+                            for b in &mut batch[..batch_len] {
+                                *b = rng.next_u64();
+                            }
+
+                            let copied = vec.extend_copied(&batch[..batch_len]);
+                            let exp = batch_len.min(cap - mlen);
+                            check(copied == exp, 711)?;
+                            model[mlen..mlen + exp].copy_from_slice(&batch[..exp]);
+                            mlen += exp;
+                        }
+                        5 => {
+                            let new_len = rng.range_usize(cap + 4);
+                            vec.truncate(new_len);
+                            if new_len < mlen {
+                                mlen = new_len;
+                            }
+                        }
+                        _ => {
+                            vec.retain(|x| (*x & 1) == 0);
+                            let mut w = 0usize;
+                            for r in 0..mlen {
+                                if (model[r] & 1) == 0 {
+                                    model[w] = model[r];
+                                    w += 1;
+                                }
+                            }
+
+                            mlen = w;
+                        }
+                    }
+
+                    check(vec.as_slice() == &model[..mlen], 712)?;
+                }
+            }
+
+            // B) RingBuf vs linear model across power-of-two capacities
+            {
+                const MAX_CAP: usize = 32;
+                let cap = ring_caps[seed % ring_caps.len()];
+                let mut rb = sc.carve_ring::<u64>(cap).map_err(|_| 713)?;
+                let mut model = [0u64; MAX_CAP];
+                let mut mlen = 0usize;
+
+                for _ in 0..ops {
+                    match rng.range_usize(5) {
+                        0 => {
+                            let v = rng.next_u64();
+                            let res = rb.try_push(v);
+                            if mlen < cap {
+                                check(res.is_ok(), 714)?;
+                                model[mlen] = v;
+                                mlen += 1;
+                            } else {
+                                check(res == Err(FullError(v)), 715)?;
+                            }
+                        }
+                        1 => {
+                            let got = rb.pop();
+                            if mlen > 0 {
+                                let exp = model[0];
+                                model.copy_within(1..mlen, 0);
+                                mlen -= 1;
+                                check(got == Some(exp), 716)?;
+                            } else {
+                                check(got.is_none(), 717)?;
+                            }
+                        }
+                        2 => {
+                            let blen = rng.range_usize(10);
+                            let mut batch = [0u64; 10];
+                            for b in &mut batch[..blen] {
+                                *b = rng.next_u64();
+                            }
+
+                            let enq = rb.enqueue_copied(&batch[..blen]);
+                            let exp = blen.min(cap - mlen);
+                            check(enq == exp, 718)?;
+                            model[mlen..mlen + exp].copy_from_slice(&batch[..exp]);
+                            mlen += exp;
+                        }
+                        3 => {
+                            let want = rng.range_usize(10);
+                            let mut out = [0u64; 10];
+                            let deq = rb.dequeue_copied(&mut out[..want]);
+                            let exp = want.min(mlen);
+                            check(deq == exp && out[..deq] == model[..deq], 719)?;
+                            model.copy_within(exp..mlen, 0);
+                            mlen -= exp;
+                        }
+                        _ => {
+                            let n = rng.range_usize(6);
+                            let dropped = rb.consume_front(n);
+                            let exp = n.min(mlen);
+                            check(dropped == exp, 720)?;
+                            model.copy_within(exp..mlen, 0);
+                            mlen -= exp;
+                        }
+                    }
+
+                    check(rb.len() == mlen, 721)?;
+                    let (s1, s2) = rb.as_slices();
+                    check(
+                        s1 == &model[..s1.len()] && s2 == &model[s1.len()..mlen],
+                        722,
+                    )?;
+                }
+            }
+
+            // C) BitSet vs bool model across word-aligned and partial-tail bit lengths
+            {
+                const MAX_BITS: usize = 200;
+                let bits = bit_lens[seed % bit_lens.len()];
+                let mut bs = sc.carve_bitset(bits).map_err(|_| 723)?;
+                let mut model = [false; MAX_BITS];
+
+                for _ in 0..(ops / 2) {
+                    match rng.range_usize(4) {
+                        0 => {
+                            let b = rng.range_usize(bits);
+                            let prev = bs.set(b);
+                            check(prev == model[b], 724)?;
+                            model[b] = true;
+                        }
+                        1 => {
+                            let b = rng.range_usize(bits);
+                            let prev = bs.clear_bit(b);
+                            check(prev == model[b], 725)?;
+                            model[b] = false;
+                        }
+                        2 => {
+                            let want = rng.range_usize(16);
+                            let mut out = [0u32; 16];
+                            let got = bs.claim_next_zeros(&mut out[..want]);
+                            let mut exp_count = 0usize;
+
+                            for (i, m) in model.iter_mut().take(bits).enumerate() {
+                                if !*m && exp_count < want {
+                                    *m = true;
+                                    check(out[exp_count] as usize == i, 726)?;
+                                    exp_count += 1;
+                                }
+                            }
+
+                            check(got == exp_count, 727)?;
+                        }
+                        _ => {
+                            let mut ones = 0usize;
+                            for (i, &m) in model.iter().take(bits).enumerate() {
+                                check(bs.contains(i) == m, 728)?;
+                                if m {
+                                    ones += 1;
+                                }
+                            }
+
+                            check(bs.count_ones() == ones, 729)?;
+                        }
                     }
                 }
             }
-        }
 
-        // D) SlotMap vs reference model (ABA + LIFO reuse) across capacities
-        {
-            const MAX_CAP: usize = 24;
-            let cap_u32 = slot_caps[seed % slot_caps.len()];
-            let cap = cap_u32 as usize;
-            let mut sm = sc.carve_slot_map::<u64>(cap_u32).map_err(|_| 730)?;
-            let mut keys: [Option<(SlotKey, u64)>; MAX_CAP] = [None; MAX_CAP];
-            let mut stale: [Option<SlotKey>; MAX_CAP] = [None; MAX_CAP];
-            let mut stale_n = 0usize;
+            // D) SlotMap vs reference model (ABA + LIFO reuse) across capacities
+            {
+                const MAX_CAP: usize = 24;
+                let cap_u32 = slot_caps[seed % slot_caps.len()];
+                let cap = cap_u32 as usize;
+                let mut sm = sc.carve_slot_map::<u64>(cap_u32).map_err(|_| 730)?;
+                let mut keys: [Option<(SlotKey, u64)>; MAX_CAP] = [None; MAX_CAP];
+                let mut stale: [Option<SlotKey>; MAX_CAP] = [None; MAX_CAP];
+                let mut stale_n = 0usize;
 
-            for _ in 0..ops {
-                match rng.next_usize(4) {
-                    0 => {
-                        let v = rng.next_u64();
-                        let live = keys[..cap].iter().filter(|x| x.is_some()).count();
-                        let res = sm.try_insert(v);
+                for _ in 0..ops {
+                    match rng.range_usize(4) {
+                        0 => {
+                            let v = rng.next_u64();
+                            let live = keys[..cap].iter().filter(|x| x.is_some()).count();
+                            let res = sm.try_insert(v);
 
-                        if live < cap {
-                            let k = res.map_err(|_| 731)?;
-                            let slot = keys[..cap].iter_mut().find(|x| x.is_none()).ok_or(732)?;
-                            *slot = Some((k, v));
-                        } else {
-                            check(res == Err(FullError(v)), 733)?;
+                            if live < cap {
+                                let k = res.map_err(|_| 731)?;
+                                let slot =
+                                    keys[..cap].iter_mut().find(|x| x.is_none()).ok_or(732)?;
+                                *slot = Some((k, v));
+                            } else {
+                                check(res == Err(FullError(v)), 733)?;
+                            }
                         }
-                    }
-                    1 => {
-                        let idx = rng.next_usize(cap);
-                        if let Some((k, exp)) = keys[idx].take() {
-                            check(sm.remove(k) == Some(exp), 734)?;
-                            stale[stale_n % cap] = Some(k);
-                            stale_n += 1;
+                        1 => {
+                            let idx = rng.range_usize(cap);
+                            if let Some((k, exp)) = keys[idx].take() {
+                                check(sm.remove(k) == Some(exp), 734)?;
+                                stale[stale_n % cap] = Some(k);
+                                stale_n += 1;
+                            }
                         }
-                    }
-                    2 => {
-                        let idx = rng.next_usize(cap);
-                        if let Some((k, exp)) = keys[idx] {
-                            check(sm.get(k) == Some(&exp), 735)?;
+                        2 => {
+                            let idx = rng.range_usize(cap);
+                            if let Some((k, exp)) = keys[idx] {
+                                check(sm.get(k) == Some(&exp), 735)?;
+                            }
                         }
-                    }
-                    _ => {
-                        if stale_n > 0
-                            && let Some(sk) = stale[rng.next_usize(stale_n.min(cap))]
-                        {
-                            check(sm.get(sk).is_none(), 736)?;
+                        _ => {
+                            if stale_n > 0
+                                && let Some(sk) = stale[rng.range_usize(stale_n.min(cap))]
+                            {
+                                check(sm.get(sk).is_none(), 736)?;
+                            }
                         }
                     }
                 }
             }
-        }
 
-        // E) FixedTable heavy tombstone-churn differential test across 1, 2, and 4 SIMD groups
-        {
-            const MAX_CAP: usize = 56;
-            let cap = table_caps[seed % table_caps.len()];
-            let key_domain = (cap * 2).max(4);
-            let mut tbl = sc
-                .carve_table::<u64, u64>(cap, (seed as u64).wrapping_mul(0x9e37_79b9))
-                .map_err(|_| 737)?;
-            let mut model: [Option<(u64, u64)>; MAX_CAP] = [None; MAX_CAP];
-            let mut mlen = 0usize;
+            // E) FixedTable heavy tombstone-churn differential test across 1, 2, and 4 SIMD groups
+            {
+                const MAX_CAP: usize = 56;
+                let cap = table_caps[seed % table_caps.len()];
+                let key_domain = (cap * 2).max(4);
+                let mut tbl = sc
+                    .carve_table::<u64, u64>(cap, (seed as u64).wrapping_mul(0x9e37_79b9))
+                    .map_err(|_| 737)?;
+                let mut model: [Option<(u64, u64)>; MAX_CAP] = [None; MAX_CAP];
+                let mut mlen = 0usize;
 
-            for _ in 0..ops {
-                let key = rng.next_usize(key_domain) as u64;
-                match rng.next_usize(3) {
-                    0 => {
-                        let val = rng.next_u64();
-                        let existing = model[..cap]
-                            .iter_mut()
-                            .find(|e| e.is_some_and(|(k, _)| k == key));
-                        if let Some(Some((_, old_v))) = existing {
-                            let prev = *old_v;
-                            *old_v = val;
-                            check(tbl.try_insert(key, val) == Ok(Some(prev)), 738)?;
-                        } else if mlen < cap {
-                            let slot = model[..cap].iter_mut().find(|e| e.is_none()).ok_or(739)?;
-                            *slot = Some((key, val));
-                            mlen += 1;
-                            check(tbl.try_insert(key, val) == Ok(None), 740)?;
-                        } else {
-                            check(tbl.try_insert(key, val) == Err(FullError((key, val))), 741)?;
+                for _ in 0..ops {
+                    let key = rng.range_usize(key_domain) as u64;
+                    match rng.range_usize(3) {
+                        0 => {
+                            let val = rng.next_u64();
+                            let existing = model[..cap]
+                                .iter_mut()
+                                .find(|e| e.is_some_and(|(k, _)| k == key));
+                            if let Some(Some((_, old_v))) = existing {
+                                let prev = *old_v;
+                                *old_v = val;
+                                check(tbl.try_insert(key, val) == Ok(Some(prev)), 738)?;
+                            } else if mlen < cap {
+                                let slot =
+                                    model[..cap].iter_mut().find(|e| e.is_none()).ok_or(739)?;
+                                *slot = Some((key, val));
+                                mlen += 1;
+                                check(tbl.try_insert(key, val) == Ok(None), 740)?;
+                            } else {
+                                check(tbl.try_insert(key, val) == Err(FullError((key, val))), 741)?;
+                            }
+                        }
+                        1 => {
+                            let existing = model[..cap]
+                                .iter_mut()
+                                .find(|e| e.is_some_and(|(k, _)| k == key));
+                            if let Some(slot) = existing {
+                                let (_, exp) = slot.take().ok_or(742)?;
+                                mlen -= 1;
+                                check(tbl.remove(&key) == Some(exp), 743)?;
+                            } else {
+                                check(tbl.remove(&key).is_none(), 744)?;
+                            }
+                        }
+                        _ => {
+                            let exp = model[..cap].iter().find_map(|e| {
+                                e.and_then(|(k, v)| if k == key { Some(v) } else { None })
+                            });
+
+                            check(tbl.get(&key).copied() == exp, 745)?;
                         }
                     }
-                    1 => {
-                        let existing = model[..cap]
-                            .iter_mut()
-                            .find(|e| e.is_some_and(|(k, _)| k == key));
-                        if let Some(slot) = existing {
-                            let (_, exp) = slot.take().ok_or(742)?;
-                            mlen -= 1;
-                            check(tbl.remove(&key) == Some(exp), 743)?;
-                        } else {
-                            check(tbl.remove(&key).is_none(), 744)?;
-                        }
-                    }
-                    _ => {
-                        let exp = model[..cap].iter().find_map(|e| {
-                            e.and_then(|(k, v)| if k == key { Some(v) } else { None })
-                        });
 
-                        check(tbl.get(&key).copied() == exp, 745)?;
-                    }
+                    check(tbl.len() == mlen, 746)?;
                 }
-
-                check(tbl.len() == mlen, 746)?;
             }
-        }
-    }
+            Ok::<(), i32>(())
+        })
+        .map_err(|_| 747)?;
 
-    Ok(())
+    // Dedicated shrinking model-based property for RingBuf across wrap-around boundaries.
+    let ring_max_ops = if cfg!(miri) { 24usize } else { 128usize };
+    runner
+        .check_ops::<RingOp, 128, i32, _, _>(
+            "ring_buf_model",
+            64,
+            3,
+            RingOp::Pop,
+            |rng, buf| {
+                let len = rng.range_usize(ring_max_ops) + 1;
+                for slot in buf.iter_mut().take(len) {
+                    *slot = match rng.range_u32(5) {
+                        0 => RingOp::Push(rng.next_u64()),
+                        1 => RingOp::Pop,
+                        2 => RingOp::Enqueue(rng.range_usize(10), rng.next_u64()),
+                        3 => RingOp::Dequeue(rng.range_usize(10)),
+                        _ => RingOp::ConsumeFront(rng.range_usize(6)),
+                    };
+                }
+                len
+            },
+            |ops| {
+                const CAP: usize = 16;
+                let mut sc = scratch.scope();
+                let mut rb = sc.carve_ring::<u64>(CAP).map_err(|_| 748)?;
+                let mut model = [0u64; CAP];
+                let mut mlen = 0usize;
+
+                for &op in ops {
+                    match op {
+                        RingOp::Push(v) => {
+                            let res = rb.try_push(v);
+                            if mlen < CAP {
+                                check(res.is_ok(), 749)?;
+                                model[mlen] = v;
+                                mlen += 1;
+                            } else {
+                                check(res == Err(FullError(v)), 750)?;
+                            }
+                        }
+                        RingOp::Pop => {
+                            let got = rb.pop();
+                            if mlen > 0 {
+                                let exp = model[0];
+                                model.copy_within(1..mlen, 0);
+                                mlen -= 1;
+                                check(got == Some(exp), 751)?;
+                            } else {
+                                check(got.is_none(), 752)?;
+                            }
+                        }
+                        RingOp::Enqueue(blen, base) => {
+                            let mut batch = [0u64; 10];
+                            for (i, b) in batch.iter_mut().take(blen).enumerate() {
+                                *b = base.wrapping_add(i as u64);
+                            }
+                            let enq = rb.enqueue_copied(&batch[..blen]);
+                            let exp = blen.min(CAP - mlen);
+                            check(enq == exp, 753)?;
+                            model[mlen..mlen + exp].copy_from_slice(&batch[..exp]);
+                            mlen += exp;
+                        }
+                        RingOp::Dequeue(want) => {
+                            let mut out = [0u64; 10];
+                            let deq = rb.dequeue_copied(&mut out[..want]);
+                            let exp = want.min(mlen);
+                            check(deq == exp && out[..deq] == model[..deq], 754)?;
+                            model.copy_within(exp..mlen, 0);
+                            mlen -= exp;
+                        }
+                        RingOp::ConsumeFront(n) => {
+                            let dropped = rb.consume_front(n);
+                            let exp = n.min(mlen);
+                            check(dropped == exp, 755)?;
+                            model.copy_within(exp..mlen, 0);
+                            mlen -= exp;
+                        }
+                    }
+
+                    check(rb.len() == mlen, 756)?;
+                    let (s1, s2) = rb.as_slices();
+                    check(
+                        s1 == &model[..s1.len()] && s2 == &model[s1.len()..mlen],
+                        757,
+                    )?;
+                }
+                Ok(())
+            },
+        )
+        .map_err(|_| 758)
 }
 
 // =============================================================================
@@ -1588,7 +1681,7 @@ fn test_guard_pages_and_zero_faults(args: &ProcessArgs) -> Result<(), i32> {
 // =============================================================================
 // 9. InlineVec & InlineStr (stack-owned value types, Drop, ZST, UTF-8, model fuzz)
 // =============================================================================
-fn test_inline_vec_and_str() -> Result<(), i32> {
+fn test_inline_vec_and_str(runner: &mut carbyne_prop::PropRunner) -> Result<(), i32> {
     // InlineVec basics, try_insert, remove, swap_remove, retain, into_array
     let mut vec = InlineVec::<u32, 4>::new();
     check(
@@ -1671,102 +1764,114 @@ fn test_inline_vec_and_str() -> Result<(), i32> {
     check(empty.try_push(1) == Err(FullError(1)), 938)?;
     check(empty.into_array().is_ok_and(|a| a.is_empty()), 939)?;
 
-    // Randomized differential model against fixed array
-    let mut rng = Rng::new(0x1111_2222_3333_4444);
-    let mut iv = InlineVec::<u32, 16>::new();
-    let mut oracle = [0u32; 16];
-    let mut olen = 0usize;
-    let iters = if cfg!(miri) { 64 } else { 10_000 };
-
-    for _ in 0..iters {
-        let op = rng.next_usize(6);
-        match op {
-            0 => {
-                let val = u32::try_from(rng.next_usize(1000)).unwrap_or(0);
-                let res = iv.try_push(val);
-                if olen < 16 {
-                    check(res.is_ok(), 940)?;
-                    oracle[olen] = val;
-                    olen += 1;
-                } else {
-                    check(res == Err(FullError(val)), 941)?;
+    // Randomized differential model against fixed array with automatic ddmin shrinking.
+    let max_ops = if cfg!(miri) { 32usize } else { 128usize };
+    runner
+        .check_ops::<InlineVecOp, 128, i32, _, _>(
+            "inline_vec_model",
+            64,
+            4,
+            InlineVecOp::Pop,
+            |rng, buf| {
+                let len = rng.range_usize(max_ops) + 1;
+                for slot in buf.iter_mut().take(len) {
+                    *slot = match rng.range_u32(6) {
+                        0 => InlineVecOp::Push(rng.range_u32(1000)),
+                        1 => InlineVecOp::Insert(rng.range_usize(18), rng.range_u32(1000)),
+                        2 => InlineVecOp::Pop,
+                        3 => InlineVecOp::Remove(rng.range_usize(18)),
+                        4 => InlineVecOp::SwapRemove(rng.range_usize(18)),
+                        _ => InlineVecOp::RetainGe(rng.range_u32(1000)),
+                    };
                 }
-            }
-            1 => {
-                let idx = rng.next_usize(olen + 2);
-                let val = u32::try_from(rng.next_usize(1000)).unwrap_or(0);
-                let res = iv.try_insert(idx, val);
+                len
+            },
+            |ops| {
+                let mut iv = InlineVec::<u32, 16>::new();
+                let mut oracle = [0u32; 16];
+                let mut olen = 0usize;
 
-                if olen < 16 && idx <= olen {
-                    check(res.is_ok(), 942)?;
-                    let mut pos = olen;
-                    while pos > idx {
-                        oracle[pos] = oracle[pos - 1];
-                        pos -= 1;
+                for &op in ops {
+                    match op {
+                        InlineVecOp::Push(val) => {
+                            let res = iv.try_push(val);
+                            if olen < 16 {
+                                check(res.is_ok(), 940)?;
+                                oracle[olen] = val;
+                                olen += 1;
+                            } else {
+                                check(res == Err(FullError(val)), 941)?;
+                            }
+                        }
+                        InlineVecOp::Insert(idx, val) => {
+                            let res = iv.try_insert(idx, val);
+                            if olen < 16 && idx <= olen {
+                                check(res.is_ok(), 942)?;
+                                let mut pos = olen;
+                                while pos > idx {
+                                    oracle[pos] = oracle[pos - 1];
+                                    pos -= 1;
+                                }
+                                oracle[idx] = val;
+                                olen += 1;
+                            } else {
+                                check(res == Err(FullError(val)), 943)?;
+                            }
+                        }
+                        InlineVecOp::Pop => {
+                            let got = iv.pop();
+                            if olen == 0 {
+                                check(got.is_none(), 944)?;
+                            } else {
+                                olen -= 1;
+                                check(got == Some(oracle[olen]), 945)?;
+                            }
+                        }
+                        InlineVecOp::Remove(idx) => {
+                            let got = iv.remove(idx);
+                            if idx < olen {
+                                check(got == Some(oracle[idx]), 946)?;
+                                let mut pos = idx;
+                                while pos + 1 < olen {
+                                    oracle[pos] = oracle[pos + 1];
+                                    pos += 1;
+                                }
+                                olen -= 1;
+                            } else {
+                                check(got.is_none(), 947)?;
+                            }
+                        }
+                        InlineVecOp::SwapRemove(idx) => {
+                            let got = iv.swap_remove(idx);
+                            if idx < olen {
+                                check(got == Some(oracle[idx]), 948)?;
+                                olen -= 1;
+                                if idx != olen {
+                                    oracle[idx] = oracle[olen];
+                                }
+                            } else {
+                                check(got.is_none(), 949)?;
+                            }
+                        }
+                        InlineVecOp::RetainGe(pivot) => {
+                            iv.retain(|x| *x >= pivot);
+                            let mut write_idx = 0usize;
+                            for read_idx in 0..olen {
+                                if oracle[read_idx] >= pivot {
+                                    oracle[write_idx] = oracle[read_idx];
+                                    write_idx += 1;
+                                }
+                            }
+                            olen = write_idx;
+                        }
                     }
 
-                    oracle[idx] = val;
-                    olen += 1;
-                } else {
-                    check(res == Err(FullError(val)), 943)?;
+                    check(iv.as_slice() == &oracle[..olen], 950)?;
                 }
-            }
-            2 => {
-                let got = iv.pop();
-                if olen == 0 {
-                    check(got.is_none(), 944)?;
-                } else {
-                    olen -= 1;
-                    check(got == Some(oracle[olen]), 945)?;
-                }
-            }
-            3 => {
-                let idx = rng.next_usize(olen + 2);
-                let got = iv.remove(idx);
-                if idx < olen {
-                    check(got == Some(oracle[idx]), 946)?;
-                    let mut pos = idx;
-                    while pos + 1 < olen {
-                        oracle[pos] = oracle[pos + 1];
-                        pos += 1;
-                    }
-
-                    olen -= 1;
-                } else {
-                    check(got.is_none(), 947)?;
-                }
-            }
-            4 => {
-                let idx = rng.next_usize(olen + 2);
-                let got = iv.swap_remove(idx);
-                if idx < olen {
-                    check(got == Some(oracle[idx]), 948)?;
-                    olen -= 1;
-                    if idx != olen {
-                        oracle[idx] = oracle[olen];
-                    }
-                } else {
-                    check(got.is_none(), 949)?;
-                }
-            }
-            _ => {
-                let pivot = u32::try_from(rng.next_usize(1000)).unwrap_or(0);
-                iv.retain(|x| *x >= pivot);
-                let mut write_idx = 0usize;
-
-                for read_idx in 0..olen {
-                    if oracle[read_idx] >= pivot {
-                        oracle[write_idx] = oracle[read_idx];
-                        write_idx += 1;
-                    }
-                }
-
-                olen = write_idx;
-            }
-        }
-
-        check(iv.as_slice() == &oracle[..olen], 950)?;
-    }
+                Ok(())
+            },
+        )
+        .map_err(|_| 951)?;
 
     // InlineStr tests: UTF-8 boundaries, Copy, numbers, fmt::Write, case conversion
     let mut s = InlineStr::<16>::try_from_str("Hello").map_err(|_| 951)?;
@@ -1819,7 +1924,7 @@ fn test_inline_vec_and_str() -> Result<(), i32> {
 // =============================================================================
 // 10. BitReader / BitWriter & Columnar Codecs (M3.4)
 // =============================================================================
-fn test_bit_io_and_columnar() -> Result<(), i32> {
+fn test_bit_io_and_columnar(runner: &carbyne_prop::PropRunner) -> Result<(), i32> {
     // 1. Exact bit patterns in both LSB and MSB orders
     for order in [BitOrder::Lsb, BitOrder::Msb] {
         let mut raw = [const { MaybeUninit::<u8>::uninit() }; 64];
@@ -1866,7 +1971,7 @@ fn test_bit_io_and_columnar() -> Result<(), i32> {
     }
 
     // 2. Randomized variable-width (0..=64) round-trip + skip_bits + exact-capacity check
-    let mut rng = Rng::new(0xB17_C0DE);
+    let mut rng = runner.rng_for("bit_io_and_columnar");
     let trials = if cfg!(miri) { 3 } else { 200 };
     for order in [BitOrder::Lsb, BitOrder::Msb] {
         for _ in 0..trials {
@@ -2510,21 +2615,23 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
         test_slot_map(args)?;
     }
 
+    let mut runner = carbyne_prop::PropRunner::new(*args, "carbyne-bytes", "collections_suite");
+
     if miri_part == 0 || miri_part == 2 {
         test_fixed_table(args)?;
         test_bytes_and_str(args)?;
-        test_inline_vec_and_str()?;
+        test_inline_vec_and_str(&mut runner)?;
         test_str_and_byte_buf_traits(args)?;
         test_utf8_ascii_fast_path()?;
     }
 
     if miri_part == 0 || miri_part == 3 {
-        test_bit_io_and_columnar()?;
+        test_bit_io_and_columnar(&runner)?;
         test_bit_io_and_columnar_edge_cases()?;
     }
 
     if miri_part == 0 || miri_part == 4 {
-        test_differential_fuzz(args)?;
+        test_differential_fuzz(args, &mut runner)?;
     }
 
     #[cfg(not(miri))]

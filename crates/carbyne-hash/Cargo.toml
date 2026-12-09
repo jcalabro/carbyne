@@ -21,6 +21,9 @@ bench = false
 carbyne-sys = { workspace = true }
 carbyne-alloc = { workspace = true }
 
+[dev-dependencies]
+carbyne-prop = { workspace = true }
+
 [[test]]
 name = "hash_suite"
 harness = false

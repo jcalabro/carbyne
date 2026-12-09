@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
 STACKED_SUITES: Final[tuple[str, ...]] = (
     "minimal_entry",
+    "prop_suite",
     "startup_and_mem",
     "cpu_and_invariant_suite",
     "alloc_suite",
@@ -202,7 +203,10 @@ PURE_SAFE_SPECS: Final[tuple[JobSpec, ...]] = (
     JobSpec("golden_digests", 130, 110, ("--miri-part=5",), "[part 5/5]"),
 )
 
-SB_ONLY_SPECS: Final[tuple[JobSpec, ...]] = (JobSpec("minimal_entry", 1, 1),)
+SB_ONLY_SPECS: Final[tuple[JobSpec, ...]] = (
+    JobSpec("minimal_entry", 1, 1),
+    JobSpec("prop_suite", 1, 1),
+)
 
 
 def _base_miri_env() -> dict[str, str]:

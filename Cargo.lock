@@ -36,6 +36,7 @@ dependencies = [
 name = "carbyne-alloc"
 version = "0.1.0"
 dependencies = [
+ "carbyne-prop",
  "carbyne-sys",
 ]
 
@@ -45,6 +46,7 @@ version = "0.1.0"
 dependencies = [
  "carbyne-alloc",
  "carbyne-collections",
+ "carbyne-prop",
  "carbyne-sys",
 ]
 
@@ -70,6 +72,7 @@ version = "0.1.0"
 dependencies = [
  "carbyne-alloc",
  "carbyne-math",
+ "carbyne-prop",
  "carbyne-sys",
 ]
 
@@ -81,6 +84,7 @@ dependencies = [
  "carbyne-bytes",
  "carbyne-hash",
  "carbyne-path",
+ "carbyne-prop",
  "carbyne-sys",
 ]
 
@@ -104,6 +108,7 @@ dependencies = [
  "carbyne-collections",
  "carbyne-encoding",
  "carbyne-hash",
+ "carbyne-prop",
  "carbyne-sys",
 ]
 
@@ -132,6 +137,7 @@ dependencies = [
  "carbyne-alloc",
  "carbyne-bytes",
  "carbyne-collections",
+ "carbyne-prop",
  "carbyne-sys",
  "carbyne-text",
  "carbyne-time",
@@ -142,6 +148,7 @@ name = "carbyne-hash"
 version = "0.1.0"
 dependencies = [
  "carbyne-alloc",
+ "carbyne-prop",
  "carbyne-sys",
 ]
 
@@ -177,6 +184,7 @@ dependencies = [
  "carbyne-collections",
  "carbyne-net",
  "carbyne-path",
+ "carbyne-prop",
  "carbyne-sys",
 ]
 
@@ -185,6 +193,7 @@ name = "carbyne-math"
 version = "0.1.0"
 dependencies = [
  "carbyne-alloc",
+ "carbyne-prop",
  "carbyne-sys",
 ]
 
@@ -196,6 +205,7 @@ dependencies = [
  "carbyne-bytes",
  "carbyne-collections",
  "carbyne-encoding",
+ "carbyne-prop",
  "carbyne-rand",
  "carbyne-sys",
 ]
@@ -217,6 +227,14 @@ version = "0.1.0"
 dependencies = [
  "carbyne-alloc",
  "carbyne-bytes",
+ "carbyne-prop",
+ "carbyne-sys",
+]
+
+[[package]]
+name = "carbyne-prop"
+version = "0.1.0"
+dependencies = [
  "carbyne-sys",
 ]
 
@@ -244,6 +262,7 @@ dependencies = [
  "carbyne-net",
  "carbyne-ops",
  "carbyne-path",
+ "carbyne-prop",
  "carbyne-rand",
  "carbyne-sys",
  "carbyne-time",
@@ -292,6 +311,9 @@ dependencies = [
 [[package]]
 name = "carbyne-sys"
 version = "0.1.0"
+dependencies = [
+ "carbyne-prop",
+]
 
 [[package]]
 name = "carbyne-text"
@@ -300,6 +322,7 @@ dependencies = [
  "carbyne-alloc",
  "carbyne-bytes",
  "carbyne-collections",
+ "carbyne-prop",
  "carbyne-sys",
  "carbyne-time",
 ]

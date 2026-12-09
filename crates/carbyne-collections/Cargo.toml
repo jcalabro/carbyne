@@ -22,6 +22,9 @@ carbyne-sys = { workspace = true }
 carbyne-alloc = { workspace = true }
 carbyne-math = { workspace = true }
 
+[dev-dependencies]
+carbyne-prop = { workspace = true }
+
 [[test]]
 name = "collections_ext_suite"
 harness = false

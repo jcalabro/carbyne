@@ -25,6 +25,9 @@ carbyne-bytes = { workspace = true }
 carbyne-net = { workspace = true }
 carbyne-path = { workspace = true }
 
+[dev-dependencies]
+carbyne-prop = { workspace = true }
+
 [[test]]
 name = "io_suite"
 harness = false

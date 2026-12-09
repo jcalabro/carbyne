@@ -25,6 +25,7 @@ members = [
     "crates/carbyne-http",
     "crates/carbyne-storage",
     "crates/carbyne-sim",
+    "crates/carbyne-prop",
     "crates/carbyne",
 ]
 exclude = ["providers", "tools/carbyne-embed"]
@@ -64,6 +65,7 @@ carbyne-tls = { version = "0.1.0", path = "crates/carbyne-tls" }
 carbyne-http = { version = "0.1.0", path = "crates/carbyne-http" }
 carbyne-storage = { version = "0.1.0", path = "crates/carbyne-storage" }
 carbyne-sim = { version = "0.1.0", path = "crates/carbyne-sim" }
+carbyne-prop = { path = "crates/carbyne-prop" }
 
 # `.cargo/config.toml` sets `-C panic=abort` uniformly so `--lib`, `--tests`, and `--benches`
 # share a single compilation unit without Cargo profile flag-hash splits.

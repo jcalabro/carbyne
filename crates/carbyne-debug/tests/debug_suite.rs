@@ -15,30 +15,6 @@ use carbyne_sys::{ProcessArgs, invariant};
 
 carbyne_sys::entry!(main);
 
-struct Lcg(u64);
-
-impl Lcg {
-    const fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    const fn next_u64(&mut self) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        self.0
-    }
-
-    const fn next_usize(&mut self, bound: usize) -> usize {
-        if bound == 0 {
-            return 0;
-        }
-
-        ((self.next_u64() >> 16) as usize) % bound
-    }
-}
-
 fn verify_ops_reconstruct<T: Copy + Eq>(a: &[T], b: &[T], ops: &[DiffOp], scratch_out: &mut [T]) {
     let mut a_pos = 0usize;
     let mut b_pos = 0usize;
@@ -187,7 +163,7 @@ fn test_hexdump_and_byte_diff() {
 }
 
 #[allow(clippy::too_many_lines)]
-fn test_myers_and_patience_diff(args: &ProcessArgs) {
+fn test_myers_and_patience_diff(args: &ProcessArgs, runner: &mut carbyne_prop::PropRunner) {
     let map_bytes = if cfg!(miri) { 128 * 1024 } else { 1024 * 1024 };
     let sc_bytes = if cfg!(miri) { 32 * 1024 } else { 256 * 1024 };
     let mut map = MemoryMap::new(map_bytes, args).unwrap();
@@ -197,30 +173,30 @@ fn test_myers_and_patience_diff(args: &ProcessArgs) {
 
     // 1. Randomized property tests comparing Myers against exact DP edit distance
     //    and verifying both Myers and Patience reconstruct `b` identically.
-    let mut rng = Lcg::new(0xD1FF_5EED_CAFE_BABEu64);
     let mut a_buf = [0u8; 48];
     let mut b_buf = [0u8; 48];
     let mut recon = [0u8; 64];
 
-    let diff_cases = if cfg!(miri) { 10usize } else { 300usize };
     let max_seq_len = if cfg!(miri) { 16usize } else { 36usize };
-    for case in 0..diff_cases {
+    let mut case_idx = 0usize;
+    let res = runner.check("myers_and_patience_diff", 300, 10, |rng| {
         let mut arena = out_scratch.scope();
-        let alphabet = match case % 4 {
+        let alphabet = match case_idx % 4 {
             0 => 2usize,
             1 => 4,
             2 => 10,
             _ => 26,
         };
+        case_idx += 1;
 
-        let n = rng.next_usize(max_seq_len);
-        let m = rng.next_usize(max_seq_len);
+        let n = rng.range_usize(max_seq_len);
+        let m = rng.range_usize(max_seq_len);
         for slot in &mut a_buf[..n] {
-            *slot = rng.next_usize(alphabet) as u8;
+            *slot = rng.range_usize(alphabet) as u8;
         }
 
         for slot in &mut b_buf[..m] {
-            *slot = rng.next_usize(alphabet) as u8;
+            *slot = rng.range_usize(alphabet) as u8;
         }
 
         let a = &a_buf[..n];
@@ -230,15 +206,15 @@ fn test_myers_and_patience_diff(args: &ProcessArgs) {
         verify_ops_reconstruct(a, b, m_ops, &mut recon);
         let expected_d = exact_edit_distance(a, b);
         let actual_d = ops_edit_distance(m_ops);
-
-        invariant!(
-            actual_d == expected_d,
-            "Myers edit distance must be globally minimal"
-        );
+        if actual_d != expected_d {
+            return Err(1i32);
+        }
 
         let p_ops = patience_diff_in(a, b, &mut arena, &mut scratch).unwrap();
         verify_ops_reconstruct(a, b, p_ops, &mut recon);
-    }
+        Ok(())
+    });
+    invariant!(res.is_ok(), "myers_and_patience_diff property failed");
 
     // 2. Classic Patience diff structural test (swapped function bodies with repeated `{`/`}`).
     let mut arena = out_scratch.scope();
@@ -561,7 +537,7 @@ fn build_synthetic_elf(out: &mut [u8]) -> usize {
     0x580
 }
 
-fn test_elf64_and_dwarf() {
+fn test_elf64_and_dwarf(runner: &mut carbyne_prop::PropRunner) {
     let mut img = [0u8; 0x600];
     let len = build_synthetic_elf(&mut img);
     let view = Elf64View::parse(&img[..len]).unwrap();
@@ -633,18 +609,14 @@ fn test_elf64_and_dwarf() {
         "bad magic"
     );
 
-    let fuzz_iters = if cfg!(miri) { 8usize } else { 200usize };
     let trunc_step = if cfg!(miri) { 47usize } else { 1usize };
     for trunc in (0..len).step_by(trunc_step) {
         let _ = Elf64View::parse(&img[..trunc]);
     }
 
-    let mut rng = Lcg::new(0xE1F6_4F00_0000_0001);
     let mut fuzz = [0u8; 128];
-    for _ in 0..fuzz_iters {
-        for slot in &mut fuzz {
-            *slot = (rng.next_u64() >> 24) as u8;
-        }
+    let res = runner.check("elf64_dwarf_fuzz", 200, 8, |rng| {
+        rng.fill_bytes(&mut fuzz);
 
         fuzz[0..4].copy_from_slice(b"\x7fELF");
         fuzz[4] = 2;
@@ -658,13 +630,16 @@ fn test_elf64_and_dwarf() {
         }
 
         let _ = find_line_for_addr(&fuzz, ElfEndian::Little, 0x1000);
-    }
+        Ok::<(), i32>(())
+    });
+    invariant!(res.is_ok(), "elf64_dwarf_fuzz failed");
 }
 
 fn main(args: ProcessArgs) -> i32 {
+    let mut runner = carbyne_prop::PropRunner::new(args, "carbyne-debug", "debug_suite");
     test_hexdump_and_byte_diff();
-    test_myers_and_patience_diff(&args);
-    test_elf64_and_dwarf();
+    test_myers_and_patience_diff(&args, &mut runner);
+    test_elf64_and_dwarf(&mut runner);
 
     let _ = carbyne_sys::write_stdout_all(b"debug_suite ok\n");
     0

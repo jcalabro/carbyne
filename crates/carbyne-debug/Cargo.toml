@@ -25,6 +25,9 @@ carbyne-collections = { workspace = true }
 carbyne-hash = { workspace = true }
 carbyne-encoding = { workspace = true }
 
+[dev-dependencies]
+carbyne-prop = { workspace = true }
+
 [[test]]
 name = "debug_suite"
 harness = false

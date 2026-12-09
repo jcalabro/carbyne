@@ -25,6 +25,7 @@ carbyne-bytes = { workspace = true }
 carbyne-encoding = { workspace = true }
 
 [dev-dependencies]
+carbyne-prop = { workspace = true }
 carbyne-rand = { workspace = true }
 
 [[test]]

@@ -63,32 +63,6 @@ const fn check(cond: bool, code: i32) -> Result<(), i32> {
     if cond { Ok(()) } else { Err(code) }
 }
 
-struct XorRng(u64);
-
-impl XorRng {
-    const fn new(seed: u64) -> Self {
-        Self(seed ^ 0x9e37_79b9_7f4a_7c15)
-    }
-
-    const fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
-
-    #[allow(clippy::cast_possible_truncation)]
-    const fn next_usize(&mut self, bound: usize) -> usize {
-        if bound == 0 {
-            return 0;
-        }
-
-        (self.next_u64() as usize) % bound
-    }
-}
-
 #[derive(Debug)]
 struct TrackedPayload<'a> {
     drops: &'a AtomicUsize,
@@ -416,7 +390,10 @@ fn test_foreign_lease_conservation(map: &mut MemoryMap) -> Result<(), i32> {
 }
 
 #[allow(unsafe_code)]
-fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i32> {
+fn test_full_ring_zero_drop_and_zombie_fuzz(
+    map: &mut MemoryMap,
+    runner: &carbyne_prop::PropRunner,
+) -> Result<(), i32> {
     let mut arena = map.arena();
 
     // Leave `poison_on_release: None` so Miri marks every returned slot `Uninit` via `miri_mark_uninit`!
@@ -587,7 +564,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
     #[cfg(not(miri))]
     let steps = 100_000usize;
 
-    let mut rng = XorRng::new(0x5151_d00d_cafe_beef);
+    let mut rng = runner.rng_for("io_zombie_state_fuzz");
     let mut tracked = [None; 32];
     let file = FileCap::new_direct(
         RawIoHandle::Virtual {
@@ -598,8 +575,8 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
     );
 
     for _ in 0..steps {
-        let action = rng.next_usize(6);
-        let idx = rng.next_usize(tracked.len());
+        let action = rng.range_usize(6);
+        let idx = rng.range_usize(tracked.len());
 
         match action {
             // Stage a new op (`ReadAt`, `WriteAt`, `SendZc`, or `MultishotRecv`).
@@ -608,7 +585,7 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
                     && !table.is_full()
                     && let Some(mut buf) = pool.acquire_one()
                 {
-                    let kind = rng.next_usize(4);
+                    let kind = rng.range_usize(4);
                     let res = match kind {
                         0 => {
                             let sub = Submission::read_at(&file, 0, 512, buf.base_addr())
@@ -690,13 +667,13 @@ fn test_full_ring_zero_drop_and_zombie_fuzz(map: &mut MemoryMap) -> Result<(), i
                                 let _ = dma.write_simulated_read(b"sim-read-bytes");
                             }
 
-                            let flags = match rng.next_usize(4) {
+                            let flags = match rng.range_usize(4) {
                                 0 if is_zc || is_ms => CompletionFlags::MORE,
                                 1 if is_zc => CompletionFlags::NOTIF,
                                 _ => CompletionFlags::NONE,
                             };
 
-                            let cqe_res = if rng.next_usize(8) == 0 {
+                            let cqe_res = if rng.range_usize(8) == 0 {
                                 Err(OsError::from_carbyne(ErrorKind::Canceled))
                             } else {
                                 Ok(14)
@@ -1121,17 +1098,18 @@ fn test_uri_and_stream_buf(map: &mut MemoryMap) -> Result<(), i32> {
 }
 
 #[inline(never)]
-fn run_io_suite_pass(map: &mut MemoryMap) -> Result<(), i32> {
+fn run_io_suite_pass(map: &mut MemoryMap, runner: &carbyne_prop::PropRunner) -> Result<(), i32> {
     test_io_pool_and_slices(map)?;
     test_direct_alignment_and_caps()?;
     test_foreign_lease_conservation(map)?;
-    test_full_ring_zero_drop_and_zombie_fuzz(map)?;
+    test_full_ring_zero_drop_and_zombie_fuzz(map, runner)?;
     test_batch_buf_pipeline_and_foreign_zombie(map)?;
     test_uri_and_stream_buf(map)?;
     Ok(())
 }
 
 fn run(args: ProcessArgs) -> Result<(), i32> {
+    let runner = carbyne_prop::PropRunner::new(args, "carbyne-io", "io_suite");
     #[cfg(not(miri))]
     prewarm_stack(8);
 
@@ -1149,11 +1127,11 @@ fn run(args: ProcessArgs) -> Result<(), i32> {
 
     // Warm `.text` and QEMU TCG JIT translation blocks once before measuring steady-state zero-page-fault execution.
     #[cfg(not(miri))]
-    run_io_suite_pass(&mut map)?;
+    run_io_suite_pass(&mut map, &runner)?;
 
     let pf_before = carbyne_sys::page_fault_counts().map_err(|_| 2)?;
 
-    run_io_suite_pass(&mut map)?;
+    run_io_suite_pass(&mut map, &runner)?;
 
     let user_emu = args.args().skip(1).any(|a| a == b"--allow-enosys");
     let pf_after = carbyne_sys::page_fault_counts().map_err(|_| 3)?;

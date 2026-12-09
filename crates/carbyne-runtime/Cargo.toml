@@ -35,6 +35,7 @@ carbyne-io = { workspace = true }
 
 [dev-dependencies]
 carbyne-math = { workspace = true }
+carbyne-prop = { workspace = true }
 
 [[test]]
 name = "domain_suite"

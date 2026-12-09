@@ -225,116 +225,100 @@ fn verify_synthetic_soundness_and_env_prefixes() -> Result<(), i32> {
     Ok(())
 }
 
-// Deterministic property test: generates 64 distinct synthetic ELF startup frames
-// from a xorshift64 PRNG and verifies forward/reverse iteration, lookups, and auxv.
-#[cfg(all(target_os = "linux", miri))]
-const PROP_SEEDS: usize = 16;
-
-#[cfg(all(target_os = "linux", not(miri)))]
-const PROP_SEEDS: usize = 64;
-
+// Deterministic property test: generates distinct synthetic ELF startup frames
+// and verifies forward/reverse iteration, lookups, and auxv.
 #[cfg(target_os = "linux")]
-const fn next_u64(state: &mut u64) -> u64 {
-    let mut x = *state;
+fn verify_property_frames(args: ProcessArgs) -> Result<(), i32> {
+    let mut runner = carbyne_prop::PropRunner::new(args, "carbyne-sys", "startup_and_mem");
+    let mut case_uid = 1000usize;
 
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
+    runner
+        .check("synthetic_elf_frames", 64, 16, |rng| {
+            let arg_count = rng.range_usize(6);
+            let env_count = rng.range_usize(6);
+            let page_shift = 12 + rng.range_usize(5);
+            let page_sz = 1usize << page_shift;
 
-    *state = x;
-    x
-}
+            let mut rnd = [0u8; 16];
+            rng.fill_bytes(&mut rnd);
 
-#[cfg(target_os = "linux")]
-fn verify_property_frames() -> Result<(), i32> {
-    let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+            let mut arg_bufs = [[0u8; 32]; 6];
+            for s_buf in arg_bufs.iter_mut().take(arg_count) {
+                let len = rng.range_usize(20);
+                for dst_byte in s_buf.iter_mut().take(len) {
+                    *dst_byte = u8::try_from(rng.range_u32(254) + 1).unwrap_or(b'x');
+                }
 
-    for case_idx in 0..PROP_SEEDS {
-        let arg_count = usize::try_from(next_u64(&mut rng) % 6).unwrap_or(0);
-        let env_count = usize::try_from(next_u64(&mut rng) % 6).unwrap_or(0);
-        let page_shift = 12 + usize::try_from(next_u64(&mut rng) % 5).unwrap_or(0);
-        let page_sz = 1usize << page_shift;
-
-        let mut rnd = [0u8; 16];
-        for b in &mut rnd {
-            *b = u8::try_from(next_u64(&mut rng) & 0xff).unwrap_or(1);
-        }
-
-        let mut arg_bufs = [[0u8; 32]; 6];
-        for s_buf in arg_bufs.iter_mut().take(arg_count) {
-            let len = usize::try_from(next_u64(&mut rng) % 20).unwrap_or(0);
-            for dst_byte in s_buf.iter_mut().take(len) {
-                *dst_byte = u8::try_from((next_u64(&mut rng) % 254) + 1).unwrap_or(b'x');
+                s_buf[len] = 0;
             }
 
-            s_buf[len] = 0;
-        }
+            let mut env_bufs = [[0u8; 32]; 6];
+            for (e, s_buf) in env_bufs.iter_mut().take(env_count).enumerate() {
+                let vlen = rng.range_usize(16);
+                s_buf[0] = b'E';
+                s_buf[1] = b'0' + u8::try_from(e).unwrap_or(0);
+                s_buf[2] = b'=';
+                for dst_byte in s_buf.iter_mut().skip(3).take(vlen) {
+                    *dst_byte = u8::try_from(rng.range_u32(254) + 1).unwrap_or(b'y');
+                }
 
-        let mut env_bufs = [[0u8; 32]; 6];
-        for (e, s_buf) in env_bufs.iter_mut().take(env_count).enumerate() {
-            let vlen = usize::try_from(next_u64(&mut rng) % 16).unwrap_or(0);
-            s_buf[0] = b'E';
-            s_buf[1] = b'0' + u8::try_from(e).unwrap_or(0);
-            s_buf[2] = b'=';
-            for dst_byte in s_buf.iter_mut().skip(3).take(vlen) {
-                *dst_byte = u8::try_from((next_u64(&mut rng) % 254) + 1).unwrap_or(b'y');
+                s_buf[3 + vlen] = 0;
             }
 
-            s_buf[3 + vlen] = 0;
-        }
+            let mut argv_refs: [&CStr; 6] = [c""; 6];
+            for (slot, buf) in argv_refs.iter_mut().zip(&arg_bufs).take(arg_count) {
+                *slot = CStr::from_bytes_until_nul(buf).map_err(|_| 58)?;
+            }
 
-        let mut argv_refs: [&CStr; 6] = [c""; 6];
-        for (slot, buf) in argv_refs.iter_mut().zip(&arg_bufs).take(arg_count) {
-            *slot = CStr::from_bytes_until_nul(buf).map_err(|_| 58)?;
-        }
+            let mut envp_refs: [&CStr; 6] = [c""; 6];
+            for (slot, buf) in envp_refs.iter_mut().zip(&env_bufs).take(env_count) {
+                *slot = CStr::from_bytes_until_nul(buf).map_err(|_| 59)?;
+            }
 
-        let mut envp_refs: [&CStr; 6] = [c""; 6];
-        for (slot, buf) in envp_refs.iter_mut().zip(&env_bufs).take(env_count) {
-            *slot = CStr::from_bytes_until_nul(buf).map_err(|_| 59)?;
-        }
+            let uid = case_uid;
+            case_uid += 1;
+            let auxv = [
+                SyntheticAux::Int(AuxKey::PAGESZ, page_sz),
+                SyntheticAux::Random(&rnd),
+                SyntheticAux::Int(AuxKey::UID, uid),
+                SyntheticAux::ExecFn(c"/bin/carbyne_prop"),
+            ];
 
-        let auxv = [
-            SyntheticAux::Int(AuxKey::PAGESZ, page_sz),
-            SyntheticAux::Random(&rnd),
-            SyntheticAux::Int(AuxKey::UID, 1000 + case_idx),
-            SyntheticAux::ExecFn(c"/bin/carbyne_prop"),
-        ];
+            let mut frame = SyntheticStackFrame::<40>::new();
+            let parsed = frame
+                .build(
+                    arg_count,
+                    &argv_refs[..arg_count],
+                    &envp_refs[..env_count],
+                    &auxv,
+                )
+                .ok_or(60)?;
 
-        let mut frame = SyntheticStackFrame::<40>::new();
-        let parsed = frame
-            .build(
-                arg_count,
-                &argv_refs[..arg_count],
-                &envp_refs[..env_count],
-                &auxv,
-            )
-            .ok_or(60)?;
+            check(parsed.argc() == arg_count, 60)?;
+            check(parsed.env_count() == env_count, 61)?;
+            check(parsed.page_size() == page_sz, 62)?;
+            check(parsed.aux_value(AuxKey::UID) == Some(uid), 63)?;
+            check(parsed.startup_random() == Some(&rnd), 64)?;
+            check(parsed.executable_path() == Some(b"/bin/carbyne_prop"), 64)?;
+            check(parsed.aux_entries().len() == 4, 65)?;
 
-        check(parsed.argc() == arg_count, 60)?;
-        check(parsed.env_count() == env_count, 61)?;
-        check(parsed.page_size() == page_sz, 62)?;
-        check(parsed.aux_value(AuxKey::UID) == Some(1000 + case_idx), 63)?;
-        check(parsed.startup_random() == Some(&rnd), 64)?;
-        check(parsed.executable_path() == Some(b"/bin/carbyne_prop"), 64)?;
-        check(parsed.aux_entries().len() == 4, 65)?;
+            let mut back_idx = arg_count;
+            for item in parsed.args().rev() {
+                back_idx -= 1;
+                check(parsed.arg(back_idx) == Some(item), 66)?;
+            }
 
-        let mut back_idx = arg_count;
-        for item in parsed.args().rev() {
-            back_idx -= 1;
-            check(parsed.arg(back_idx) == Some(item), 66)?;
-        }
+            check(back_idx == 0, 67)?;
 
-        check(back_idx == 0, 67)?;
-
-        for e in 0..env_count {
-            let key = [b'E', b'0' + u8::try_from(e).unwrap_or(0)];
-            let val = parsed.env(&key).ok_or(68)?;
-            let entry = parsed.env_entry(e).ok_or(69)?;
-            check(entry.key() == key && entry.value() == Some(val), 70)?;
-        }
-    }
-
-    Ok(())
+            for e in 0..env_count {
+                let key = [b'E', b'0' + u8::try_from(e).unwrap_or(0)];
+                let val = parsed.env(&key).ok_or(68)?;
+                let entry = parsed.env_entry(e).ok_or(69)?;
+                check(entry.key() == key && entry.value() == Some(val), 70)?;
+            }
+            Ok::<(), i32>(())
+        })
+        .map_err(|_| 71)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -911,7 +895,7 @@ fn run(args: ProcessArgs) -> Result<(), i32> {
     #[cfg(target_os = "linux")]
     verify_edge_case_frames()?;
     #[cfg(target_os = "linux")]
-    verify_property_frames()?;
+    verify_property_frames(args)?;
     verify_os_error_and_contract(args)?;
     verify_mem_routines()?;
     verify_provenance_memmove()?;

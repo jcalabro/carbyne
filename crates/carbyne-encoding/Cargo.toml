@@ -25,6 +25,9 @@ carbyne-bytes = { workspace = true }
 carbyne-time = { workspace = true }
 carbyne-text = { workspace = true }
 
+[dev-dependencies]
+carbyne-prop = { workspace = true }
+
 [[test]]
 name = "encoding_suite"
 harness = false

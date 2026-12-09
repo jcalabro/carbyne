@@ -30,25 +30,6 @@ const fn check(cond: bool, code: i32) -> Result<(), i32> {
     if cond { Ok(()) } else { Err(code) }
 }
 
-#[cfg(not(miri))]
-struct XorShift(u64);
-
-#[cfg(not(miri))]
-impl XorShift {
-    const fn new(seed: u64) -> Self {
-        Self(seed ^ 0x9E37_79B9_7F4A_7C15)
-    }
-
-    const fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-}
-
 fn test_search_and_utf8() -> Result<(), i32> {
     let cached = CpuFeatures::cached();
     let mut buf = [0u8; 256];
@@ -292,7 +273,7 @@ fn check_f32_roundtrip(val: f32, code: i32) -> Result<(), i32> {
     Ok(())
 }
 
-fn test_floats() -> Result<(), i32> {
+fn test_floats(runner: &mut carbyne_prop::PropRunner) -> Result<(), i32> {
     // Special & extreme f64 values (Miri uses a lean subset since `float.rs` is `forbid(unsafe_code)`)
     let specials: &[f64] = if cfg!(miri) {
         &[
@@ -400,18 +381,20 @@ fn test_floats() -> Result<(), i32> {
     // extreme random exponents hit arbitrary-precision fallback which is slow under Miri).
     #[cfg(not(miri))]
     {
-        let mut rng = XorShift::new(0x1234_5678_9ABC_DEF0);
-        for _ in 0..20_000 {
-            let bits = rng.next_u64();
-            check_f64_roundtrip(f64::from_bits(bits), 320)?;
-        }
+        runner
+            .check("float_f64_roundtrip", 20_000, 1, |rng| {
+                check_f64_roundtrip(f64::from_bits(rng.next_u64()), 320)
+            })
+            .map_err(|_| 321)?;
 
-        for _ in 0..10_000 {
-            #[allow(clippy::cast_possible_truncation)]
-            let bits = rng.next_u64() as u32;
-            check_f32_roundtrip(f32::from_bits(bits), 330)?;
-        }
+        runner
+            .check("float_f32_roundtrip", 10_000, 1, |rng| {
+                check_f32_roundtrip(f32::from_bits(rng.next_u32()), 330)
+            })
+            .map_err(|_| 331)?;
     }
+    #[cfg(miri)]
+    let _ = runner;
 
     // Review #1 H2 & L5 regressions: `format_f32` exact shortest decimals (small subnormals/powers of 2)
     // and `-nan` sign handling.
@@ -762,9 +745,10 @@ fn test_encodings_glob_and_regex(args: &ProcessArgs) -> Result<(), i32> {
 }
 
 fn run(args: &ProcessArgs) -> Result<(), i32> {
+    let mut runner = carbyne_prop::PropRunner::new(*args, "carbyne-text", "text_suite");
     test_search_and_utf8()?;
     test_strings_units_span()?;
-    test_floats()?;
+    test_floats(&mut runner)?;
     test_encodings_glob_and_regex(args)?;
     #[cfg(not(miri))]
     test_simd_guard_pages(args)?;

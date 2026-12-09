@@ -21,32 +21,6 @@ const fn check(cond: bool, code: i32) -> Result<(), i32> {
     if cond { Ok(()) } else { Err(code) }
 }
 
-struct Rng(u64);
-
-impl Rng {
-    const fn new(seed: u64) -> Self {
-        Self(seed ^ 0x9E37_79B9_7F4A_7C15)
-    }
-
-    const fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
-    #[allow(clippy::cast_possible_truncation)]
-    const fn next_usize(&mut self, bound: usize) -> usize {
-        if bound == 0 {
-            return 0;
-        }
-
-        (self.next_u64() as usize) % bound
-    }
-}
-
 /// Pathological constant hasher forcing 100% hash collisions.
 #[derive(Debug, Clone, Copy)]
 struct ConstBuildHasher(u64);
@@ -213,7 +187,17 @@ fn test_small_bitset_and_enum() -> Result<(), i32> {
 // =============================================================================
 // 2. IntrusiveList + FixedSet + OrderedTable (including 100% hash collision stress)
 // =============================================================================
-fn test_list_set_and_ordered_table(args: &ProcessArgs) -> Result<(), i32> {
+#[derive(Debug, Clone, Copy)]
+enum OtOp {
+    Insert(u32, u32),
+    ShiftRemove(u32),
+    SwapRemove(u32),
+}
+
+fn test_list_set_and_ordered_table(
+    args: &ProcessArgs,
+    runner: &mut carbyne_prop::PropRunner,
+) -> Result<(), i32> {
     let mut map = MemoryMap::new(512 * 1024, args).map_err(|_| 200)?;
     let mut arena = map.arena();
 
@@ -304,65 +288,87 @@ fn test_list_set_and_ordered_table(args: &ProcessArgs) -> Result<(), i32> {
     // pop removes last
     check(ot.pop() == Some((30, 300)) && ot.get(&30).is_none(), 240)?;
 
-    // Randomized OrderedTable differential test against linear oracle
-    let mut ot2 = arena
-        .carve_ordered_table::<u32, u32>(64, 0xCAFE)
-        .map_err(|_| 241)?;
-    let mut oracle = [(0u32, 0u32); 64];
-    let mut olen = 0usize;
-    let mut rng = Rng::new(0x0D01);
-    let ops = if cfg!(miri) { 100 } else { 5_000 };
+    // Randomized OrderedTable model-based property with automatic ddmin shrinking.
+    let mut prop_map = MemoryMap::new(128 * 1024, args).map_err(|_| 241)?;
+    let max_ops = if cfg!(miri) { 32usize } else { 128usize };
+    runner
+        .check_ops::<OtOp, 128, i32, _, _>(
+            "ordered_table_model",
+            48,
+            4,
+            OtOp::SwapRemove(0),
+            |rng, buf| {
+                let len = rng.range_usize(max_ops) + 1;
+                for slot in buf.iter_mut().take(len) {
+                    let k = rng.range_u32(96);
+                    let v = rng.next_u16().into();
+                    *slot = match rng.range_u32(4) {
+                        0 | 1 => OtOp::Insert(k, v),
+                        2 => OtOp::ShiftRemove(k),
+                        _ => OtOp::SwapRemove(k),
+                    };
+                }
+                len
+            },
+            |ops| {
+                let mut a = prop_map.arena();
+                let mut ot2 = a
+                    .carve_ordered_table::<u32, u32>(64, 0xCAFE)
+                    .map_err(|_| 241)?;
+                let mut oracle = [(0u32, 0u32); 64];
+                let mut olen = 0usize;
 
-    for _ in 0..ops {
-        let k = (rng.next_u64() % 96) as u32;
-        let v = (rng.next_u64() & 0xFFFF) as u32;
-        match rng.next_usize(4) {
-            0 | 1 => {
-                let pos = oracle[..olen].iter().position(|&(ok, _)| ok == k);
-                match pos {
-                    Some(idx) => {
-                        let old = oracle[idx].1;
-                        oracle[idx].1 = v;
-                        check(ot2.insert(k, v) == Ok(Some(old)), 242)?;
+                for &op in ops {
+                    match op {
+                        OtOp::Insert(k, v) => {
+                            let pos = oracle[..olen].iter().position(|&(ok, _)| ok == k);
+                            match pos {
+                                Some(idx) => {
+                                    let old = oracle[idx].1;
+                                    oracle[idx].1 = v;
+                                    check(ot2.insert(k, v) == Ok(Some(old)), 242)?;
+                                }
+                                None if olen < 64 => {
+                                    oracle[olen] = (k, v);
+                                    olen += 1;
+                                    check(ot2.insert(k, v) == Ok(None), 243)?;
+                                }
+                                None => {
+                                    check(ot2.insert(k, v) == Err(FullError((k, v))), 244)?;
+                                }
+                            }
+                        }
+                        OtOp::ShiftRemove(k) => {
+                            let pos = oracle[..olen].iter().position(|&(ok, _)| ok == k);
+                            match pos {
+                                Some(idx) => {
+                                    let old = oracle[idx].1;
+                                    oracle[idx..olen].rotate_left(1);
+                                    olen -= 1;
+                                    check(ot2.shift_remove(&k) == Some(old), 245)?;
+                                }
+                                None => check(ot2.shift_remove(&k).is_none(), 246)?,
+                            }
+                        }
+                        OtOp::SwapRemove(k) => {
+                            let pos = oracle[..olen].iter().position(|&(ok, _)| ok == k);
+                            match pos {
+                                Some(idx) => {
+                                    let old = oracle[idx].1;
+                                    oracle[idx] = oracle[olen - 1];
+                                    olen -= 1;
+                                    check(ot2.swap_remove(&k) == Some(old), 247)?;
+                                }
+                                None => check(ot2.swap_remove(&k).is_none(), 248)?,
+                            }
+                        }
                     }
-                    None if olen < 64 => {
-                        oracle[olen] = (k, v);
-                        olen += 1;
-                        check(ot2.insert(k, v) == Ok(None), 243)?;
-                    }
-                    None => {
-                        check(ot2.insert(k, v) == Err(FullError((k, v))), 244)?;
-                    }
+                    check(ot2.as_slice() == &oracle[..olen], 249)?;
                 }
-            }
-            2 => {
-                let pos = oracle[..olen].iter().position(|&(ok, _)| ok == k);
-                match pos {
-                    Some(idx) => {
-                        let old = oracle[idx].1;
-                        oracle[idx..olen].rotate_left(1);
-                        olen -= 1;
-                        check(ot2.shift_remove(&k) == Some(old), 245)?;
-                    }
-                    None => check(ot2.shift_remove(&k).is_none(), 246)?,
-                }
-            }
-            _ => {
-                let pos = oracle[..olen].iter().position(|&(ok, _)| ok == k);
-                match pos {
-                    Some(idx) => {
-                        let old = oracle[idx].1;
-                        oracle[idx] = oracle[olen - 1];
-                        olen -= 1;
-                        check(ot2.swap_remove(&k) == Some(old), 247)?;
-                    }
-                    None => check(ot2.swap_remove(&k).is_none(), 248)?,
-                }
-            }
-        }
-
-        check(ot2.as_slice() == &oracle[..olen], 249)?;
-    }
+                Ok(())
+            },
+        )
+        .map_err(|_| 249)?;
 
     Ok(())
 }
@@ -370,20 +376,34 @@ fn test_list_set_and_ordered_table(args: &ProcessArgs) -> Result<(), i32> {
 // =============================================================================
 // 3. DaryHeap & MaxDaryHeap
 // =============================================================================
-fn test_dary_heap(args: &ProcessArgs) -> Result<(), i32> {
+#[derive(Debug, Clone, Copy)]
+enum LruOp {
+    Put(u32, u32),
+    Get(u32),
+    Peek(u32),
+    Remove(u32),
+    PopLru,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HeapOp {
+    Push(u32),
+    Pop,
+    ReplaceTop(u32),
+    PushPop(u32),
+}
+
+fn test_dary_heap(args: &ProcessArgs, runner: &mut carbyne_prop::PropRunner) -> Result<(), i32> {
     let mut map = MemoryMap::new(256 * 1024, args).map_err(|_| 300)?;
     let mut arena = map.arena();
-    let mut rng = Rng::new(0x4EA9);
+    let mut rng = runner.rng_for("dary_heap_sort");
 
     let mut min_h = DaryHeap::<u32, 4>::new_in(&mut arena, 256).map_err(|_| 301)?;
     let mut max_h = MaxDaryHeap::<u32, 4>::new_in(&mut arena, 256).map_err(|_| 302)?;
 
     let mut data = [0u32; 200];
     for slot in &mut data {
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            *slot = (rng.next_u64() % 1000) as u32;
-        }
+        *slot = rng.range_u32(1000);
     }
 
     min_h.push_slice(&data).map_err(|_| 303)?;
@@ -419,123 +439,247 @@ fn test_dary_heap(args: &ProcessArgs) -> Result<(), i32> {
     }
 
     check(popped == 64, 317)?;
+    drop((min_h, max_h, h2));
+
+    // Model-based DaryHeap property with automatic ddmin shrinking.
+    let max_ops = if cfg!(miri) { 32usize } else { 128usize };
+    runner
+        .check_ops::<HeapOp, 128, i32, _, _>(
+            "dary_heap_model",
+            64,
+            4,
+            HeapOp::Pop,
+            |rng, buf| {
+                let len = rng.range_usize(max_ops) + 1;
+                for slot in buf.iter_mut().take(len) {
+                    *slot = match rng.range_u32(6) {
+                        0..=2 => HeapOp::Push(rng.range_u32(256)),
+                        3 => HeapOp::Pop,
+                        4 => HeapOp::ReplaceTop(rng.range_u32(256)),
+                        _ => HeapOp::PushPop(rng.range_u32(256)),
+                    };
+                }
+                len
+            },
+            |ops| {
+                let mut a = map.arena();
+                let mut heap = DaryHeap::<u32, 4>::new_in(&mut a, 32).map_err(|_| 318)?;
+                let mut oracle = [0u32; 32];
+                let mut olen = 0usize;
+
+                for &op in ops {
+                    match op {
+                        HeapOp::Push(v) => {
+                            let res = heap.push(v);
+                            if olen < 32 {
+                                check(res.is_ok(), 319)?;
+                                oracle[olen] = v;
+                                olen += 1;
+                                oracle[..olen].sort_unstable();
+                            } else {
+                                check(res == Err(FullError(v)), 320)?;
+                            }
+                        }
+                        HeapOp::Pop => {
+                            let got = heap.pop();
+                            if olen == 0 {
+                                check(got.is_none(), 321)?;
+                            } else {
+                                let exp = oracle[0];
+                                oracle[..olen].rotate_left(1);
+                                olen -= 1;
+                                check(got == Some(exp), 322)?;
+                            }
+                        }
+                        HeapOp::ReplaceTop(v) => {
+                            let got = heap.replace_top(v);
+                            if olen == 0 {
+                                check(got == Ok(None), 323)?;
+                                oracle[0] = v;
+                                olen = 1;
+                            } else {
+                                let exp = oracle[0];
+                                oracle[0] = v;
+                                oracle[..olen].sort_unstable();
+                                check(got == Ok(Some(exp)), 324)?;
+                            }
+                        }
+                        HeapOp::PushPop(v) => {
+                            let got = heap.push_pop(v);
+                            if olen == 0 || v <= oracle[0] {
+                                check(got == v, 325)?;
+                            } else {
+                                let exp = oracle[0];
+                                oracle[0] = v;
+                                oracle[..olen].sort_unstable();
+                                check(got == exp, 326)?;
+                            }
+                        }
+                    }
+                    check(heap.len() == olen, 327)?;
+                    let exp_peek = if olen > 0 { Some(&oracle[0]) } else { None };
+                    check(heap.peek() == exp_peek, 328)?;
+                }
+                Ok(())
+            },
+        )
+        .map_err(|_| 329)?;
+
     Ok(())
 }
 
 // =============================================================================
 // 4. BTreeMap & BTreeSet (stateful differential fuzz against sorted oracle)
 // =============================================================================
-fn test_btree(args: &ProcessArgs) -> Result<(), i32> {
-    let map_bytes = if cfg!(miri) { 128 * 1024 } else { 1024 * 1024 };
-    let mut map = MemoryMap::new(map_bytes, args).map_err(|_| 400)?;
-    let mut arena = map.arena();
-
-    let cap = 160usize;
-    let mut btree = BTreeMap::<u32, u32>::new_in(&mut arena, cap).map_err(|_| 401)?;
-    let mut oracle = [(0u32, 0u32); 160];
-    let mut olen = 0usize;
-
-    let mut rng = Rng::new(0xB7EE_1234);
-    let ops = if cfg!(miri) { 120 } else { 15_000 };
-    for step in 0..ops {
-        let k = (rng.next_u64() % 220) as u32;
-        let v = (rng.next_u64() & 0xFFFF) as u32;
-        match rng.next_usize(6) {
-            0..=2 => {
-                let res = oracle[..olen].binary_search_by_key(&k, |&(ok, _)| ok);
-                match res {
-                    Ok(idx) => {
-                        let old = oracle[idx].1;
-                        oracle[idx].1 = v;
-                        check(btree.insert(k, v) == Ok(Some(old)), 402)?;
-                    }
-                    Err(idx) if olen < cap => {
-                        oracle[idx..=olen].rotate_right(1);
-                        oracle[idx] = (k, v);
-                        olen += 1;
-                        check(btree.insert(k, v) == Ok(None), 403)?;
-                    }
-                    Err(_) => {
-                        check(btree.insert(k, v) == Err(FullError((k, v))), 404)?;
-                    }
-                }
-            }
-            3 | 4 => {
-                let res = oracle[..olen].binary_search_by_key(&k, |&(ok, _)| ok);
-                match res {
-                    Ok(idx) => {
-                        let old = oracle[idx].1;
-                        oracle[idx..olen].rotate_left(1);
-                        olen -= 1;
-                        check(btree.remove(&k) == Some(old), 405)?;
-                    }
-                    Err(_) => {
-                        check(btree.remove(&k).is_none(), 406)?;
-                    }
-                }
-            }
-            _ => {
-                if olen > 0 && rng.next_usize(2) == 0 {
-                    let expected = oracle[0];
-                    oracle[0..olen].rotate_left(1);
-                    olen -= 1;
-                    check(btree.pop_first() == Some(expected), 407)?;
-                } else if olen > 0 {
-                    let expected = oracle[olen - 1];
-                    olen -= 1;
-                    check(btree.pop_last() == Some(expected), 408)?;
-                }
-            }
-        }
-
-        check(btree.len() == olen, 409)?;
-        if step % 25 == 0 {
-            // Verify full forward & reverse iteration, bounds, and range queries.
-            let mut idx = 0usize;
-            for (&bk, &bv) in &btree {
-                check(idx < olen && oracle[idx] == (bk, bv), 410)?;
-                idx += 1;
-            }
-
-            check(idx == olen, 411)?;
-
-            let mut ridx = olen;
-            for (&bk, &bv) in btree.iter_rev() {
-                check(ridx > 0 && oracle[ridx - 1] == (bk, bv), 412)?;
-                ridx -= 1;
-            }
-
-            check(ridx == 0, 413)?;
-
-            // lower_bound / upper_bound / range
-            let probe = (rng.next_u64() % 230) as u32;
-            let lb_exp = oracle[..olen].iter().find(|&&(ok, _)| ok >= probe).copied();
-            let ub_exp = oracle[..olen].iter().find(|&&(ok, _)| ok > probe).copied();
-
-            check(
-                btree.lower_bound(&probe).map(|(&k, &v)| (k, v)) == lb_exp,
-                414,
-            )?;
-
-            check(
-                btree.upper_bound(&probe).map(|(&k, &v)| (k, v)) == ub_exp,
-                415,
-            )?;
-
-            let lo = 40u32;
-            let hi = 140u32;
-            let mut rit = btree.range(lo..=hi);
-
-            for &(ok, ov) in &oracle[..olen] {
-                if (lo..=hi).contains(&ok) {
-                    check(rit.next() == Some((&ok, &ov)), 416)?;
-                }
-            }
-
-            check(rit.next().is_none(), 417)?;
-        }
+fn test_btree(args: &ProcessArgs, runner: &mut carbyne_prop::PropRunner) -> Result<(), i32> {
+    #[derive(Debug, Clone, Copy)]
+    enum BTreeOp {
+        Insert(u32, u32),
+        Remove(u32),
+        PopFirst,
+        PopLast,
+        Probe(u32),
     }
 
+    let map_bytes = if cfg!(miri) { 128 * 1024 } else { 1024 * 1024 };
+    let mut map = MemoryMap::new(map_bytes, args).map_err(|_| 400)?;
+    let cap = 160usize;
+    let max_ops = if cfg!(miri) { 40usize } else { 256usize };
+
+    runner
+        .check_ops::<BTreeOp, 256, i32, _, _>(
+            "btree_map_model",
+            64,
+            3,
+            BTreeOp::PopFirst,
+            |rng, buf| {
+                let len = rng.range_usize(max_ops) + 1;
+                for slot in buf.iter_mut().take(len) {
+                    let k = rng.range_u32(220);
+                    let v = u32::from(rng.next_u16());
+                    *slot = match rng.range_u32(7) {
+                        0..=2 => BTreeOp::Insert(k, v),
+                        3 | 4 => BTreeOp::Remove(k),
+                        5 => {
+                            if rng.next_bool() {
+                                BTreeOp::PopFirst
+                            } else {
+                                BTreeOp::PopLast
+                            }
+                        }
+                        _ => BTreeOp::Probe(rng.range_u32(230)),
+                    };
+                }
+                len
+            },
+            |ops| {
+                let mut arena = map.arena();
+                let mut btree = BTreeMap::<u32, u32>::new_in(&mut arena, cap).map_err(|_| 401)?;
+                let mut oracle = [(0u32, 0u32); 160];
+                let mut olen = 0usize;
+
+                for &op in ops {
+                    match op {
+                        BTreeOp::Insert(k, v) => {
+                            let res = oracle[..olen].binary_search_by_key(&k, |&(ok, _)| ok);
+                            match res {
+                                Ok(idx) => {
+                                    let old = oracle[idx].1;
+                                    oracle[idx].1 = v;
+                                    check(btree.insert(k, v) == Ok(Some(old)), 402)?;
+                                }
+                                Err(idx) if olen < cap => {
+                                    oracle[idx..=olen].rotate_right(1);
+                                    oracle[idx] = (k, v);
+                                    olen += 1;
+                                    check(btree.insert(k, v) == Ok(None), 403)?;
+                                }
+                                Err(_) => {
+                                    check(btree.insert(k, v) == Err(FullError((k, v))), 404)?;
+                                }
+                            }
+                        }
+                        BTreeOp::Remove(k) => {
+                            let res = oracle[..olen].binary_search_by_key(&k, |&(ok, _)| ok);
+                            match res {
+                                Ok(idx) => {
+                                    let old = oracle[idx].1;
+                                    oracle[idx..olen].rotate_left(1);
+                                    olen -= 1;
+                                    check(btree.remove(&k) == Some(old), 405)?;
+                                }
+                                Err(_) => {
+                                    check(btree.remove(&k).is_none(), 406)?;
+                                }
+                            }
+                        }
+                        BTreeOp::PopFirst => {
+                            if olen > 0 {
+                                let expected = oracle[0];
+                                oracle[0..olen].rotate_left(1);
+                                olen -= 1;
+                                check(btree.pop_first() == Some(expected), 407)?;
+                            } else {
+                                check(btree.pop_first().is_none(), 407)?;
+                            }
+                        }
+                        BTreeOp::PopLast => {
+                            if olen > 0 {
+                                let expected = oracle[olen - 1];
+                                olen -= 1;
+                                check(btree.pop_last() == Some(expected), 408)?;
+                            } else {
+                                check(btree.pop_last().is_none(), 408)?;
+                            }
+                        }
+                        BTreeOp::Probe(probe) => {
+                            let lb_exp =
+                                oracle[..olen].iter().find(|&&(ok, _)| ok >= probe).copied();
+                            let ub_exp =
+                                oracle[..olen].iter().find(|&&(ok, _)| ok > probe).copied();
+                            check(
+                                btree.lower_bound(&probe).map(|(&k, &v)| (k, v)) == lb_exp,
+                                414,
+                            )?;
+                            check(
+                                btree.upper_bound(&probe).map(|(&k, &v)| (k, v)) == ub_exp,
+                                415,
+                            )?;
+                        }
+                    }
+
+                    check(btree.len() == olen, 409)?;
+                }
+
+                // Verify full forward & reverse iteration and range queries at end of sequence.
+                let mut idx = 0usize;
+                for (&bk, &bv) in &btree {
+                    check(idx < olen && oracle[idx] == (bk, bv), 410)?;
+                    idx += 1;
+                }
+                check(idx == olen, 411)?;
+
+                let mut ridx = olen;
+                for (&bk, &bv) in btree.iter_rev() {
+                    check(ridx > 0 && oracle[ridx - 1] == (bk, bv), 412)?;
+                    ridx -= 1;
+                }
+                check(ridx == 0, 413)?;
+
+                let lo = 40u32;
+                let hi = 140u32;
+                let mut rit = btree.range(lo..=hi);
+                for &(ok, ov) in &oracle[..olen] {
+                    if (lo..=hi).contains(&ok) {
+                        check(rit.next() == Some((&ok, &ov)), 416)?;
+                    }
+                }
+                check(rit.next().is_none(), 417)
+            },
+        )
+        .map_err(|_| 418)?;
+
+    let mut arena = map.arena();
     // Drain completely and check BTreeSet + Drop accounting
     let mut bset = BTreeSet::<u32>::new_in(&mut arena, 64).map_err(|_| 420)?;
     for i in (0..64u32).rev() {
@@ -577,7 +721,7 @@ fn test_btree(args: &ProcessArgs) -> Result<(), i32> {
 // =============================================================================
 // 5. LruCache & S3FifoCache
 // =============================================================================
-fn test_caches(args: &ProcessArgs) -> Result<(), i32> {
+fn test_caches(args: &ProcessArgs, runner: &mut carbyne_prop::PropRunner) -> Result<(), i32> {
     let mut map = MemoryMap::new(512 * 1024, args).map_err(|_| 500)?;
     let mut arena = map.arena();
 
@@ -632,6 +776,107 @@ fn test_caches(args: &ProcessArgs) -> Result<(), i32> {
     check(hot_hits == 5, 522)?;
     // Re-inserting a ghost key goes straight into Main
     check(s3.remove(&0) == Some(0) && s3.len() == 19, 523)?;
+
+    // Model-based LruCache property with automatic ddmin shrinking.
+    let mut prop_map = MemoryMap::new(128 * 1024, args).map_err(|_| 530)?;
+    let max_ops = if cfg!(miri) { 32usize } else { 128usize };
+    runner
+        .check_ops::<LruOp, 128, i32, _, _>(
+            "lru_cache_model",
+            64,
+            4,
+            LruOp::PopLru,
+            |rng, buf| {
+                let len = rng.range_usize(max_ops) + 1;
+                for slot in buf.iter_mut().take(len) {
+                    let k = rng.range_u32(24);
+                    *slot = match rng.range_u32(7) {
+                        0..=2 => LruOp::Put(k, u32::from(rng.next_u16())),
+                        3 => LruOp::Get(k),
+                        4 => LruOp::Peek(k),
+                        5 => LruOp::Remove(k),
+                        _ => LruOp::PopLru,
+                    };
+                }
+                len
+            },
+            |ops| {
+                const CAP: usize = 8;
+                let mut a = prop_map.arena();
+                let mut cache =
+                    LruCache::<u32, u32>::new_in(&mut a, CAP, 0x1A0C).map_err(|_| 531)?;
+                // oracle[0] is MRU, oracle[olen - 1] is LRU.
+                let mut oracle = [(0u32, 0u32); CAP];
+                let mut olen = 0usize;
+
+                for &op in ops {
+                    match op {
+                        LruOp::Put(k, v) => {
+                            let got = cache.put(k, v);
+                            if let Some(pos) = oracle[..olen].iter().position(|&(ok, _)| ok == k) {
+                                let old = oracle[pos].1;
+                                oracle[..=pos].rotate_right(1);
+                                oracle[0] = (k, v);
+                                check(got == PutOutcome::Replaced(old), 532)?;
+                            } else if olen < CAP {
+                                oracle[..=olen].rotate_right(1);
+                                oracle[0] = (k, v);
+                                olen += 1;
+                                check(got == PutOutcome::Inserted, 533)?;
+                            } else {
+                                let (ek, ev) = oracle[CAP - 1];
+                                oracle[..CAP].rotate_right(1);
+                                oracle[0] = (k, v);
+                                check(got == PutOutcome::Evicted { key: ek, value: ev }, 534)?;
+                            }
+                        }
+                        LruOp::Get(k) => {
+                            let got = cache.get(&k).copied();
+                            if let Some(pos) = oracle[..olen].iter().position(|&(ok, _)| ok == k) {
+                                let entry = oracle[pos];
+                                oracle[..=pos].rotate_right(1);
+                                oracle[0] = entry;
+                                check(got == Some(entry.1), 535)?;
+                            } else {
+                                check(got.is_none(), 536)?;
+                            }
+                        }
+                        LruOp::Peek(k) => {
+                            let got = cache.peek(&k).copied();
+                            let exp = oracle[..olen]
+                                .iter()
+                                .find(|&&(ok, _)| ok == k)
+                                .map(|&(_, ov)| ov);
+                            check(got == exp, 537)?;
+                        }
+                        LruOp::Remove(k) => {
+                            let got = cache.remove(&k);
+                            if let Some(pos) = oracle[..olen].iter().position(|&(ok, _)| ok == k) {
+                                let old = oracle[pos].1;
+                                oracle[pos..olen].rotate_left(1);
+                                olen -= 1;
+                                check(got == Some(old), 538)?;
+                            } else {
+                                check(got.is_none(), 539)?;
+                            }
+                        }
+                        LruOp::PopLru => {
+                            let got = cache.pop_lru();
+                            if olen == 0 {
+                                check(got.is_none(), 540)?;
+                            } else {
+                                olen -= 1;
+                                check(got == Some(oracle[olen]), 541)?;
+                            }
+                        }
+                    }
+                    check(cache.len() == olen, 542)?;
+                }
+                Ok(())
+            },
+        )
+        .map_err(|_| 543)?;
+
     Ok(())
 }
 
@@ -1058,11 +1303,13 @@ fn test_collection_batch_and_slice_ops(args: &ProcessArgs) -> Result<(), i32> {
 }
 
 fn run(args: &ProcessArgs) -> Result<(), i32> {
+    let mut runner =
+        carbyne_prop::PropRunner::new(*args, "carbyne-collections", "collections_ext_suite");
     test_small_bitset_and_enum()?;
-    test_list_set_and_ordered_table(args)?;
-    test_dary_heap(args)?;
-    test_btree(args)?;
-    test_caches(args)?;
+    test_list_set_and_ordered_table(args, &mut runner)?;
+    test_dary_heap(args, &mut runner)?;
+    test_btree(args, &mut runner)?;
+    test_caches(args, &mut runner)?;
     test_interner(args)?;
     test_probabilistic(args)?;
     test_radix_and_csr(args)?;

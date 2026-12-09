@@ -1,0 +1,29 @@
+[package]
+name = "carbyne-prop"
+description = "Dev-only no_std property testing harness with seeded PRNG, replay, and shrinking"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+autotests = false
+autobenches = false
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+carbyne-sys = { workspace = true }
+
+[[test]]
+name = "prop_suite"
+harness = false
+
+[lints]
+workspace = true

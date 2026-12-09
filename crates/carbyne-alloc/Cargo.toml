@@ -20,6 +20,9 @@ bench = false
 [dependencies]
 carbyne-sys = { workspace = true }
 
+[dev-dependencies]
+carbyne-prop = { workspace = true }
+
 [[test]]
 name = "alloc_suite"
 harness = false

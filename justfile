@@ -209,6 +209,10 @@ mutants-diff base="HEAD" *args="":
         -C --target -C {{host_target}} \
         --build-timeout 30 --minimum-test-timeout 3 --timeout-multiplier 4 {{args}}
 
+# Run property test suites continuously with fresh seeds for a chosen duration (e.g. `just soak 30s` or `just soak 5m carbyne-collections`)
+soak duration="60s" *args="":
+    bash ./scripts/with-nix-env.sh default {{linker_probe}} uv run --no-project --script ./scripts/soak.py --target {{host_target}} {{duration}} {{args}}
+
 # Run Miri with strict provenance (Stacked & Tree Borrows) in parallel across workspace test suites
 miri:
     bash ./scripts/with-nix-env.sh miri cargo-miri just miri-inner

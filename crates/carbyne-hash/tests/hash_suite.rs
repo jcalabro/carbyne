@@ -37,23 +37,6 @@ fn fill_xxh_sanity_buf(buf: &mut [u8]) {
     }
 }
 
-struct XorShift(u64);
-
-impl XorShift {
-    const fn new(seed: u64) -> Self {
-        Self(seed ^ 0x9E37_79B9_7F4A_7C15)
-    }
-
-    const fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-}
-
 fn test_crc_vectors_and_combine() -> Result<(), i32> {
     // Official CRC-32C (Castagnoli / RFC 3720) vectors
     check(crc32c(b"") == 0x0000_0000, 100)?;
@@ -200,7 +183,7 @@ fn test_siphash_vectors() -> Result<(), i32> {
     Ok(())
 }
 
-fn test_xxh3_vectors_and_streaming() -> Result<(), i32> {
+fn test_xxh3_vectors_and_streaming(runner: &mut carbyne_prop::PropRunner) -> Result<(), i32> {
     const PRIME32_SEED: u64 = 2_654_435_761;
     const PRIME64_1_SEED: u64 = 0x9E37_79B1_85EB_CA8D;
     let mut buf = [0u8; 2400];
@@ -313,32 +296,32 @@ fn test_xxh3_vectors_and_streaming() -> Result<(), i32> {
     }
 
     // Randomized chunk-split streaming vs one-shot differential (covers all internal buffer paths)
-    let mut rng = XorShift::new(0xDEAD_BEEF_CAFE_BABE);
-    let trials = if cfg!(miri) { 1 } else { 400 };
     let max_fuzz_len = if cfg!(miri) { 32 } else { buf.len() };
+    let mut flip = false;
 
-    for t in 0..trials {
-        #[allow(clippy::cast_possible_truncation)]
-        let len = (rng.next_u64() as usize) % max_fuzz_len;
-        let seed = if (t & 1) == 0 { 0 } else { rng.next_u64() };
-        let slice = &buf[..len];
+    runner
+        .check("xxh3_streaming_vs_oneshot", 400, 1, |rng| {
+            let len = rng.range_usize(max_fuzz_len);
+            let seed = if flip { rng.next_u64() } else { 0 };
+            flip = !flip;
+            let slice = &buf[..len];
 
-        let mut st64 = Xxh3Hasher64::with_seed(seed);
-        let mut st128 = Xxh3Hasher128::with_seed(seed);
-        let mut pos = 0usize;
+            let mut st64 = Xxh3Hasher64::with_seed(seed);
+            let mut st128 = Xxh3Hasher128::with_seed(seed);
+            let mut pos = 0usize;
 
-        while pos < len {
-            #[allow(clippy::cast_possible_truncation)]
-            let step = ((rng.next_u64() as usize) % 300) + 1;
-            let end = (pos + step).min(len);
-            st64.update(&slice[pos..end]);
-            st128.update(&slice[pos..end]);
-            pos = end;
-        }
+            while pos < len {
+                let step = rng.range_usize(300) + 1;
+                let end = (pos + step).min(len);
+                st64.update(&slice[pos..end]);
+                st128.update(&slice[pos..end]);
+                pos = end;
+            }
 
-        check(st64.finalize() == xxh3_64_with_seed(slice, seed), 320)?;
-        check(st128.finalize() == xxh3_128_with_seed(slice, seed), 321)?;
-    }
+            check(st64.finalize() == xxh3_64_with_seed(slice, seed), 320)?;
+            check(st128.finalize() == xxh3_128_with_seed(slice, seed), 321)
+        })
+        .map_err(|_| 323)?;
 
     // BuildHasher trait check
     let bh = Xxh3BuildHasher::new(0);
@@ -559,9 +542,10 @@ fn test_adler32_xxh32_xxh64() -> Result<(), i32> {
 }
 
 fn run(args: &ProcessArgs) -> Result<(), i32> {
+    let mut runner = carbyne_prop::PropRunner::new(*args, "carbyne-hash", "hash_suite");
     test_crc_vectors_and_combine()?;
     test_siphash_vectors()?;
-    test_xxh3_vectors_and_streaming()?;
+    test_xxh3_vectors_and_streaming(&mut runner)?;
     test_adler32_xxh32_xxh64()?;
     test_consistent_hashing(args)?;
     #[cfg(not(miri))]

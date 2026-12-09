@@ -23,25 +23,13 @@ use carbyne_sys::ProcessArgs;
 
 carbyne_sys::entry!(main);
 
-struct TinyRng(u64);
-
-impl TinyRng {
-    const fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    const fn next_u256(&mut self) -> U256 {
-        U256([
-            self.next_u64(),
-            self.next_u64(),
-            self.next_u64(),
-            self.next_u64(),
-        ])
-    }
+const fn next_u256(rng: &mut carbyne_prop::PropRng) -> U256 {
+    U256([
+        rng.next_u64(),
+        rng.next_u64(),
+        rng.next_u64(),
+        rng.next_u64(),
+    ])
 }
 
 struct StackFmt {
@@ -104,7 +92,7 @@ const fn ulp_diff_f64(a: f64, b: f64) -> u64 {
 }
 
 #[allow(clippy::items_after_statements)]
-fn test_libm() -> i32 {
+fn test_libm(runner: &mut carbyne_prop::PropRunner) -> i32 {
     // 1. Exact trig reference vectors from Python 3.14 (including Payne-Hanek 1e20, 1e100, 1e300)
     const TRIG: &[(u64, u64, u64, u64)] = &[
         (
@@ -373,34 +361,35 @@ fn test_libm() -> i32 {
     }
 
     // 7. Property check: exp(ln(x)) ~= x, sqrt(x)^2 ~= x, sin^2 + cos^2 == 1
-    let mut rng = TinyRng(0x1234_5678_9abc_def0);
-    let iters = if cfg!(miri) { 16 } else { 2_000 };
-    for _ in 0..iters {
-        let u = (rng.next_u64() as f64) / (u64::MAX as f64);
-        let x = 0.001 + u * 100.0;
-        let sq = libm::sqrt(x);
-        if ulp_diff_f64(sq * sq, x) > 2 {
-            return 70;
-        }
+    if runner
+        .check("libm_identities", 2_000, 16, |rng| {
+            let u = (rng.next_u64() as f64) / (u64::MAX as f64);
+            let x = 0.001 + u * 100.0;
+            let sq = libm::sqrt(x);
+            if ulp_diff_f64(sq * sq, x) > 2 {
+                return Err(70i32);
+            }
 
-        let el = libm::exp(libm::ln(x));
-        if (el - x).abs() > x * 1e-14 {
-            return 71;
-        }
+            let el = libm::exp(libm::ln(x));
+            if (el - x).abs() > x * 1e-14 {
+                return Err(71);
+            }
 
-        let (s, c) = libm::sincos(x);
-        if (s * s + c * c - 1.0).abs() > 1e-14 {
-            return 72;
-        }
+            let (s, c) = libm::sincos(x);
+            if (s * s + c * c - 1.0).abs() > 1e-14 {
+                return Err(72);
+            }
+            Ok(())
+        })
+        .is_err()
+    {
+        return 70;
     }
 
     0
 }
 
-fn test_uint() -> bool {
-    let mut rng = TinyRng(0xdead_beef_cafe_babe);
-    let iters = if cfg!(miri) { 12 } else { 1_000 };
-
+fn test_uint(runner: &mut carbyne_prop::PropRunner) -> bool {
     // Edge cases
     if U256::MAX.checked_add(U256::ONE).is_some()
         || U256::ZERO.checked_sub(U256::ONE).is_some()
@@ -434,39 +423,47 @@ fn test_uint() -> bool {
     }
 
     // Randomized division & widening_mul invariants
-    for _ in 0..iters {
-        let a = rng.next_u256();
-        let b_shift = (rng.next_u64() % 256) as u32;
-        let b = rng.next_u256() >> b_shift;
+    if runner
+        .check("uint_div_rem_and_mul", 1_000, 12, |rng| {
+            let a = next_u256(rng);
+            let b_shift = rng.range_u32(256);
+            let b = next_u256(rng) >> b_shift;
 
-        if !b.is_zero() {
-            let Some((q, r)) = a.div_rem(b) else {
-                return false;
-            };
+            if !b.is_zero() {
+                let Some((q, r)) = a.div_rem(b) else {
+                    return Err(1i32);
+                };
 
-            if r >= b {
-                return false;
+                if r >= b {
+                    return Err(2);
+                }
+
+                let recon = q.widening_mul(b).checked_add(U512::from_u256(r));
+                if recon != Some(U512::from_u256(a)) {
+                    return Err(3);
+                }
             }
 
-            let recon = q.widening_mul(b).checked_add(U512::from_u256(r));
-            if recon != Some(U512::from_u256(a)) {
-                return false;
+            // Bytes round-trip
+            if U256::from_le_bytes(a.to_le_bytes()) != a
+                || U256::from_be_bytes(a.to_be_bytes()) != a
+            {
+                return Err(4);
             }
-        }
 
-        // Bytes round-trip
-        if U256::from_le_bytes(a.to_le_bytes()) != a || U256::from_be_bytes(a.to_be_bytes()) != a {
-            return false;
-        }
-
-        // isqrt invariant: s^2 <= a < (s+1)^2
-        let s = a.isqrt();
-        let sq = s.widening_mul(s);
-        let s1 = s.saturating_add(U256::ONE);
-        let sq1 = s1.widening_mul(s1);
-        if sq > U512::from_u256(a) || (s != U256::MAX && sq1 <= U512::from_u256(a)) {
-            return false;
-        }
+            // isqrt invariant: s^2 <= a < (s+1)^2
+            let s = a.isqrt();
+            let sq = s.widening_mul(s);
+            let s1 = s.saturating_add(U256::ONE);
+            let sq1 = s1.widening_mul(s1);
+            if sq > U512::from_u256(a) || (s != U256::MAX && sq1 <= U512::from_u256(a)) {
+                return Err(5);
+            }
+            Ok(())
+        })
+        .is_err()
+    {
+        return false;
     }
 
     // Modular exponentiation (Fermat's little theorem with 61-bit Mersenne prime 2^61 - 1)
@@ -681,8 +678,8 @@ fn test_geom_and_color() -> bool {
     true
 }
 
-fn test_algo(arena: &mut Arena<'_>) -> bool {
-    let mut rng = TinyRng(0xfeed_face_1234_5678);
+fn test_algo(arena: &mut Arena<'_>, runner: &carbyne_prop::PropRunner) -> bool {
+    let mut rng = runner.rng_for("algo_sort_and_select");
     let n = if cfg!(miri) { 48 } else { 2_048 };
 
     let Ok(buf) = arena.alloc_zeroed::<u64>(n) else {
@@ -831,8 +828,9 @@ fn main(args: ProcessArgs) -> i32 {
     };
 
     let mut arena = map.arena();
+    let mut runner = carbyne_prop::PropRunner::new(args, "carbyne-math", "math_suite");
 
-    let rc = test_libm();
+    let rc = test_libm(&mut runner);
     if rc != 0 {
         let mut msg = StackFmt::new();
         let _ = writeln!(msg, "math_suite: test_libm failed code={rc}");
@@ -840,7 +838,7 @@ fn main(args: ProcessArgs) -> i32 {
         return 10;
     }
 
-    if !test_uint() {
+    if !test_uint(&mut runner) {
         let _ = carbyne_sys::write_stderr_all(b"math_suite: test_uint failed\n");
         return 11;
     }
@@ -855,7 +853,7 @@ fn main(args: ProcessArgs) -> i32 {
         return 13;
     }
 
-    if !test_algo(&mut arena) {
+    if !test_algo(&mut arena, &runner) {
         let _ = carbyne_sys::write_stderr_all(b"math_suite: test_algo failed\n");
         return 14;
     }

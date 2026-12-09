@@ -340,54 +340,42 @@ mod linux_only {
         (BAD_TARGET, |image| image.put(0x1c0, 3)),
     ];
 
-    struct Rng(u64);
-
-    impl Rng {
-        const fn next(&mut self) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
-        }
-
-        const fn below(&mut self, bound: u64) -> u64 {
-            self.next() % bound
-        }
-
-        const fn pick(&mut self, choices: &[u64]) -> u64 {
-            choices[to_usize(self.below(choices.len() as u64))]
-        }
+    const fn pick_u64(rng: &mut carbyne_prop::PropRng, choices: &[u64]) -> u64 {
+        choices[rng.range_usize(choices.len())]
     }
 
     /// A random image: usually well formed, often with one field replaced by a boundary value.
-    fn random_image(rng: &mut Rng, at_end: bool) -> Image {
+    fn random_image(rng: &mut carbyne_prop::PropRng, at_end: bool) -> Image {
         let mut image = Image {
             bytes: [0; MAX_LEN],
-            len: 640 + to_usize(rng.below(385)),
+            len: 640 + rng.range_usize(385),
         };
         let len = image.len64();
 
-        for chunk in image.bytes.as_chunks_mut().0 {
-            *chunk = rng.next().to_le_bytes();
-        }
+        rng.fill_bytes(&mut image.bytes);
 
         // Linked at 0, at a fixed base, where it runs (bias 0), or anywhere.
         let run_at = run_address(&image, at_end).addr() as u64;
-        let (page, anywhere) = (rng.next() & !0xfff, rng.next());
-        let linked_at = rng.pick(&[0, 0, LINKED_AT, run_at, page, anywhere]);
+        let (page, anywhere) = (rng.next_u64() & !0xfff, rng.next_u64());
+        let linked_at = pick_u64(rng, &[0, 0, LINKED_AT, run_at, page, anywhere]);
 
         image.put(32, 64);
         image.put16(56, 4);
-        let load = rng.below(4);
-        let dynamic = (load + 1 + rng.below(3)) % 4;
+        let load = rng.range_u64(4);
+        let dynamic = (load + 1 + rng.range_u64(3)) % 4;
         for index in 0..4 {
-            image.put_phdr(index, rng.pick(&[PT_NOTE, PT_LOAD, 6]), 0x1000, rng.next());
+            image.put_phdr(
+                index,
+                pick_u64(rng, &[PT_NOTE, PT_LOAD, 6]),
+                0x1000,
+                rng.next_u64(),
+            );
         }
         image.put_phdr(load, PT_LOAD, 0, linked_at);
         image.put_phdr(dynamic, PT_DYNAMIC, 0, linked_at.wrapping_add(288));
 
-        let rela_count = rng.below(4);
-        let relr_count = rng.below(5);
+        let rela_count = rng.range_u64(4);
+        let relr_count = rng.range_u64(5);
         let (rela_at, relr_at, data_at) = (448, 520, 552);
 
         let mut tags = [
@@ -397,13 +385,11 @@ mod linux_only {
             (DT_RELR, linked_at.wrapping_add(relr_at)),
             (DT_RELRSZ, relr_count * 8),
             (DT_RELRENT, 8),
-            (DT_SYMTAB, rng.next()),
-            (0x6fff_fffb, rng.next()),
+            (DT_SYMTAB, rng.next_u64()),
+            (0x6fff_fffb, rng.next_u64()),
             (DT_NULL, 0),
         ];
-        for index in (1..8).rev() {
-            tags.swap(index, to_usize(rng.below(index as u64 + 1)));
-        }
+        rng.shuffle(&mut tags[..8]);
         for (at, (tag, value)) in (288..).step_by(16).zip(tags) {
             image.put(at, tag);
             image.put(at + 8, value);
@@ -411,47 +397,50 @@ mod linux_only {
 
         for index in 0..rela_count {
             let at = rela_at + index * 24;
-            image.put(at, linked_at.wrapping_add(rng.below(len - 7)));
+            image.put(at, linked_at.wrapping_add(rng.range_u64(len - 7)));
             image.put(at + 8, R_RELATIVE);
         }
 
         // Mostly an address entry then a sparse bitmap, which stays inside the image.
-        let mut word = data_at + rng.below(4) * 8;
+        let mut word = data_at + rng.range_u64(4) * 8;
         for index in 0..relr_count {
-            let entry = if index % 2 == 0 && rng.below(8) != 0 {
-                word += rng.below(8) * 16;
+            let entry = if index % 2 == 0 && rng.range_u64(8) != 0 {
+                word += rng.range_u64(8) * 16;
                 linked_at.wrapping_add(word)
             } else {
-                (rng.next() & rng.next() & rng.next() & 0xfff) | 1
+                (rng.next_u64() & rng.next_u64() & rng.next_u64() & 0xfff) | 1
             };
             image.put(relr_at + index * 8, entry);
         }
 
-        if rng.below(2) == 0 {
-            let anything = rng.next();
-            let value = rng.pick(&[
-                0,
-                1,
-                PT_INTERP,
-                8,
-                16,
-                24,
-                DT_REL,
-                DT_JMPREL,
-                len,
-                len - 7,
-                len - 8,
-                linked_at,
-                linked_at.wrapping_sub(1),
-                linked_at.wrapping_sub(8),
-                linked_at.wrapping_add(len),
-                linked_at.wrapping_add(len - 7),
-                linked_at.wrapping_add(len - 8),
-                linked_at.wrapping_add(len - 16),
-                u64::MAX,
-                anything,
-            ]);
-            image.put(rng.below(data_at / 8) * 8, value);
+        if rng.next_bool() {
+            let anything = rng.next_u64();
+            let value = pick_u64(
+                rng,
+                &[
+                    0,
+                    1,
+                    PT_INTERP,
+                    8,
+                    16,
+                    24,
+                    DT_REL,
+                    DT_JMPREL,
+                    len,
+                    len - 7,
+                    len - 8,
+                    linked_at,
+                    linked_at.wrapping_sub(1),
+                    linked_at.wrapping_sub(8),
+                    linked_at.wrapping_add(len),
+                    linked_at.wrapping_add(len - 7),
+                    linked_at.wrapping_add(len - 8),
+                    linked_at.wrapping_add(len - 16),
+                    u64::MAX,
+                    anything,
+                ],
+            );
+            image.put(rng.range_u64(data_at / 8) * 8, value);
         }
 
         image
@@ -465,7 +454,7 @@ mod linux_only {
         if cond { Ok(()) } else { Err(status) }
     }
 
-    fn run() -> Result<(), i32> {
+    fn run(args: ProcessArgs) -> Result<(), i32> {
         for page in [0, 2 * PAGE] {
             let guard = NonNull::new((&raw mut ARENA).cast::<u8>().wrapping_add(page)).ok_or(40)?;
             // SAFETY: `guard..guard + PAGE` is a page-aligned part of `ARENA` that nothing reads.
@@ -484,39 +473,34 @@ mod linux_only {
         }
 
         // The random images must reach every outcome, and mostly the relocating ones.
-        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut runner = carbyne_prop::PropRunner::new(args, "carbyne-sys", "relocation_model");
         let mut outcomes = [0u32; 6];
         let mut relocated = 0u32;
-        for iteration in 0..20_000u32 {
-            let at_end = iteration % 2 == 1;
-            let image = random_image(&mut rng, at_end);
-            let Ok((status, after)) = relocate(&image, at_end) else {
-                return Err(report(iteration));
-            };
+        let mut flip = false;
+        runner
+            .check("random_elf_relocation", 20_000, 200, |rng| {
+                let at_end = flip;
+                flip = !flip;
+                let image = random_image(rng, at_end);
+                let (status, after) = relocate(&image, at_end)?;
+                outcomes[status] += 1;
+                relocated += u32::from(status == 0 && after.bytes != image.bytes);
+                Ok::<(), i32>(())
+            })
+            .map_err(|_| 47)?;
 
-            outcomes[status] += 1;
-            relocated += u32::from(status == 0 && after.bytes != image.bytes);
+        if runner.config().single_case.is_none()
+            && runner.config().cases_override.is_none()
+            && runner.config().filter.is_none()
+        {
+            check(relocated >= 5_000, 45)?;
+            check(outcomes.iter().all(|&count| count >= 100), 46)?;
         }
-
-        check(relocated >= 5_000, 45)?;
-        check(outcomes.iter().all(|&count| count >= 100), 46)
+        Ok(())
     }
 
-    /// Names the failing random image on stderr.
-    fn report(iteration: u32) -> i32 {
-        let mut line = *b"relocation_model: image 00000000 differs from the model\n";
-        let mut digits = iteration;
-        for slot in line[24..32].iter_mut().rev() {
-            *slot = b"0123456789"[(digits % 10) as usize];
-            digits /= 10;
-        }
-
-        let _ = carbyne_sys::write_stderr_all(&line);
-        47
-    }
-
-    fn main(_args: ProcessArgs) -> i32 {
-        match run() {
+    fn main(args: ProcessArgs) -> i32 {
+        match run(args) {
             Ok(()) => {
                 let _ = carbyne_sys::write_stdout_all(b"relocation_model ok\n");
                 0

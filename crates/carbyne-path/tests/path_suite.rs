@@ -361,10 +361,92 @@ fn test_cap_flags() -> Result<(), i32> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PathOp {
+    Push(u8),
+    Pop,
+    Clear,
+}
+
+fn test_path_buf_properties(args: &ProcessArgs) -> Result<(), i32> {
+    const SEGMENTS: [&str; 8] = ["a", "bb", "dir", "sub", "file.txt", "x.tar.gz", "0", "z"];
+    let mut runner = carbyne_prop::PropRunner::new(*args, "carbyne-path", "path_suite");
+    let max_ops = if cfg!(miri) { 16usize } else { 48usize };
+
+    runner
+        .check_ops::<PathOp, 48, i32, _, _>(
+            "path_buf_push_pop_model",
+            64,
+            4,
+            PathOp::Pop,
+            |rng, buf| {
+                let len = rng.range_usize(max_ops) + 1;
+                for slot in buf.iter_mut().take(len) {
+                    *slot = match rng.range_u32(6) {
+                        0..=3 => PathOp::Push(rng.next_u8() & 7),
+                        4 => PathOp::Pop,
+                        _ => PathOp::Clear,
+                    };
+                }
+                len
+            },
+            |ops| {
+                let mut raw = [const { MaybeUninit::<u8>::uninit() }; 512];
+                let mut pb = PathBuf::from_uninit_slice(&mut raw).map_err(|_| 150)?;
+                pb.set_bytes(b"/").map_err(|_| 151)?;
+                let mut stack: [u8; 48] = [0; 48];
+                let mut depth = 0usize;
+
+                for &op in ops {
+                    match op {
+                        PathOp::Push(seg_idx) => {
+                            let seg = SEGMENTS[usize::from(seg_idx)];
+                            pb.push_bytes(seg.as_bytes()).map_err(|_| 152)?;
+                            stack[depth] = seg_idx;
+                            depth += 1;
+                        }
+                        PathOp::Pop => {
+                            let popped = pb.pop();
+                            if depth > 0 {
+                                check(popped, 153)?;
+                                depth -= 1;
+                            } else {
+                                check(!popped, 154)?;
+                            }
+                        }
+                        PathOp::Clear => {
+                            pb.clear();
+                            pb.set_bytes(b"/").map_err(|_| 155)?;
+                            depth = 0;
+                        }
+                    }
+
+                    let slice = pb.as_path_slice();
+                    check(slice.is_absolute(), 156)?;
+                    let cstr = pb.as_cstr();
+                    check(cstr.to_bytes() == slice.as_bytes(), 157)?;
+                    if depth == 0 {
+                        check(slice.as_bytes() == b"/", 158)?;
+                        check(slice.file_name().is_none(), 159)?;
+                    } else {
+                        let expected_name = SEGMENTS[usize::from(stack[depth - 1])].as_bytes();
+                        check(
+                            slice.file_name().map(PathSlice::as_bytes) == Some(expected_name),
+                            160,
+                        )?;
+                    }
+                }
+                Ok(())
+            },
+        )
+        .map_err(|_| 161)
+}
+
 fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_path_slice()?;
     test_path_buf(args)?;
     test_cap_flags()?;
+    test_path_buf_properties(args)?;
     Ok(())
 }
 

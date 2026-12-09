@@ -88,32 +88,6 @@ const fn check(cond: bool, code: i32) -> Result<(), i32> {
     if cond { Ok(()) } else { Err(code) }
 }
 
-struct XorRng(u64);
-
-impl XorRng {
-    const fn new(seed: u64) -> Self {
-        Self(seed ^ 0x9e37_79b9_7f4a_7c15)
-    }
-
-    const fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
-
-    #[allow(clippy::cast_possible_truncation)]
-    const fn next_usize(&mut self, bound: usize) -> usize {
-        if bound == 0 {
-            return 0;
-        }
-
-        (self.next_u64() as usize) % bound
-    }
-}
-
 struct DropCounter<'a>(&'a Cell<usize>);
 
 impl Drop for DropCounter<'_> {
@@ -687,7 +661,10 @@ fn test_qos_anti_starvation(map: &mut MemoryMap) -> Result<(), i32> {
 // ============================================================================
 
 #[allow(clippy::cast_possible_truncation)]
-fn test_sync_primitives_and_fuzz(map: &mut MemoryMap) -> Result<(), i32> {
+fn test_sync_primitives_and_fuzz(
+    map: &mut MemoryMap,
+    runner: &carbyne_prop::PropRunner,
+) -> Result<(), i32> {
     const TOTAL_PERMITS: u32 = 16;
     const SLOTS: usize = 32;
     let drained = Cell::new(false);
@@ -815,7 +792,7 @@ fn test_sync_primitives_and_fuzz(map: &mut MemoryMap) -> Result<(), i32> {
     let fuzz_sem = arena.carve_semaphore(TOTAL_PERMITS, 64).map_err(|_| 130)?;
     let mut waiters: [Option<SemaphoreAcquire<'_>>; SLOTS] = [const { None }; SLOTS];
     let mut permits: [Option<SemaphorePermit<'_>>; SLOTS] = [const { None }; SLOTS];
-    let mut rng = XorRng::new(0x5E40_F022_2026_0502);
+    let mut rng = runner.rng_for("semaphore_permit_conservation");
     let mut now_ns = 100_000_000u64;
 
     let noop_waker = core::task::Waker::noop();
@@ -830,15 +807,15 @@ fn test_sync_primitives_and_fuzz(map: &mut MemoryMap) -> Result<(), i32> {
     };
 
     for step in 0..fuzz_ops {
-        let idx = rng.next_usize(SLOTS);
-        match rng.next_usize(6) {
+        let idx = rng.range_usize(SLOTS);
+        match rng.range_usize(6) {
             0 | 1 => {
                 // Start or poll a `SemaphoreAcquire` with 1..=4 permits and optional deadline.
                 if waiters[idx].is_none() {
-                    let count = (rng.next_usize(4) as u32) + 1;
-                    let dl = if rng.next_usize(3) == 0 {
+                    let count = (rng.range_usize(4) as u32) + 1;
+                    let dl = if rng.range_usize(3) == 0 {
                         Some(Deadline::at(Instant::from_nanos(
-                            now_ns + ((rng.next_usize(8) as u64 + 1) * 20_000),
+                            now_ns + ((rng.range_usize(8) as u64 + 1) * 20_000),
                         )))
                     } else {
                         None
@@ -877,7 +854,7 @@ fn test_sync_primitives_and_fuzz(map: &mut MemoryMap) -> Result<(), i32> {
             4 => {
                 // Non-blocking `try_acquire`.
                 if permits[idx].is_none() {
-                    let count = (rng.next_usize(3) as u32) + 1;
+                    let count = (rng.range_usize(3) as u32) + 1;
                     permits[idx] = fuzz_sem.try_acquire(count);
                 }
             }
@@ -1643,6 +1620,8 @@ fn run_all(args: ProcessArgs) -> Result<(), i32> {
         exclude_core_dump: true,
     };
 
+    let runner = carbyne_prop::PropRunner::new(args, "carbyne-runtime", "rt_executor_suite");
+
     #[cfg(miri)]
     {
         let mut part: u8 = 0;
@@ -1681,7 +1660,8 @@ fn run_all(args: ProcessArgs) -> Result<(), i32> {
         }
 
         if part == 0 || part == 4 {
-            run_fresh(256 * 1024, test_sync_primitives_and_fuzz)?;
+            let mut m = MemoryMap::with_config(256 * 1024, cfg).map_err(|_| 1)?;
+            test_sync_primitives_and_fuzz(&mut m, &runner)?;
         }
 
         if part == 0 || part == 5 {
@@ -1709,7 +1689,7 @@ fn run_all(args: ProcessArgs) -> Result<(), i32> {
             test_slabs_pinning_and_pool(map)?;
             test_scopes_combinators_and_dma_deadlines(map)?;
             test_qos_anti_starvation(map)?;
-            test_sync_primitives_and_fuzz(map)?;
+            test_sync_primitives_and_fuzz(map, &runner)?;
             test_wakers_debug_root_and_hard_crash(map)?;
             test_nursery_and_stationary_fifo_invariants(map)?;
             test_adversarial_sp1_gauntlet(map)?;

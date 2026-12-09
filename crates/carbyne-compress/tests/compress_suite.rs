@@ -27,19 +27,7 @@ use carbyne_sys::ProcessArgs;
 
 carbyne_sys::entry!(main);
 
-struct TinyRng(u64);
-
-impl TinyRng {
-    const fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-}
-
-fn test_lz4(arena: &mut Arena<'_>) -> i32 {
+fn test_lz4(arena: &mut Arena<'_>, runner: &mut carbyne_prop::PropRunner) -> i32 {
     let sc_bytes = if cfg!(miri) { 128 * 1024 } else { 512 * 1024 };
     let buf_bytes = if cfg!(miri) { 8 * 1024 } else { 256 * 1024 };
     let Ok(mut scratch) = arena.carve_scratch(sc_bytes, Align::CACHE_LINE) else {
@@ -56,15 +44,11 @@ fn test_lz4(arena: &mut Arena<'_>) -> i32 {
 
     // 1. Block round-trip on empty, tiny, RLE, repetitive text, and pseudo-random incompressible data
     let rle_full = [b'A'; 4096];
-    let mut rng = TinyRng(0x42);
+    let mut rng = runner.rng_for("lz4_incompressible_sample");
     let mut rand_full = [0u8; 4096];
 
-    for b in rand_full
-        .iter_mut()
-        .take(if cfg!(miri) { 128 } else { 4096 })
-    {
-        *b = rng.next_u64() as u8;
-    }
+    let rand_len = if cfg!(miri) { 128 } else { 4096 };
+    rng.fill_bytes(&mut rand_full[..rand_len]);
 
     let rle: &[u8] = if cfg!(miri) {
         &rle_full[..128]
@@ -176,10 +160,75 @@ fn test_lz4(arena: &mut Arena<'_>) -> i32 {
         let _ = decompress_block(&rand_data[..len], &mut dec, 4096);
     }
 
+    // 5. Randomized LZ4 block + frame round-trip property
+    let mut payload = [0u8; 2048];
+    let max_len = if cfg!(miri) { 128usize } else { 2048usize };
+    if runner
+        .check("lz4_roundtrip_prop", 48, 3, |rng| {
+            let len = rng.range_usize(max_len);
+            fill_compress_payload(rng, &mut payload[..len]);
+            let src = &payload[..len];
+
+            {
+                let mut sc = scratch.scope();
+                let mut comp = ByteBuf::from_uninit_slice(comp_mem);
+                let _ = compress_block_in(src, &mut comp, &mut sc).map_err(|_| 80i32)?;
+                let mut dec = ByteBuf::from_uninit_slice(out_mem);
+                let n = decompress_block(comp.as_bytes(), &mut dec, len + 64).map_err(|_| 81)?;
+                if n != len || dec.as_bytes() != src {
+                    return Err(82);
+                }
+            }
+            {
+                let mut sc = scratch.scope();
+                let mut comp = ByteBuf::from_uninit_slice(comp_mem);
+                let _ = compress_frame_in(src, &mut comp, opts, &mut sc).map_err(|_| 83)?;
+                let mut dec = ByteBuf::from_uninit_slice(out_mem);
+                let n = decompress_frame(comp.as_bytes(), &mut dec, len + 64).map_err(|_| 84)?;
+                if n != len || dec.as_bytes() != src {
+                    return Err(85);
+                }
+            }
+
+            Ok(())
+        })
+        .is_err()
+    {
+        return 98;
+    }
+
     0
 }
 
-fn test_deflate(arena: &mut Arena<'_>) -> i32 {
+fn fill_compress_payload(rng: &mut carbyne_prop::PropRng, dst: &mut [u8]) {
+    let len = dst.len();
+    match rng.range_u32(4) {
+        0 => rng.fill_bytes(dst),
+        1 => dst.fill(rng.next_u8()),
+        2 => {
+            let pat_len = rng.range_usize(16) + 1;
+            let mut pat = [0u8; 16];
+            rng.fill_bytes(&mut pat[..pat_len]);
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = pat[i % pat_len];
+            }
+        }
+        _ => {
+            let mut pos = 0usize;
+            while pos < len {
+                let run = (rng.range_usize(32) + 1).min(len - pos);
+                if rng.next_bool() {
+                    dst[pos..pos + run].fill(rng.next_u8());
+                } else {
+                    rng.fill_bytes(&mut dst[pos..pos + run]);
+                }
+                pos += run;
+            }
+        }
+    }
+}
+
+fn test_deflate(arena: &mut Arena<'_>, runner: &mut carbyne_prop::PropRunner) -> i32 {
     let sc_bytes = if cfg!(miri) { 320 * 1024 } else { 512 * 1024 };
     let buf_bytes = if cfg!(miri) { 8 * 1024 } else { 256 * 1024 };
     let Ok(mut scratch) = arena.carve_scratch(sc_bytes, Align::CACHE_LINE) else {
@@ -305,6 +354,53 @@ fn test_deflate(arena: &mut Arena<'_>) -> i32 {
         {
             return 91;
         }
+    }
+
+    // 5. Randomized Deflate / Zlib / Gzip round-trip property
+    let mut payload = [0u8; 2048];
+    let max_len = if cfg!(miri) { 128usize } else { 2048usize };
+    if runner
+        .check("deflate_zlib_gzip_roundtrip_prop", 48, 2, |rng| {
+            let len = rng.range_usize(max_len);
+            fill_compress_payload(rng, &mut payload[..len]);
+            let src = &payload[..len];
+
+            {
+                let mut sc = scratch.scope();
+                let mut comp = ByteBuf::from_uninit_slice(comp_mem);
+                let _ =
+                    deflate_compress_in(src, &mut comp, Level::Fast, &mut sc).map_err(|_| 86i32)?;
+                let mut dec = ByteBuf::from_uninit_slice(out_mem);
+                let n = inflate(comp.as_bytes(), &mut dec, len + 64).map_err(|_| 87)?;
+                if n != len || dec.as_bytes() != src {
+                    return Err(88);
+                }
+            }
+            {
+                let mut sc = scratch.scope();
+                let mut comp = ByteBuf::from_uninit_slice(comp_mem);
+                let _ = zlib_compress_in(src, &mut comp, Level::Fast, &mut sc).map_err(|_| 89)?;
+                let mut dec = ByteBuf::from_uninit_slice(out_mem);
+                let n = zlib_decompress(comp.as_bytes(), &mut dec, len + 64).map_err(|_| 90)?;
+                if n != len || dec.as_bytes() != src {
+                    return Err(91);
+                }
+            }
+            {
+                let mut sc = scratch.scope();
+                let mut comp = ByteBuf::from_uninit_slice(comp_mem);
+                let _ = gzip_compress_in(src, &mut comp, Level::Fast, &mut sc).map_err(|_| 92)?;
+                let mut dec = ByteBuf::from_uninit_slice(out_mem);
+                let n = gzip_decompress(comp.as_bytes(), &mut dec, len + 64).map_err(|_| 93)?;
+                if n != len || dec.as_bytes() != src {
+                    return Err(94);
+                }
+            }
+            Ok(())
+        })
+        .is_err()
+    {
+        return 95;
     }
 
     0
@@ -634,14 +730,16 @@ fn main(args: ProcessArgs) -> i32 {
         }
     }
 
+    let mut runner = carbyne_prop::PropRunner::new(args, "carbyne-compress", "compress_suite");
+
     if miri_part == 0 || miri_part == 1 {
-        let rc1 = test_lz4(&mut arena);
+        let rc1 = test_lz4(&mut arena, &mut runner);
         if rc1 != 0 {
             let _ = carbyne_sys::write_stderr_all(b"compress_suite: lz4 failed\n");
             return rc1;
         }
 
-        let rc2 = test_deflate(&mut arena);
+        let rc2 = test_deflate(&mut arena, &mut runner);
         if rc2 != 0 {
             let _ = carbyne_sys::write_stderr_all(b"compress_suite: deflate failed\n");
             return 100 + rc2;

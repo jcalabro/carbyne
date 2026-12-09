@@ -14,8 +14,7 @@ use carbyne_net::{
     TxtIter, Uri, UriError, decode_dns_tcp_frame, encode_dns_message, encode_dns_query,
     encode_dns_tcp_frame, lookup_hosts,
 };
-use carbyne_rand::{Rng, Seed};
-use carbyne_sys::invariant;
+use carbyne_prop::PropRunner;
 
 fn check(cond: bool, code: i32) {
     if !cond {
@@ -36,108 +35,174 @@ fn map_test_mem(size: usize, page_size: usize) -> MemoryMap {
     m
 }
 
-fn test_lpm_ipv4_differential_oracle(page_size: usize) {
+#[derive(Debug, Clone, Copy)]
+enum LpmV4Op {
+    Insert(Ipv4Net, u32),
+    Remove(usize),
+    Lookup(Ipv4Addr),
+    LookupNear(usize, u32),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LpmV6Op {
+    Insert(Ipv6Net, u16),
+    Remove(usize),
+    Lookup(Ipv6Addr),
+    LookupNear(usize, u128),
+}
+
+fn test_lpm_ipv4_differential_oracle(page_size: usize, runner: &mut PropRunner) {
     let mut map = map_test_mem(128 * 1024, page_size);
-    let mut arena = map.arena();
-    let mut trie = arena.carve_ipv4_trie::<u32>(512).unwrap();
-
-    let mut oracle: [(Ipv4Net, u32); 128] =
-        [(Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0).unwrap(), 0); 128];
-    let mut rng = Rng::from_seed(Seed::from_u64(0x1010_2020_3030_4040));
-    let ops: u32 = if cfg!(miri) { 300 } else { 10_000 };
-
+    let max_ops = if cfg!(miri) { 32usize } else { 160usize };
     let default_net = Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0).unwrap();
-    check(trie.insert(default_net, 1).unwrap().is_none(), 10);
-    oracle[0] = (default_net, 1);
-    let mut oracle_len = 1usize;
 
-    for step in 0..ops {
-        let action = rng.range_u64(10).unwrap_or(0);
-        let raw_ip = rng.next_u32();
-        let plen = if rng.range_u64(8).unwrap_or(0) == 0 {
-            match rng.range_u64(4).unwrap_or(0) {
-                0 => 0,
-                1 => 8,
-                2 => 24,
-                _ => 32,
+    let res = runner.check_ops::<LpmV4Op, 160, i32, _, _>(
+        "lpm_ipv4_model",
+        64,
+        4,
+        LpmV4Op::Lookup(Ipv4Addr::UNSPECIFIED),
+        |rng, buf| {
+            let len = rng.range_usize(max_ops) + 1;
+            for (step, slot) in buf.iter_mut().take(len).enumerate() {
+                let raw_ip = rng.next_u32();
+                let plen = if rng.range_u32(8) == 0 {
+                    match rng.range_u32(4) {
+                        0 => 0,
+                        1 => 8,
+                        2 => 24,
+                        _ => 32,
+                    }
+                } else {
+                    rng.range_u32(33) as u8
+                };
+                let net = Ipv4Net::new(Ipv4Addr::from_bits(raw_ip), plen)
+                    .unwrap()
+                    .trunc();
+                *slot = match rng.range_u32(10) {
+                    0..=3 => {
+                        let val = (step as u32).wrapping_mul(2_654_435_761) ^ 0xA5A5;
+                        LpmV4Op::Insert(net, val)
+                    }
+                    4..=5 => LpmV4Op::Remove(rng.range_usize(128)),
+                    6..=7 => LpmV4Op::LookupNear(rng.range_usize(128), raw_ip),
+                    _ => LpmV4Op::Lookup(Ipv4Addr::from_bits(raw_ip)),
+                };
             }
-        } else {
-            (rng.range_u64(33).unwrap_or(0)) as u8
-        };
-
-        let net = Ipv4Net::new(Ipv4Addr::from_bits(raw_ip), plen)
-            .unwrap()
-            .trunc();
-
-        if action < 4 && oracle_len < 120 {
-            let val = step.wrapping_mul(2_654_435_761) ^ 0xA5A5;
-            let got = trie.insert(net, val).unwrap();
-            let mut prev = None;
-
-            for entry in oracle.iter_mut().take(oracle_len) {
-                if entry.0 == net {
-                    prev = Some(entry.1);
-                    entry.1 = val;
-                    break;
-                }
+            len
+        },
+        |ops| {
+            let mut arena = map.arena();
+            let mut trie = arena.carve_ipv4_trie::<u32>(512).unwrap();
+            let mut oracle: [(Ipv4Net, u32); 128] = [(default_net, 0); 128];
+            if trie.insert(default_net, 1).unwrap().is_some() {
+                return Err(10);
             }
+            oracle[0] = (default_net, 1);
+            let mut oracle_len = 1usize;
 
-            if prev.is_none() {
-                oracle[oracle_len] = (net, val);
-                oracle_len += 1;
-            }
-
-            check(got == prev, 11);
-        } else if action < 6 && oracle_len > 0 {
-            let pick = (rng.range_u64(oracle_len as u64).unwrap_or(0)) as usize;
-            let victim = oracle[pick].0;
-            let expected = oracle[pick].1;
-            let got = trie.remove(victim);
-            check(got == Some(expected), 12);
-            oracle[pick] = oracle[oracle_len - 1];
-            oracle_len -= 1;
-        } else {
-            let probe = if oracle_len > 0 && rng.range_u64(2).unwrap_or(0) == 0 {
-                let pick = (rng.range_u64(oracle_len as u64).unwrap_or(0)) as usize;
-                let base = oracle[pick].0.addr().to_bits();
-                let jitter = rng.next_u32() & !oracle[pick].0.netmask_bits();
-                Ipv4Addr::from_bits(base | jitter)
-            } else {
-                Ipv4Addr::from_bits(raw_ip)
-            };
-
-            let mut best: Option<(Ipv4Net, u32)> = None;
-            for &(o_net, o_val) in oracle.iter().take(oracle_len) {
-                if o_net.contains(probe) {
-                    let better = match best {
-                        None => true,
-                        Some((b_net, _)) => o_net.prefix_len() > b_net.prefix_len(),
-                    };
-
-                    if better {
-                        best = Some((o_net, o_val));
+            for &op in ops {
+                match op {
+                    LpmV4Op::Insert(net, val) => {
+                        if oracle_len < 120 {
+                            let got = trie.insert(net, val).unwrap();
+                            let mut prev = None;
+                            for entry in oracle.iter_mut().take(oracle_len) {
+                                if entry.0 == net {
+                                    prev = Some(entry.1);
+                                    entry.1 = val;
+                                    break;
+                                }
+                            }
+                            if prev.is_none() {
+                                oracle[oracle_len] = (net, val);
+                                oracle_len += 1;
+                            }
+                            if got != prev {
+                                return Err(11);
+                            }
+                        }
+                    }
+                    LpmV4Op::Remove(pick_raw) => {
+                        if oracle_len > 0 {
+                            let pick = pick_raw % oracle_len;
+                            let victim = oracle[pick].0;
+                            let expected = oracle[pick].1;
+                            if trie.remove(victim) != Some(expected) {
+                                return Err(12);
+                            }
+                            oracle[pick] = oracle[oracle_len - 1];
+                            oracle_len -= 1;
+                        }
+                    }
+                    LpmV4Op::Lookup(probe) => {
+                        let mut best: Option<(Ipv4Net, u32)> = None;
+                        for &(o_net, o_val) in oracle.iter().take(oracle_len) {
+                            if o_net.contains(probe)
+                                && best.is_none_or(|(b_net, _)| {
+                                    o_net.prefix_len() > b_net.prefix_len()
+                                })
+                            {
+                                best = Some((o_net, o_val));
+                            }
+                        }
+                        let got = trie.longest_match(probe).map(|(n, &v)| (n, v));
+                        if got != best {
+                            return Err(13);
+                        }
+                    }
+                    LpmV4Op::LookupNear(pick_raw, raw_ip) => {
+                        let probe = if oracle_len > 0 {
+                            let pick = pick_raw % oracle_len;
+                            let base = oracle[pick].0.addr().to_bits();
+                            let jitter = raw_ip & !oracle[pick].0.netmask_bits();
+                            Ipv4Addr::from_bits(base | jitter)
+                        } else {
+                            Ipv4Addr::from_bits(raw_ip)
+                        };
+                        let mut best: Option<(Ipv4Net, u32)> = None;
+                        for &(o_net, o_val) in oracle.iter().take(oracle_len) {
+                            if o_net.contains(probe)
+                                && best.is_none_or(|(b_net, _)| {
+                                    o_net.prefix_len() > b_net.prefix_len()
+                                })
+                            {
+                                best = Some((o_net, o_val));
+                            }
+                        }
+                        let got = trie.longest_match(probe).map(|(n, &v)| (n, v));
+                        if got != best {
+                            return Err(13);
+                        }
                     }
                 }
+                if trie.len() != oracle_len {
+                    return Err(14);
+                }
+                if trie.active_nodes() > oracle_len.saturating_mul(2) {
+                    return Err(15);
+                }
             }
 
-            let got = trie.longest_match(probe).map(|(n, &v)| (n, v));
-            check(got == best, 13);
-        }
-
-        check(trie.len() == oracle_len, 14);
-        check(trie.active_nodes() <= oracle_len.saturating_mul(2), 15);
-    }
-
-    while oracle_len > 0 {
-        oracle_len -= 1;
-        let (net, val) = oracle[oracle_len];
-        check(trie.remove(net) == Some(val), 16);
-    }
-
-    check(trie.is_empty(), 17);
-    check(trie.active_nodes() == 0, 18);
+            while oracle_len > 0 {
+                oracle_len -= 1;
+                let (net, val) = oracle[oracle_len];
+                if trie.remove(net) != Some(val) {
+                    return Err(16);
+                }
+            }
+            if !trie.is_empty() {
+                return Err(17);
+            }
+            if trie.active_nodes() != 0 {
+                return Err(18);
+            }
+            Ok(())
+        },
+    );
+    check(res.is_ok(), 18);
 
     // Atomic CapError test.
+    let mut arena = map.arena();
     let mut tiny = arena.carve_ipv4_trie::<u32>(2).unwrap();
     let n1 = Ipv4Net::parse_str("10.0.0.0/24").unwrap();
     let n2 = Ipv4Net::parse_str("192.168.1.0/24").unwrap();
@@ -148,84 +213,139 @@ fn test_lpm_ipv4_differential_oracle(page_size: usize) {
     check(tiny.get_exact(n1) == Some(&100), 23);
 }
 
-fn test_lpm_ipv6_and_dual_stack(page_size: usize) {
+fn test_lpm_ipv6_and_dual_stack(page_size: usize, runner: &mut PropRunner) {
     let mut map = map_test_mem(128 * 1024, page_size);
-    let mut arena = map.arena();
-    let mut trie = arena.carve_ip_trie::<u16>(64, 256).unwrap();
+    let max_ops = if cfg!(miri) { 24usize } else { 128usize };
+    let default_v6 = Ipv6Net::new(Ipv6Addr::UNSPECIFIED, 0).unwrap();
 
-    let mut oracle: [(Ipv6Net, u16); 64] =
-        [(Ipv6Net::new(Ipv6Addr::UNSPECIFIED, 0).unwrap(), 0); 64];
-    let mut oracle_len = 0usize;
-    let mut rng = Rng::from_seed(Seed::from_u64(0x6666_7777_8888_9999));
-    let ops: u32 = if cfg!(miri) { 150 } else { 4_000 };
-
-    for step in 0..ops {
-        let action = rng.range_u64(10).unwrap_or(0);
-        let hi = u128::from(rng.next_u64());
-        let lo = u128::from(rng.next_u64());
-        let bits = (hi << 64) | lo;
-        let plen = (rng.range_u64(129).unwrap_or(0)) as u8;
-        let net = Ipv6Net::new(Ipv6Addr::from_bits(bits), plen)
-            .unwrap()
-            .trunc();
-
-        if action < 4 && oracle_len < 60 {
-            let val = (step as u16) ^ 0x1337;
-            let got = trie.insert(IpNet::V6(net), val).unwrap();
-            let mut prev = None;
-
-            for entry in oracle.iter_mut().take(oracle_len) {
-                if entry.0 == net {
-                    prev = Some(entry.1);
-                    entry.1 = val;
-                    break;
-                }
+    let res = runner.check_ops::<LpmV6Op, 128, i32, _, _>(
+        "lpm_ipv6_model",
+        48,
+        3,
+        LpmV6Op::Lookup(Ipv6Addr::UNSPECIFIED),
+        |rng, buf| {
+            let len = rng.range_usize(max_ops) + 1;
+            for (step, slot) in buf.iter_mut().take(len).enumerate() {
+                let hi = u128::from(rng.next_u64());
+                let lo = u128::from(rng.next_u64());
+                let bits = (hi << 64) | lo;
+                let plen = rng.range_u32(129) as u8;
+                let net = Ipv6Net::new(Ipv6Addr::from_bits(bits), plen)
+                    .unwrap()
+                    .trunc();
+                *slot = match rng.range_u32(10) {
+                    0..=3 => LpmV6Op::Insert(net, (step as u16) ^ 0x1337),
+                    4..=5 => LpmV6Op::Remove(rng.range_usize(64)),
+                    6..=7 => LpmV6Op::LookupNear(rng.range_usize(64), bits),
+                    _ => LpmV6Op::Lookup(Ipv6Addr::from_bits(bits)),
+                };
             }
+            len
+        },
+        |ops| {
+            let mut arena = map.arena();
+            let mut trie = arena.carve_ip_trie::<u16>(64, 256).unwrap();
+            let mut oracle: [(Ipv6Net, u16); 64] = [(default_v6, 0); 64];
+            let mut oracle_len = 0usize;
 
-            if prev.is_none() {
-                oracle[oracle_len] = (net, val);
-                oracle_len += 1;
-            }
-
-            check(got == prev, 30);
-        } else if action < 6 && oracle_len > 0 {
-            let pick = (rng.range_u64(oracle_len as u64).unwrap_or(0)) as usize;
-            let victim = oracle[pick].0;
-            let expected = oracle[pick].1;
-            check(trie.remove(IpNet::V6(victim)) == Some(expected), 31);
-            oracle[pick] = oracle[oracle_len - 1];
-            oracle_len -= 1;
-        } else {
-            let probe = if oracle_len > 0 && rng.range_u64(2).unwrap_or(0) == 0 {
-                let pick = (rng.range_u64(oracle_len as u64).unwrap_or(0)) as usize;
-                let base = oracle[pick].0.addr().to_bits();
-                let jitter = bits & !oracle[pick].0.netmask_bits();
-                Ipv6Addr::from_bits(base | jitter)
-            } else {
-                Ipv6Addr::from_bits(bits)
-            };
-
-            let mut best: Option<(IpNet, u16)> = None;
-            for &(o_net, o_val) in oracle.iter().take(oracle_len) {
-                if o_net.contains(probe) {
-                    let better = match best {
-                        Some((IpNet::V6(b_net), _)) => o_net.prefix_len() > b_net.prefix_len(),
-                        None | Some((IpNet::V4(_), _)) => true,
-                    };
-
-                    if better {
-                        best = Some((IpNet::V6(o_net), o_val));
+            for &op in ops {
+                match op {
+                    LpmV6Op::Insert(net, val) => {
+                        if oracle_len < 60 {
+                            let got = trie.insert(IpNet::V6(net), val).unwrap();
+                            let mut prev = None;
+                            for entry in oracle.iter_mut().take(oracle_len) {
+                                if entry.0 == net {
+                                    prev = Some(entry.1);
+                                    entry.1 = val;
+                                    break;
+                                }
+                            }
+                            if prev.is_none() {
+                                oracle[oracle_len] = (net, val);
+                                oracle_len += 1;
+                            }
+                            if got != prev {
+                                return Err(30);
+                            }
+                        }
+                    }
+                    LpmV6Op::Remove(pick_raw) => {
+                        if oracle_len > 0 {
+                            let pick = pick_raw % oracle_len;
+                            let victim = oracle[pick].0;
+                            let expected = oracle[pick].1;
+                            if trie.remove(IpNet::V6(victim)) != Some(expected) {
+                                return Err(31);
+                            }
+                            oracle[pick] = oracle[oracle_len - 1];
+                            oracle_len -= 1;
+                        }
+                    }
+                    LpmV6Op::Lookup(probe) => {
+                        let mut best: Option<(IpNet, u16)> = None;
+                        for &(o_net, o_val) in oracle.iter().take(oracle_len) {
+                            if o_net.contains(probe) {
+                                let better = match best {
+                                    Some((IpNet::V6(b_net), _)) => {
+                                        o_net.prefix_len() > b_net.prefix_len()
+                                    }
+                                    None | Some((IpNet::V4(_), _)) => true,
+                                };
+                                if better {
+                                    best = Some((IpNet::V6(o_net), o_val));
+                                }
+                            }
+                        }
+                        let got = trie.longest_match(IpAddr::V6(probe)).map(|(n, &v)| (n, v));
+                        if got != best {
+                            return Err(32);
+                        }
+                    }
+                    LpmV6Op::LookupNear(pick_raw, bits) => {
+                        let probe = if oracle_len > 0 {
+                            let pick = pick_raw % oracle_len;
+                            let base = oracle[pick].0.addr().to_bits();
+                            let jitter = bits & !oracle[pick].0.netmask_bits();
+                            Ipv6Addr::from_bits(base | jitter)
+                        } else {
+                            Ipv6Addr::from_bits(bits)
+                        };
+                        let mut best: Option<(IpNet, u16)> = None;
+                        for &(o_net, o_val) in oracle.iter().take(oracle_len) {
+                            if o_net.contains(probe) {
+                                let better = match best {
+                                    Some((IpNet::V6(b_net), _)) => {
+                                        o_net.prefix_len() > b_net.prefix_len()
+                                    }
+                                    None | Some((IpNet::V4(_), _)) => true,
+                                };
+                                if better {
+                                    best = Some((IpNet::V6(o_net), o_val));
+                                }
+                            }
+                        }
+                        let got = trie.longest_match(IpAddr::V6(probe)).map(|(n, &v)| (n, v));
+                        if got != best {
+                            return Err(32);
+                        }
                     }
                 }
+                if trie.v6().len() != oracle_len {
+                    return Err(33);
+                }
+                if trie.v6().active_nodes() > oracle_len.saturating_mul(2) {
+                    return Err(34);
+                }
             }
+            Ok(())
+        },
+    );
+    check(res.is_ok(), 34);
 
-            let got = trie.longest_match(IpAddr::V6(probe)).map(|(n, &v)| (n, v));
-            check(got == best, 32);
-        }
-
-        check(trie.v6().len() == oracle_len, 33);
-        check(trie.v6().active_nodes() <= oracle_len.saturating_mul(2), 34);
-    }
+    let mut arena = map.arena();
+    let mut trie = arena.carve_ip_trie::<u16>(64, 256).unwrap();
+    let oracle_len = 0usize;
 
     let mut visited = 0usize;
     trie.v6().for_each_prefix(|_, _| visited += 1);
@@ -675,19 +795,17 @@ options ndots:3 timeout:2 attempts:4 rotate edns0 tcp
     check(empty.nameservers.len() == 1, 85);
 }
 
-fn test_fuzz_dns_and_guard_pages(page_size: usize) {
-    let mut rng = Rng::from_seed(Seed::from_u64(0xD15F_0022_1234_5678));
-    let iters = if cfg!(miri) { 64 } else { 4_000 };
+fn test_fuzz_dns_and_guard_pages(page_size: usize, runner: &mut PropRunner) {
     let mut pkt = [0u8; 256];
 
-    for _ in 0..iters {
-        let len = (rng.range_u64(pkt.len() as u64 + 1).unwrap_or(0)) as usize;
+    let res = runner.check("dns_hosts_resolv_fuzz", 4_000, 64, |rng| {
+        let len = rng.range_usize(pkt.len() + 1);
         rng.fill_bytes(&mut pkt[..len]);
-        if len >= 14 && rng.range_u64(3).unwrap_or(0) == 0 {
+        if len >= 14 && rng.range_u32(3) == 0 {
             pkt[4] = 0;
             pkt[5] = 1;
             pkt[6] = 0;
-            pkt[7] = (rng.next_u32() as u8) & 3;
+            pkt[7] = rng.next_u8() & 3;
             pkt[8] = 0;
             pkt[9] = 0;
             pkt[10] = 0;
@@ -695,7 +813,9 @@ fn test_fuzz_dns_and_guard_pages(page_size: usize) {
         }
 
         if let Ok(msg) = DnsMessage::parse(&pkt[..len]) {
-            invariant!(msg.wire_len() <= len);
+            if msg.wire_len() > len {
+                return Err(89i32);
+            }
             let _ = msg.questions().count();
             let _ = msg.answers().count();
             let _ = msg.authorities().count();
@@ -706,11 +826,14 @@ fn test_fuzz_dns_and_guard_pages(page_size: usize) {
         let _ = ResolvConfig::parse(&pkt[..len]);
         let mut out: InlineVec<IpAddr, 4> = InlineVec::new();
         let _ = lookup_hosts(&pkt[..len], "example.com", &mut out);
-    }
+        Ok(())
+    });
+    check(res.is_ok(), 89);
 
     // Hardware PROT_NONE guard-page boundary test.
     #[cfg(not(miri))]
     {
+        let mut rng = runner.rng_for("dns_guard_pages");
         let mut cfg = MapConfig::for_page_size(page_size);
         cfg.guard = GuardPolicy::Pages(1);
         cfg.huge_pages = HugePagePolicy::None;
@@ -737,11 +860,12 @@ fn test_fuzz_dns_and_guard_pages(page_size: usize) {
 
 fn main(args: carbyne_sys::ProcessArgs) -> i32 {
     let page_size = args.page_size();
-    test_lpm_ipv4_differential_oracle(page_size);
-    test_lpm_ipv6_and_dual_stack(page_size);
+    let mut runner = PropRunner::new(args, "carbyne-net", "net_suite");
+    test_lpm_ipv4_differential_oracle(page_size, &mut runner);
+    test_lpm_ipv6_and_dual_stack(page_size, &mut runner);
     test_dns_wire_roundtrip_and_hostile();
     test_hosts_and_resolv_parsers();
-    test_fuzz_dns_and_guard_pages(page_size);
+    test_fuzz_dns_and_guard_pages(page_size, &mut runner);
     let _ = carbyne_sys::write_stdout_all(b"net_suite ok\n");
     0
 }

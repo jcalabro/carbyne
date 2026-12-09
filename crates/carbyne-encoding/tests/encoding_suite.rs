@@ -37,32 +37,6 @@ const fn check(cond: bool, code: i32) -> Result<(), i32> {
     if cond { Ok(()) } else { Err(code) }
 }
 
-struct Rng(u64);
-
-impl Rng {
-    const fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    const fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    #[allow(clippy::cast_possible_truncation)]
-    const fn next_u8(&mut self) -> u8 {
-        self.next_u64() as u8
-    }
-
-    #[allow(clippy::cast_possible_truncation)]
-    const fn next_range(&mut self, bound: usize) -> usize {
-        (self.next_u64() as usize) % bound
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 struct UserRecord {
     id: u64,
@@ -1213,16 +1187,16 @@ fn test_json_depth_boundaries(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) ->
 }
 
 fn gen_random_json(
-    rng: &mut Rng,
+    rng: &mut carbyne_prop::PropRng,
     w: &mut JsonWriter<'_, '_>,
     depth: usize,
     max_depth: usize,
     max_branch: usize,
 ) -> Result<(), i32> {
     let choice = if depth >= max_depth {
-        rng.next_range(5)
+        rng.range_usize(5)
     } else {
-        rng.next_range(7)
+        rng.range_usize(7)
     };
 
     match choice {
@@ -1230,21 +1204,21 @@ fn gen_random_json(
         1 => w.write_bool((rng.next_u8() & 1) != 0).map_err(|_| 801),
         2 => {
             #[allow(clippy::cast_possible_wrap)]
-            let v = (rng.next_u64() as i64) >> (rng.next_range(48) + 1);
+            let v = (rng.next_u64() as i64) >> (rng.range_usize(48) + 1);
             w.write_i64(v).map_err(|_| 802)
         }
         3 => {
-            let v = rng.next_u64() >> rng.next_range(48);
+            let v = rng.next_u64() >> rng.range_usize(48);
             w.write_u64(v).map_err(|_| 803)
         }
         4 => {
             let samples = ["", "abc", "a\"b\\c\n\t", "🦀", "\x01\x1f", "key/val"];
-            let s = samples[rng.next_range(samples.len())];
+            let s = samples[rng.range_usize(samples.len())];
             w.write_str(s).map_err(|_| 804)
         }
         5 => {
             w.begin_array().map_err(|_| 805)?;
-            let n = rng.next_range(max_branch);
+            let n = rng.range_usize(max_branch);
             for _ in 0..n {
                 gen_random_json(rng, w, depth + 1, max_depth, max_branch)?;
             }
@@ -1254,7 +1228,7 @@ fn gen_random_json(
         _ => {
             w.begin_object().map_err(|_| 807)?;
             let keys = ["k0", "k1", "k2", "k3", "k4", "k\"5", "k\n6"];
-            let n = rng.next_range(max_branch);
+            let n = rng.range_usize(max_branch);
 
             for k in keys.iter().take(n) {
                 w.key(k).map_err(|_| 808)?;
@@ -1269,10 +1243,11 @@ fn gen_random_json(
 fn test_differential_and_properties(
     arena: &mut Arena<'_>,
     scratch: &mut Arena<'_>,
+    runner: &carbyne_prop::PropRunner,
 ) -> Result<(), i32> {
     let mut arena = arena.checkpoint();
     let mut scratch = scratch.checkpoint();
-    let mut rng = Rng::new(0xC0DE_5EED_CAFE_BABE);
+    let mut rng = runner.rng_for("encoding_differential_and_properties");
 
     #[cfg(miri)]
     let (prop_iters, max_src_len, gen_depth, gen_branch) = (2usize, 16usize, 2usize, 2usize);
@@ -1302,7 +1277,7 @@ fn test_differential_and_properties(
     ];
 
     for _ in 0..prop_iters {
-        let len = rng.next_range(max_src_len + 1);
+        let len = rng.range_usize(max_src_len + 1);
         for b in &mut src_buf[..len] {
             *b = rng.next_u8();
         }
@@ -1350,7 +1325,7 @@ fn test_differential_and_properties(
         check(dec.as_bytes() == src, 837)?;
 
         // Varints
-        let shift = rng.next_range(64);
+        let shift = rng.range_usize(64);
         let uv = rng.next_u64() >> shift;
         enc.clear();
         let nu = encode_uleb128(uv, &mut enc).map_err(|_| 838)?;
@@ -1406,7 +1381,7 @@ fn test_differential_and_properties(
         // Mutate generated JSON and verify `skip_value` == `parse_value_in_with_policy(KeepAll)`
         let n = bytes.len();
         mut_buf[..n].copy_from_slice(bytes);
-        let mutations = 1 + rng.next_range(3);
+        let mutations = 1 + rng.range_usize(3);
         let mut cur_len = n;
 
         for _ in 0..mutations {
@@ -1414,18 +1389,18 @@ fn test_differential_and_properties(
                 break;
             }
 
-            match rng.next_range(3) {
+            match rng.range_usize(3) {
                 0 => {
-                    let pos = rng.next_range(cur_len);
+                    let pos = rng.range_usize(cur_len);
                     let specials = b"\"\\{}[],: \n01-e.+uD8\x00\xFF";
-                    mut_buf[pos] = specials[rng.next_range(specials.len())];
+                    mut_buf[pos] = specials[rng.range_usize(specials.len())];
                 }
                 1 => {
                     // Truncate
-                    cur_len = rng.next_range(cur_len);
+                    cur_len = rng.range_usize(cur_len);
                 }
                 _ => {
-                    let pos = rng.next_range(cur_len);
+                    let pos = rng.range_usize(cur_len);
                     mut_buf[pos] = rng.next_u8();
                 }
             }
@@ -1545,7 +1520,7 @@ yaml_struct!(YamlCfg {
     tag: Option<InlineStr<16>>,
 });
 
-fn test_base32_base58_base62() -> Result<(), i32> {
+fn test_base32_base58_base62(runner: &mut carbyne_prop::PropRunner) -> Result<(), i32> {
     let mut raw1 = [const { MaybeUninit::<u8>::uninit() }; 512];
     let mut raw2 = [const { MaybeUninit::<u8>::uninit() }; 512];
     let mut enc = ByteBuf::from_uninit_slice(&mut raw1);
@@ -1741,38 +1716,36 @@ fn test_base32_base58_base62() -> Result<(), i32> {
     )?;
 
     // Random byte-slice round-trips for Base32, Base58, Base62
-    let mut rng = Rng::new(0xB325_8620);
-    let rounds = if cfg!(miri) { 12 } else { 64 };
-    for _ in 0..rounds {
-        let len = rng.next_range(48);
-        let mut msg = [0u8; 48];
-        for b in &mut msg[..len] {
-            *b = rng.next_u8();
-        }
+    runner
+        .check("base32_base58_base62_roundtrip", 64, 12, |rng| {
+            let len = rng.range_usize(48);
+            let mut msg = [0u8; 48];
+            rng.fill_bytes(&mut msg[..len]);
 
-        let s = &msg[..len];
-        for cfg in [base32::RFC4648, base32::CROCKFORD] {
+            let s = &msg[..len];
+            for cfg in [base32::RFC4648, base32::CROCKFORD] {
+                enc.clear();
+                dec.clear();
+                let _ = cfg.encode(s, &mut enc).map_err(|_| 1041)?;
+                let _ = cfg.decode(enc.as_bytes(), &mut dec).map_err(|_| 1042)?;
+                check(dec.as_bytes() == s, 1043)?;
+            }
+
             enc.clear();
             dec.clear();
-            let _ = cfg.encode(s, &mut enc).map_err(|_| 1041)?;
-            let _ = cfg.decode(enc.as_bytes(), &mut dec).map_err(|_| 1042)?;
-            check(dec.as_bytes() == s, 1043)?;
-        }
+            let _ = base58::BITCOIN.encode(s, &mut enc).map_err(|_| 1044)?;
+            let _ = base58::BITCOIN
+                .decode(enc.as_bytes(), &mut dec)
+                .map_err(|_| 1045)?;
+            check(dec.as_bytes() == s, 1046)?;
 
-        enc.clear();
-        dec.clear();
-        let _ = base58::BITCOIN.encode(s, &mut enc).map_err(|_| 1044)?;
-        let _ = base58::BITCOIN
-            .decode(enc.as_bytes(), &mut dec)
-            .map_err(|_| 1045)?;
-        check(dec.as_bytes() == s, 1046)?;
-
-        enc.clear();
-        dec.clear();
-        let _ = base62::encode_bytes(s, &mut enc).map_err(|_| 1047)?;
-        let _ = base62::decode_bytes(enc.as_bytes(), &mut dec).map_err(|_| 1048)?;
-        check(dec.as_bytes() == s, 1049)?;
-    }
+            enc.clear();
+            dec.clear();
+            let _ = base62::encode_bytes(s, &mut enc).map_err(|_| 1047)?;
+            let _ = base62::decode_bytes(enc.as_bytes(), &mut dec).map_err(|_| 1048)?;
+            check(dec.as_bytes() == s, 1049)
+        })
+        .map_err(|_| 1050)?;
 
     Ok(())
 }
@@ -1896,7 +1869,11 @@ fn test_csv_rfc4180(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<()
     Ok(())
 }
 
-fn test_cbor_rfc8949(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(), i32> {
+fn test_cbor_rfc8949(
+    arena: &mut Arena<'_>,
+    scratch: &mut Arena<'_>,
+    runner: &mut carbyne_prop::PropRunner,
+) -> Result<(), i32> {
     let mut arena = arena.checkpoint();
     let mut scratch = scratch.checkpoint();
     let mut raw = [const { MaybeUninit::<u8>::uninit() }; 512];
@@ -2107,34 +2084,34 @@ fn test_cbor_rfc8949(arena: &mut Arena<'_>, scratch: &mut Arena<'_>) -> Result<(
     )?;
 
     // Mutation differential test: Layer A skip_value vs Layer B parse_value_in
-    let mut rng = Rng::new(0xCB04_2026);
-    let fuzz_n = if cfg!(miri) { 24 } else { 200 };
     let mut mut_buf = [0u8; 128];
     let base_len = out.len().min(128);
 
-    for _ in 0..fuzz_n {
-        mut_buf[..base_len].copy_from_slice(&out.as_bytes()[..base_len]);
-        let mut cur_len = base_len;
-        for _ in 0..rng.next_range(5) {
-            if cur_len == 0 {
-                break;
+    runner
+        .check("cbor_mutation_differential", 200, 24, |rng| {
+            mut_buf[..base_len].copy_from_slice(&out.as_bytes()[..base_len]);
+            let mut cur_len = base_len;
+            for _ in 0..rng.range_usize(5) {
+                if cur_len == 0 {
+                    break;
+                }
+
+                if rng.range_usize(3) == 0 {
+                    cur_len = rng.range_usize(cur_len);
+                } else {
+                    mut_buf[rng.range_usize(cur_len)] = rng.next_u8();
+                }
             }
 
-            if rng.next_range(3) == 0 {
-                cur_len = rng.next_range(cur_len);
-            } else {
-                mut_buf[rng.next_range(cur_len)] = rng.next_u8();
-            }
-        }
-
-        let mutated = &mut_buf[..cur_len];
-        let mut rd = CborReader::new(mutated);
-        let skip_ok = rd.skip_value().and_then(|()| rd.finish()).is_ok();
-        let mut ac = arena.checkpoint();
-        let dom_ok =
-            cbor::parse_value_in(&mut ac, &mut scratch, mutated, CborOptions::DEFAULT).is_ok();
-        check(skip_ok == dom_ok, 1350)?;
-    }
+            let mutated = &mut_buf[..cur_len];
+            let mut rd = CborReader::new(mutated);
+            let skip_ok = rd.skip_value().and_then(|()| rd.finish()).is_ok();
+            let mut ac = arena.checkpoint();
+            let dom_ok =
+                cbor::parse_value_in(&mut ac, &mut scratch, mutated, CborOptions::DEFAULT).is_ok();
+            check(skip_ok == dom_ok, 1350)
+        })
+        .map_err(|_| 1351)?;
 
     Ok(())
 }
@@ -2588,9 +2565,10 @@ e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]
 }
 
 fn run(args: &ProcessArgs) -> Result<(), i32> {
+    let mut runner = carbyne_prop::PropRunner::new(*args, "carbyne-encoding", "encoding_suite");
     test_hex_and_percent()?;
     test_base64_exhaustive()?;
-    test_base32_base58_base62()?;
+    test_base32_base58_base62(&mut runner)?;
     test_varints_exhaustive()?;
     #[cfg(miri)]
     let (map_bytes, scratch_bytes) = (64 * 1024, 32 * 1024);
@@ -2604,9 +2582,9 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_json_layers_and_features(&mut arena, &mut scratch)?;
     test_json_corpus_and_state_machines(&mut arena, &mut scratch)?;
     test_json_depth_boundaries(&mut arena, &mut scratch)?;
-    test_differential_and_properties(&mut arena, &mut scratch)?;
+    test_differential_and_properties(&mut arena, &mut scratch, &runner)?;
     test_csv_rfc4180(&mut arena, &mut scratch)?;
-    test_cbor_rfc8949(&mut arena, &mut scratch)?;
+    test_cbor_rfc8949(&mut arena, &mut scratch, &mut runner)?;
     test_toml_v100(&mut arena, &mut scratch)?;
     test_yaml_12_core(&mut arena, &mut scratch)?;
     Ok(())

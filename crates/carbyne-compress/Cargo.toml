@@ -24,6 +24,9 @@ carbyne-bytes = { workspace = true }
 carbyne-hash = { workspace = true }
 carbyne-path = { workspace = true }
 
+[dev-dependencies]
+carbyne-prop = { workspace = true }
+
 [[test]]
 name = "compress_suite"
 harness = false

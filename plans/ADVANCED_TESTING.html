@@ -394,6 +394,20 @@
         printed line. <code>just soak</code> runs the property tests with fresh seeds
         for a chosen time.
       </p>
+      <h3>Progress</h3>
+      <p>
+        <strong>Done.</strong> Added the dev-only, <code>#![no_std]</code>,
+        <code>#![forbid(unsafe_code)]</code> <code>carbyne-prop</code> crate
+        (<code>publish = false</code>) providing:
+      </p>
+      <ul>
+        <li><strong>One seed source:</strong> <code>PropConfig::from_args</code> reads <code>CARBYNE_PROP_SEED</code>, <code>CARBYNE_PROP_CASE</code>, <code>CARBYNE_PROP_CASES</code>, <code>CARBYNE_PROP_SCALE</code>, <code>CARBYNE_PROP_FILTER</code>, and <code>CARBYNE_PROP_SHRINK_BUDGET</code> (with matching <code>--prop-*=...</code> CLI overrides). Each property derives an independent <code>SplitMix64</code> stream (<code>PropRng</code>) from <code>(base_seed, label, case)</code>.</li>
+        <li><strong>Scaled case counts:</strong> every property declares <code>(default_cases, miri_cases)</code>, automatically scaling under Miri, normal <code>just test</code>, and <code>CARBYNE_PROP_SCALE</code> soak runs.</li>
+        <li><strong>One-line replay &amp; shrinking:</strong> <code>PropRunner::check</code>, <code>check_shrinking</code>, <code>check_ops</code>, and <code>check_ops_shrinking</code> shrink failing scalar/tuple values via <code>Shrink</code> and operation sequences via Zeller <code>ddmin</code>, printing the minimal failing sequence and a copy-pasteable one-line replay command.</li>
+        <li><strong>Zero ad-hoc suite RNGs:</strong> migrated all 13 suites that carried local RNGs (<code>startup_and_mem</code>, <code>relocation_model</code>, <code>alloc_suite</code>, <code>collections_ext_suite</code>, <code>collections_suite</code>, <code>math_suite</code>, <code>hash_suite</code>, <code>text_suite</code>, <code>encoding_suite</code>, <code>compress_suite</code>, <code>debug_suite</code>, <code>io_suite</code>, <code>rt_executor_suite</code>) plus <code>net_suite</code> and <code>path_suite</code> onto <code>carbyne-prop</code>.</li>
+        <li><strong>Expanded model-based properties:</strong> added/upgraded shrinking <code>check_ops</code> reference-model tests for <code>OrderedTable</code>, <code>BTreeMap</code>, <code>DaryHeap</code>, <code>LruCache</code>, <code>InlineVec</code>, <code>RingBuf</code>, <code>Ipv4Trie</code>/<code>IpTrie</code>, and <code>PathBuf</code>, plus randomized multi-codec round-trip properties for LZ4/Deflate/Zlib/Gzip.</li>
+        <li><strong>Soak runner:</strong> added <code>just soak [duration] [crates...]</code> backed by <code>scripts/soak.py</code>, which builds all 16 property suites once in <code>fast-opt</code> and loops across fresh 64-bit seeds in parallel until the duration elapses.</li>
+      </ul>
     </section>
 
     <section id="kani">
