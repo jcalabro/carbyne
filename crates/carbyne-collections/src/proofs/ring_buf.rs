@@ -1,3 +1,4 @@
+use core::cell::Cell;
 use core::mem::MaybeUninit;
 
 use crate::RingBuf;
@@ -58,12 +59,32 @@ impl Model<'_> {
         }
     }
 
+    fn expect(&self, i: usize) -> Option<u8> {
+        (i < self.queue.len()).then(|| self.queue.log[self.queue.popped + i])
+    }
+
     fn check(&self) {
-        assert!(self.ring.len() == self.queue.len());
-        assert!(self.ring.remaining() == self.cap - self.queue.len());
+        let len = self.queue.len();
+        assert!(self.ring.len() == len && self.ring.capacity() == self.cap);
+        assert!(self.ring.remaining() == self.cap - len);
+        assert!(self.ring.is_empty() == (len == 0) && self.ring.is_full() == (len == self.cap));
+        assert!(self.ring.front().copied() == self.expect(0));
+        assert!(self.ring.back().copied() == self.expect(len.wrapping_sub(1)));
         for i in 0..CAP {
-            let expect = (i < self.queue.len()).then(|| self.queue.log[self.queue.popped + i]);
-            assert!(self.ring.get(i).copied() == expect);
+            assert!(self.ring.get(i).copied() == self.expect(i));
+        }
+
+        // The two slices, end to end, are the queue.
+        let (first, second) = self.ring.as_slices();
+        assert!(first.len() + second.len() == len);
+        let i: usize = kani::any();
+        if i < len {
+            let at = if i < first.len() {
+                first[i]
+            } else {
+                second[i - first.len()]
+            };
+            assert!(Some(at) == self.expect(i));
         }
     }
 }
@@ -100,8 +121,9 @@ fn ring_buf_push_pop() {
             } else {
                 assert!(m.ring.pop() == m.queue.pop());
             }
-            m.check();
         }
+        // A pop on an empty ring changes nothing, so six steps also cover every shorter run.
+        m.check();
     });
 }
 
@@ -118,7 +140,17 @@ fn ring_buf_batch() {
         match kani::any::<u8>() {
             0 => {
                 let src: [u8; CAP] = kani::any();
-                let took = m.ring.enqueue_copied(&src[..any_len()]);
+                let want = any_len();
+                let room = m.cap - m.queue.len();
+                let took = if kani::any() {
+                    let took = m.ring.enqueue_copied(&src[..want]);
+                    assert!(took == want.min(room));
+                    took
+                } else {
+                    let all = m.ring.try_enqueue_copied(&src[..want]).is_ok();
+                    assert!(all == (want <= room));
+                    if all { want } else { 0 }
+                };
                 for value in &src[..took] {
                     m.queue.push(*value);
                 }
@@ -152,4 +184,139 @@ fn ring_buf_batch() {
         }
         m.check();
     });
+}
+
+/// From any fill level, a write through each mutable view lands on the right element, and
+/// a write into the spare space becomes the new back of the queue.
+#[kani::proof]
+#[kani::unwind(5)]
+#[allow(unsafe_code)]
+fn ring_buf_mut_views() {
+    with_ring(|mut m| {
+        for _ in 0..any_len() {
+            m.push();
+        }
+        let len = m.queue.len();
+        let i: usize = kani::any();
+        let value: u8 = kani::any();
+
+        match kani::any::<u8>() {
+            0 => {
+                let slot = m.ring.get_mut(i);
+                assert!(slot.is_some() == (i < len));
+                if let Some(slot) = slot {
+                    *slot = value;
+                    m.queue.log[m.queue.popped + i] = value;
+                }
+            }
+            1 => {
+                let (first, second) = m.ring.as_mut_slices();
+                assert!(first.len() + second.len() == len);
+                if i < len {
+                    let split = first.len();
+                    *(if i < split {
+                        &mut first[i]
+                    } else {
+                        &mut second[i - split]
+                    }) = value;
+                    m.queue.log[m.queue.popped + i] = value;
+                }
+            }
+            2 => {
+                let other: u8 = kani::any();
+                assert!(m.ring.front_mut().is_some() == (len > 0));
+                assert!(m.ring.back_mut().is_some() == (len > 0));
+                if let Some(front) = m.ring.front_mut() {
+                    *front = value;
+                    m.queue.log[m.queue.popped] = value;
+                }
+                if let Some(back) = m.ring.back_mut() {
+                    *back = other;
+                    m.queue.log[m.queue.pushed - 1] = other;
+                }
+            }
+            3 => {
+                let (first, second) = m.ring.spare_slices_mut();
+                assert!(first.len() + second.len() == m.cap - len);
+                let filled = usize::from(!first.is_empty());
+                if let Some(slot) = first.first_mut() {
+                    let _ = slot.write(value);
+                }
+                // SAFETY: `filled` spare slots were just written.
+                unsafe {
+                    m.ring.advance_tail(filled);
+                }
+                if filled == 1 {
+                    m.queue.push(value);
+                }
+            }
+            _ => {
+                let frame = any_len();
+                let wrote = m.ring.try_write_contiguous_init(frame, |dst| {
+                    for byte in dst.iter_mut() {
+                        let _ = byte.write(value);
+                    }
+                    // SAFETY: Every byte was just written.
+                    unsafe { dst.assume_init_ref() }
+                });
+                if wrote.is_some() {
+                    for _ in 0..frame {
+                        m.queue.push(value);
+                    }
+                }
+            }
+        }
+        m.check();
+    });
+}
+
+/// An element that records its drop, and fails the proof if dropped twice.
+struct Tracked<'a> {
+    id: usize,
+    dropped: &'a [Cell<bool>; CAP],
+}
+
+impl Drop for Tracked<'_> {
+    fn drop(&mut self) {
+        assert!(!self.dropped[self.id].replace(true));
+    }
+}
+
+/// `consume_front`, `clear` and dropping the ring run each element's destructor exactly
+/// once, front first, at any wrap position.
+#[kani::proof]
+#[kani::unwind(5)]
+fn ring_buf_drops_each_once() {
+    let dropped = [const { Cell::new(false) }; CAP];
+    let below_wrap: usize = kani::any();
+    kani::assume(below_wrap <= 2 * CAP);
+    let mut slots = [const { MaybeUninit::<Tracked<'_>>::uninit() }; CAP];
+    let mut ring = RingBuf::from_uninit_slice(&mut slots).unwrap();
+    assert!(ring.__set_empty_cursor(0usize.wrapping_sub(below_wrap)));
+
+    let pushed = any_len();
+    for id in 0..pushed {
+        let full = ring.try_push(Tracked {
+            id,
+            dropped: &dropped,
+        });
+        assert!(full.is_ok());
+    }
+
+    let want: usize = kani::any();
+    let consumed = ring.consume_front(want);
+    assert!(consumed == want.min(pushed));
+    for id in 0..CAP {
+        assert!(dropped[id].get() == (id < consumed));
+    }
+
+    if kani::any() {
+        ring.clear();
+        assert!(ring.is_empty());
+    } else {
+        drop(ring);
+    }
+    for id in 0..CAP {
+        assert!(dropped[id].get() == (id < pushed));
+    }
 }
