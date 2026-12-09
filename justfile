@@ -54,6 +54,16 @@ check-features:
     bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo check -p carbyne-http --no-default-features --target {{host_target}}
     bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo check -p carbyne-sim --no-default-features --target {{host_target}}
 
+# Lint, test, and Miri the `mem-ledger` feature, which the default recipes build switched off
+check-mem-ledger:
+    bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo clippy --workspace --features carbyne-alloc/mem-ledger --target {{host_target}} --lib --bins --tests --benches --examples -- -D warnings
+    bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo test -p carbyne-alloc -p carbyne-io -p carbyne-runtime -p carbyne-http -p carbyne-sim --features carbyne-alloc/mem-ledger --target {{host_target}} --tests
+    bash ./scripts/with-nix-env.sh miri cargo-miri uv run --no-project --script ./scripts/run_miri.py --package carbyne-alloc --features mem-ledger
+
+# Summarize a mem-ledger JSON Lines file (from `carbyne_http_server --mem-ledger PATH` or `carbyne_sim --flagship --mem-ledger`)
+mem-ledger-report file:
+    bash ./scripts/with-nix-env.sh default {{linker_probe}} uv run --no-project --script ./scripts/mem_ledger_report.py {{file}}
+
 # Cross-check all 25 workspace crates across all 7 target triples (plus full Linux/macOS test targets) with warnings denied
 check-cross:
     bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo clippy --workspace --lib --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --target aarch64-apple-darwin --target aarch64-apple-ios-sim --target aarch64-apple-ios --target x86_64-pc-windows-msvc --target wasm32-unknown-unknown -- -D warnings
@@ -272,6 +282,7 @@ check:
     fmt_pid=$!
     just lint
     just check-features
+    just check-mem-ledger
     just build
     just test
     if [[ "{{os()}}" == "linux" ]]; then

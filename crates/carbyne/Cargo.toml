@@ -71,6 +71,7 @@ storage = ["hash", "path", "time", "runtime", "dep:carbyne-storage"]
 sim = ["cli", "runtime", "dep:carbyne-sim"]
 sim-workloads = ["sim", "crypto-native", "dns", "tls", "http", "storage", "text", "carbyne-sim/workloads"]
 hosted = ["carbyne-sys/hosted", "carbyne-runtime?/hosted"]
+mem-ledger = ["alloc", "carbyne-alloc/mem-ledger"]
 
 [dependencies]
 carbyne-sys = { workspace = true }

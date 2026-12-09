@@ -22,6 +22,7 @@
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 mod os_server {
     use core::ffi::CStr;
+    use core::fmt::Write as _;
     use core::mem::MaybeUninit;
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -52,7 +53,7 @@ mod os_server {
     use carbyne_sys::os::fs::{
         OpenFlags, ResolveMode, close as close_fd, open_at, read as read_fd, write as write_fd,
     };
-    use carbyne_sys::{OsError, ProcessArgs};
+    use carbyne_sys::{Fd, OsError, PageFaults, ProcessArgs};
     use carbyne_time::{Clock, Duration, OsClock, UnixTimestamp};
     use carbyne_tls::{
         ArenaTlsExt, CertBuilderParams, ServerConfig as TlsServerConfig, TlsIdentity,
@@ -72,6 +73,10 @@ mod os_server {
     const FLAG_CERT: u16 = 7;
     const FLAG_KEY: u16 = 8;
     const FLAG_WS: u16 = 9;
+    const FLAG_MEM_LEDGER: u16 = 10;
+
+    /// Period between per-shard memory-ledger snapshots.
+    const LEDGER_INTERVAL_NS: u64 = 250_000_000;
 
     const FLAGS: &[FlagSpec] = &[
         FlagSpec::option(
@@ -127,6 +132,13 @@ mod os_server {
             "allow-cidr",
             "CIDR",
             "Restrict X-Forwarded-For/client IP via carbyne-net IpPrefixTrie",
+        ),
+        FlagSpec::option(
+            FLAG_MEM_LEDGER,
+            None,
+            "mem-ledger",
+            "PATH",
+            "Write memory-ledger JSON Lines snapshots to PATH (needs the mem-ledger feature)",
         ),
         FlagSpec::switch(FLAG_HELP, Some(b'h'), "help", "Print usage and exit"),
     ];
@@ -222,6 +234,7 @@ mod os_server {
         key_paths: InlineVec<&'a [u8], MAX_CLI_IDENTITIES>,
         ca_out: Option<&'a [u8]>,
         allow_cidr: Option<&'a str>,
+        mem_ledger: Option<&'a [u8]>,
         show_help: bool,
     }
 
@@ -235,6 +248,7 @@ mod os_server {
             key_paths: InlineVec::new(),
             ca_out: None,
             allow_cidr: None,
+            mem_ledger: None,
             show_help: false,
         };
 
@@ -282,6 +296,7 @@ mod os_server {
                         }
                     }
                     FLAG_CA_OUT => opts.ca_out = value,
+                    FLAG_MEM_LEDGER => opts.mem_ledger = value,
                     FLAG_ALLOW_CIDR => {
                         let Some(s) = value.and_then(parse_utf8) else {
                             let _ = carbyne_sys::write_stderr_all(b"invalid --allow-cidr UTF-8\n");
@@ -322,6 +337,38 @@ mod os_server {
         }
 
         Ok(opts)
+    }
+
+    fn open_ledger_file(path: &[u8]) -> Result<Fd, ()> {
+        let mut cbuf = [0u8; 512];
+        if path.len() >= cbuf.len() {
+            return Err(());
+        }
+
+        if let Some(dst) = cbuf.get_mut(..path.len()) {
+            dst.copy_from_slice(path);
+        }
+
+        let cstr = CStr::from_bytes_until_nul(&cbuf).map_err(|_| ())?;
+        // `APPEND` keeps each line-sized write from different shards intact.
+        let flags = OpenFlags::WRITE
+            .union(OpenFlags::CREATE)
+            .union(OpenFlags::TRUNCATE)
+            .union(OpenFlags::APPEND);
+        open_at(None, cstr, flags, ResolveMode::NONE, 0o644).map_err(|_| ())
+    }
+
+    fn write_process_record(fd: Fd, seq: u64, t_ns: u64) {
+        let faults = carbyne_sys::page_fault_counts().unwrap_or(PageFaults { minor: 0, major: 0 });
+        let mut line = InlineStr::<192>::new();
+        let _ = writeln!(
+            line,
+            "{{\"rec\":\"process\",\"seq\":{seq},\"t_ns\":{t_ns},\"minor_faults\":{},\"major_faults\":{},\"requests\":{}}}",
+            faults.minor,
+            faults.major,
+            HTTP_REQUESTS_TOTAL.load(Ordering::Relaxed),
+        );
+        let _ = write_fd(fd, line.as_bytes());
     }
 
     fn read_file_bytes(path: &[u8], out: &mut [u8]) -> Result<usize, ()> {
@@ -695,6 +742,25 @@ mod os_server {
         cfg.reactor.shard.max_tasks = 256;
         cfg.reactor.shard.inline_slabs = InlineSlabConfig::new(64, 160, 160);
 
+        let ledger_fd = if let Some(path) = opts.mem_ledger {
+            if !cfg!(feature = "mem-ledger") {
+                let _ = carbyne_sys::write_stderr_all(
+                    b"--mem-ledger needs a build with --features mem-ledger\n",
+                );
+                return 2;
+            }
+
+            let Ok(fd) = open_ledger_file(path) else {
+                let _ = carbyne_sys::write_stderr_all(b"failed to open --mem-ledger file\n");
+                return 1;
+            };
+
+            Some(fd)
+        } else {
+            None
+        };
+        let ledger_start_ns = carbyne_sys::monotonic_nanos().unwrap_or(0);
+
         let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, opts.port));
         let Ok(shared_listener) = SharedTcpListener::bind(bind_addr, 2048) else {
             let _ = carbyne_sys::write_stderr_all(b"failed to bind TCP listener\n");
@@ -751,6 +817,7 @@ mod os_server {
                         .map_err(|_| OsError::out_of_memory())?
                 };
 
+                shard.arena_mut().section("app.server");
                 let server: &_ = shard
                     .arena_mut()
                     .alloc_val(server_val)
@@ -765,6 +832,7 @@ mod os_server {
                     .map_err(|_| OsError::out_of_memory())?;
 
                 // Optional shard-local LPM allowlist trie (`carbyne-net::IpPrefixTrie`).
+                shard.arena_mut().section("app.allow_trie");
                 let allow_trie: Option<&_> = if let Some(net) = parsed_cidr {
                     let mut t = IpPrefixTrie::<bool>::new_in(shard.arena_mut(), 64, 64)
                         .map_err(|_| OsError::out_of_memory())?;
@@ -780,6 +848,7 @@ mod os_server {
                 };
 
                 // Build optional shard-local `TlsServerConfig` from either `--cert`/`--key` PEMs or ephemeral certs.
+                shard.arena_mut().section("app.tls_config");
                 let tls_cfg_opt: Option<&_> = if use_tls {
                     let alpn: &[&str] = if ws_mode {
                         &["http/1.1"]
@@ -911,8 +980,36 @@ mod os_server {
                     }
                 }
 
+                if let Some(fd) = ledger_fd {
+                    let ledger = shard.arena_mut().ledger();
+                    let sid = shard.shard_id().as_u16();
+                    let _ = shard.spawn(async move {
+                        let mut label = InlineStr::<16>::new();
+                        let _ = write!(label, "shard{sid}");
+                        while !SHUTDOWN.load(Ordering::Relaxed) {
+                            let t_ns = carbyne_sys::monotonic_nanos()
+                                .unwrap_or(0)
+                                .saturating_sub(ledger_start_ns);
+                            ledger.write_jsonl(
+                                label.as_str(),
+                                t_ns / LEDGER_INTERVAL_NS,
+                                t_ns,
+                                &mut |line| {
+                                    let _ = write_fd(fd, line);
+                                },
+                            );
+                            if sid == 0 {
+                                write_process_record(fd, t_ns / LEDGER_INTERVAL_NS, t_ns);
+                            }
+
+                            let _ = ctx.sleep(Duration::from_nanos(LEDGER_INTERVAL_NS)).await;
+                        }
+                    });
+                }
+
                 let base_rng_seed = os_seed_u64(0x544C_535F_2026);
                 if ws_mode {
+                    shard.arena_mut().section("app.ws");
                     let ws_tls_pools: &_ = shard
                         .arena_mut()
                         .carve_tls_pools(32, 16, 16)
@@ -1118,7 +1215,21 @@ mod os_server {
                 Ok(0)
             });
 
-        if res.is_ok() {
+        let ok = res.is_ok();
+        if let Some(fd) = ledger_fd {
+            // Final snapshot of every map, one past the last periodic sequence number.
+            let t_ns = carbyne_sys::monotonic_nanos()
+                .unwrap_or(0)
+                .saturating_sub(ledger_start_ns);
+            let seq = t_ns / LEDGER_INTERVAL_NS + 1;
+            maps.write_mem_ledger(seq, t_ns, &mut |line| {
+                let _ = write_fd(fd, line);
+            });
+            write_process_record(fd, seq, t_ns);
+            let _ = close_fd(fd);
+        }
+
+        if ok {
             0
         } else {
             let _ = carbyne_sys::write_stderr_all(b"carbyne_http_server failed\n");

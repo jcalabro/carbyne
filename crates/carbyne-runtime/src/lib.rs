@@ -3298,17 +3298,23 @@ impl<'a> ShardExecutor<'a> {
         let max_timers = cfg.max_timers.max(1);
         let max_io = cfg.max_inflight_io.max(1);
 
+        arena.section("runtime.tasks");
         let tasks = SlotMap::new_in(arena, max_tasks)?;
         let cold_meta = arena.alloc_with(max_tasks as usize, |_| TaskColdMeta::EMPTY)?;
         let join_ext_wakers = arena.alloc_with(max_tasks as usize, |_| None)?;
         let scopes = SlotMap::new_in(arena, max_scopes)?;
         let scope_ext_wakers = arena.alloc_with(max_scopes as usize, |_| None)?;
+        arena.section("runtime.sched");
         let sched = GroupScheduler::new_in(arena, max_tasks, cfg.default_shares)?;
+        arena.section("runtime.task_slabs");
         let slabs_val = InlineTaskSlabs::new_in(arena, cfg.inline_slabs)?;
         let slabs: &'a InlineTaskSlabs<'a> = arena.alloc_val(slabs_val)?;
+        arena.section("runtime.task_headers");
         let headers = arena.alloc_zeroed::<TaskHeader>(max_tasks as usize)?;
+        arena.section("runtime.wakers");
         let wakers = WakerTable::new_in(arena, max_tasks, remote_notify)?;
 
+        arena.section("runtime.timers");
         let wheel = TimerWheel::new_in(arena, max_timers, cfg.timer_tick, cfg.initial_now)?;
         let timer_slots = arena.alloc_with(max_timers as usize, |_| TimerWaiterSlot {
             waiter_task: None,
@@ -3318,6 +3324,7 @@ impl<'a> ShardExecutor<'a> {
 
         let timer_ext_wakers = arena.alloc_with(max_timers as usize, |_| None)?;
 
+        arena.section("runtime.io_table");
         let io_table = InFlightTable::new_in(arena, max_io)?;
         let tasks_ptr = headers.as_ptr();
         let io_meta_slice = io_table.debug_metadata();
@@ -3325,6 +3332,7 @@ impl<'a> ShardExecutor<'a> {
         #[allow(clippy::cast_possible_truncation)]
         let io_meta_cap = io_meta_slice.len() as u32;
 
+        arena.section("runtime.state");
         let debug_header = arena.alloc_val(ShardDebugHeader::new(
             cfg.node_id,
             cfg.shard_id.as_u16(),

@@ -383,10 +383,16 @@ impl<'a> SimEngine<'a> {
             .max(64 * 1024)
             .saturating_add(extra_dma_bytes);
 
+        arena.section("sim.wheel");
         let wheel = EventWheel::new_in(arena, cfg.event_wheel_cap.max(64), 0, SimEvent::SENTINEL)?;
+        arena.section("sim.storage");
         let storage = SimStorage::new_in(arena, cfg.storage)?;
+        arena.section("sim.net");
         let net = SimNet::new_in(arena, cfg.net)?;
+        arena.section("sim.ipc");
         let ipc = SimIpc::new_in(arena)?;
+
+        arena.section("sim.faults");
 
         let fc = FaultController::new_in(
             arena,
@@ -402,6 +408,7 @@ impl<'a> SimEngine<'a> {
             ctrl: Cell::new(Some(fc)),
         })?;
 
+        arena.section("sim.tracer");
         let tracer = Tracer::new_in(
             arena,
             cfg.trace_ring_bytes.max(512),
@@ -413,6 +420,7 @@ impl<'a> SimEngine<'a> {
         let mut clock_rng = Rng::from_seed(cfg.seed.derive(b"sim.clocks", 0));
         let max_skew = cfg.profile.clock_max_skew_ppm.unsigned_abs();
 
+        arena.section("sim.nodes");
         let nodes = arena.alloc_with(n_nodes, |i| {
             let skew = if max_skew > 0 {
                 let span = u64::from(max_skew) * 2 + 1;
@@ -474,7 +482,9 @@ impl<'a> SimEngine<'a> {
         };
 
         for node_id in 0..cfg.num_nodes {
-            let mut boot_sub = arena.split(part_bytes, Align::PAGE_4K)?;
+            let mut boot_sub = arena
+                .split(part_bytes, Align::PAGE_4K)?
+                .tagged("node_partition");
             engine.boot_node_shards_in(node_id, &mut boot_sub)?;
         }
 
@@ -488,7 +498,7 @@ impl<'a> SimEngine<'a> {
         if aligned_reboot_bytes >= part_bytes
             && let Ok(reb) = arena.split(aligned_reboot_bytes, Align::PAGE_4K)
         {
-            engine.reboot_arena = reb;
+            engine.reboot_arena = reb.tagged("reboot_arena");
         }
 
         Ok(engine)
@@ -946,7 +956,10 @@ impl<'a> SimEngine<'a> {
             .nodes
             .get(node_id as usize)
             .map_or(self.cfg.node_partition_bytes, |n| n.part_bytes);
-        let mut boot_sub = self.reboot_arena.split(part_bytes, Align::PAGE_4K)?;
+        let mut boot_sub = self
+            .reboot_arena
+            .split(part_bytes, Align::PAGE_4K)?
+            .tagged("node_partition");
         self.reboot_node_in(&mut boot_sub, node_id)
     }
 

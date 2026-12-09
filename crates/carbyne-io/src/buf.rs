@@ -7,7 +7,7 @@ use core::ptr::{self, NonNull};
 use core::slice;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use carbyne_alloc::{Align, AllocError, Arena};
+use carbyne_alloc::{Align, AllocError, Arena, Gauge};
 use carbyne_collections::CapError;
 
 use super::ShardId;
@@ -159,6 +159,7 @@ struct IoPoolInner<'a> {
     capacity: u16,
     buf_align: Align,
     owner_id: u64,
+    gauge: Gauge<'a>,
     _marker: PhantomData<&'a ()>,
 }
 
@@ -354,6 +355,7 @@ impl<'a> IoPool<'a> {
             (iovec_bytes, Align::of::<KernelIoVec>()),
         ])?;
 
+        let gauge = arena.gauge("io_bufs", buf_bytes, u32::from(config.capacity));
         let (raw_slab, _) = arena.split_raw(slab_bytes, config.align)?;
         let slots_base = NonNull::from_mut(raw_slab).cast::<u8>();
 
@@ -385,6 +387,7 @@ impl<'a> IoPool<'a> {
                 capacity: config.capacity,
                 buf_align: config.align,
                 owner_id: next_pool_owner_id(),
+                gauge,
                 _marker: PhantomData,
             },
             iovecs,
@@ -522,6 +525,7 @@ impl<'a> IoPool<'a> {
         let next = self.inner.bump_next.get();
         if next < u32::from(self.inner.capacity) {
             self.inner.bump_next.set(next.wrapping_add(1));
+            self.inner.gauge.observe(next.wrapping_add(1));
             let idx = next as u16;
             return Some(IoBuf::new_empty(&self.inner, idx));
         }
@@ -530,6 +534,7 @@ impl<'a> IoPool<'a> {
             return self.acquire_one_after_reap();
         }
 
+        self.inner.gauge.failed(1);
         None
     }
 
@@ -565,6 +570,7 @@ impl<'a> IoPool<'a> {
 
         let avail = stack_top.wrapping_add(unbumped);
         let count = out.len().min(avail);
+        self.inner.gauge.failed(out.len() - count);
         if count == 0 {
             return 0;
         }
@@ -589,9 +595,9 @@ impl<'a> IoPool<'a> {
         }
 
         if !bump_out.is_empty() {
-            self.inner
-                .bump_next
-                .set((bump_cur.wrapping_add(bump_out.len())) as u32);
+            let bump_new = (bump_cur.wrapping_add(bump_out.len())) as u32;
+            self.inner.bump_next.set(bump_new);
+            self.inner.gauge.observe(bump_new);
             let mut cur_idx = bump_cur as u16;
             for dst in bump_out {
                 // SAFETY: `out` was verified all-`None` above; `ptr::write` avoids drop glue.

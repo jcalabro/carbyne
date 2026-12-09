@@ -248,12 +248,15 @@ impl<'a> ArenaTlsExt<'a> for Arena<'a> {
         max_handshakes: u32,
         max_rx_scratch: u32,
     ) -> Result<TlsPoolsWith<'a, C>, AllocError> {
-        let sessions =
-            self.carve_pool_aligned::<TlsConnWith<C>>(max_sessions, Align::CACHE_LINE)?;
+        let sessions = self
+            .carve_pool_aligned::<TlsConnWith<C>>(max_sessions, Align::CACHE_LINE)?
+            .tagged("tls_sessions");
         let handshakes = self
-            .carve_pool_aligned::<TlsHandshakeScratchWith<C>>(max_handshakes, Align::CACHE_LINE)?;
-        let rx_scratch =
-            self.carve_pool_aligned::<TlsRxScratch>(max_rx_scratch, Align::CACHE_LINE)?;
+            .carve_pool_aligned::<TlsHandshakeScratchWith<C>>(max_handshakes, Align::CACHE_LINE)?
+            .tagged("tls_handshakes");
+        let rx_scratch = self
+            .carve_pool_aligned::<TlsRxScratch>(max_rx_scratch, Align::CACHE_LINE)?
+            .tagged("tls_rx_scratch");
 
         Ok(TlsPoolsWith {
             sessions,

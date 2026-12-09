@@ -3095,10 +3095,12 @@ pub fn run_flagship_seed(
     let mut sim = SimEngine::new_in(arena, cfg).map_err(SwarmFailure::Alloc)?;
     sim.set_fault_filter(Some(FaultFilter::new(&HEAL_DISABLE_WORDS, 0)));
 
+    arena.section("flagship.smp");
     let smp_val = SimSmp::<FlagshipSmpMsg<'_>>::new_in(arena, nodes, shards, 16)
         .map_err(SwarmFailure::Alloc)?;
     let smp: &_ = arena.alloc_val(smp_val).map_err(SwarmFailure::Alloc)?;
 
+    arena.section("flagship.state");
     let oracle = arena
         .alloc_val(RefCell::new(LinearizabilityOracle::new()))
         .map_err(SwarmFailure::Alloc)?;
@@ -3131,6 +3133,7 @@ pub fn run_flagship_seed(
         });
     }
 
+    arena.section("flagship.services");
     boot_online_node_services(&mut sim, arena, shard_states, smp, nodes, shards, 1)?;
     let boot_out =
         sim.run_with_smp_until(smp, carbyne_time::Instant::from_nanos(20_000_000), 50_000);
@@ -3549,7 +3552,8 @@ fn boot_single_node_services<'a>(
         let listener_opt = sim.bind_tcp_listener(node_id, port).ok();
         let wal_sub_arena = arena
             .split(88 * 1024, Align::PAGE_4K)
-            .map_err(SwarmFailure::Alloc)?;
+            .map_err(SwarmFailure::Alloc)?
+            .tagged("wal");
         let wal_arena_cell: &_ = arena
             .alloc_val(RefCell::new(wal_sub_arena))
             .map_err(SwarmFailure::Alloc)?;

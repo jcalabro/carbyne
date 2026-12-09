@@ -23,6 +23,11 @@
 //! 4. Drop or explicitly `MemoryMap::unmap` at shutdown once all borrows end.
 
 mod arena;
+#[cfg(feature = "mem-ledger")]
+mod ledger;
+#[cfg(not(feature = "mem-ledger"))]
+#[path = "ledger_off.rs"]
+mod ledger;
 mod map;
 mod platform;
 mod pool;
@@ -44,6 +49,7 @@ use core::sync::atomic::{
 use carbyne_sys::{OsError, PageFaults, ShardId};
 
 pub use arena::{Arena, Scratch};
+pub use ledger::{Gauge, Ledger};
 pub use map::{GuardPolicy, HugePagePolicy, MapConfig, MemoryMap, PrefaultPolicy};
 pub use pool::{Lease, Pool};
 

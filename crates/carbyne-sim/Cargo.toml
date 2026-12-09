@@ -33,6 +33,8 @@ workloads = [
     "dep:carbyne-storage",
     "dep:carbyne-text",
 ]
+# Memory ledger snapshots; see `carbyne-alloc`.
+mem-ledger = ["carbyne-alloc/mem-ledger"]
 
 [dependencies]
 carbyne-sys = { workspace = true }

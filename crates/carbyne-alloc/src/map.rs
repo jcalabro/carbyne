@@ -10,6 +10,7 @@ use carbyne_sys::os::mem;
 use carbyne_sys::os::mem::{MemAdvice, MemProt};
 use carbyne_sys::{OsError, ProcessArgs};
 
+use super::ledger::{Ledger, LedgerStore, Track};
 use super::{Align, Arena, MAX_ALLOC_BYTES, MapError, round_up_pow2};
 
 /// Hardware guard-page policy surrounding a `MemoryMap`.
@@ -101,6 +102,7 @@ pub struct MemoryMap {
     base_align: Align,
     has_guard: bool,
     virgin_zeroed: bool,
+    ledger: LedgerStore,
 }
 
 // SAFETY: `MemoryMap` uniquely owns an anonymous process-wide virtual mapping.
@@ -198,7 +200,16 @@ impl MemoryMap {
             base_align,
             has_guard,
             virgin_zeroed: false,
+            ledger: LedgerStore::EMPTY,
         }
+    }
+
+    /// Attaches a ledger to a mapping built by `from_raw_mapped` / `from_miri_mapped`.
+    #[allow(dead_code)]
+    pub(crate) fn init_ledger(&mut self) -> Result<(), MapError> {
+        self.ledger = LedgerStore::new(self.usable_ptr.addr().get(), self.usable_len)
+            .map_err(MapError::Sys)?;
+        Ok(())
     }
 
     #[cfg(not(miri))]
@@ -223,6 +234,7 @@ impl MemoryMap {
             base_align,
             has_guard,
             virgin_zeroed: true,
+            ledger: LedgerStore::EMPTY,
         }
     }
 
@@ -277,7 +289,19 @@ impl MemoryMap {
         // borrowed by `&mut self` for `'self`.
         let slice = unsafe { slice::from_raw_parts_mut(ptr, self.usable_len) };
 
-        Arena::from_raw_parts(slice, self.base_align, virgin)
+        Arena::from_raw_parts(
+            slice,
+            self.base_align,
+            virgin,
+            Track::root(self.ledger.table()),
+        )
+    }
+
+    /// Snapshot handle for this mapping's memory ledger (inert without `mem-ledger`).
+    #[must_use]
+    #[inline]
+    pub const fn ledger(&self) -> Ledger<'_> {
+        Track::root(self.ledger.table()).ledger()
     }
 
     /// Returns the raw `(usable_ptr, usable_len)` span of this mapping for OS stack/ring setup.
@@ -403,6 +427,8 @@ impl MemoryMap {
             unsafe { mem::lock(usable_ptr, usable_len, on_fault) }.map_err(MapError::Sys)?;
         }
 
+        let ledger =
+            LedgerStore::new(usable_ptr.addr().get(), usable_len).map_err(MapError::Sys)?;
         let raw_ptr = guard.ptr;
         let raw_len = guard.len;
         core::mem::forget(guard);
@@ -416,6 +442,7 @@ impl MemoryMap {
             base_align,
             has_guard: guard_bytes > 0,
             virgin_zeroed: true,
+            ledger,
         })
     }
 
@@ -481,6 +508,18 @@ impl MemoryMap {
 
         let usable_ptr =
             mem::miri_map_zeroed(usable_len, base_align.as_usize()).map_err(MapError::Sys)?;
+        let ledger = match LedgerStore::new(usable_ptr.addr().get(), usable_len) {
+            Ok(ledger) => ledger,
+            Err(err) => {
+                // SAFETY: Matches the `miri_map_zeroed` call above; nothing borrows it yet.
+                #[allow(unsafe_code)]
+                unsafe {
+                    mem::miri_unmap(usable_ptr, usable_len, base_align.as_usize());
+                }
+
+                return Err(MapError::Sys(err));
+            }
+        };
 
         Ok(Self {
             usable_ptr,
@@ -489,11 +528,14 @@ impl MemoryMap {
             base_align,
             has_guard: guard_bytes > 0,
             virgin_zeroed: true,
+            ledger,
         })
     }
 
     #[allow(unsafe_code)]
     fn unmap_inner(&mut self) -> Result<(), OsError> {
+        self.ledger.release();
+
         #[cfg(not(miri))]
         {
             // SAFETY: `MemoryMap` owns `[raw_ptr..raw_ptr + raw_len]`, and Rust's borrow checker

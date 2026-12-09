@@ -363,6 +363,7 @@ impl<'a> TlsIdentity<'a> {
     pub fn with_precompressed_in(self, arena: &mut Arena<'a>) -> Result<Self, TlsError> {
         let mut scratch = arena
             .carve_scratch(Self::PRECOMPRESS_SCRATCH_BYTES, Align::CACHE_LINE)
+            .map(|scratch| scratch.tagged("tls_precompress"))
             .map_err(|_| TlsError::BufferFull)?;
         self.with_precompressed_using_scratch(arena, &mut scratch)
     }

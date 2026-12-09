@@ -7,7 +7,7 @@ use core::pin::Pin;
 use core::ptr;
 use core::task::{Context, Poll};
 
-use carbyne_alloc::{AllocError, Arena};
+use carbyne_alloc::{AllocError, Arena, Gauge};
 use carbyne_collections::{FullError, SlotKey};
 
 /// Small inline shard task frame limit (`256 B`).
@@ -289,9 +289,16 @@ impl<'a> FreeList<'a> {
 struct SizeClassSlab<'a, const N: usize> {
     frames: &'a [AlignedFrame<N>],
     free: FreeList<'a>,
+    gauge: Gauge<'a>,
 }
 
 impl<'a, const N: usize> SizeClassSlab<'a, N> {
+    const LEDGER_TAG: &'static str = match N {
+        SMALL_TASK_BYTES => "tasks_256b",
+        MEDIUM_TASK_BYTES => "tasks_1k",
+        _ => "tasks_4k",
+    };
+
     #[allow(unsafe_code)]
     fn new_in(arena: &mut Arena<'a>, capacity: u32) -> Result<Self, AllocError> {
         let cap = capacity as usize;
@@ -299,6 +306,7 @@ impl<'a, const N: usize> SizeClassSlab<'a, N> {
             return Ok(Self {
                 frames: &[],
                 free: FreeList::new_in(arena, 0)?,
+                gauge: Gauge::NONE,
             });
         }
 
@@ -308,13 +316,18 @@ impl<'a, const N: usize> SizeClassSlab<'a, N> {
             let _ = probe.alloc_zeroed::<u32>(cap)?;
         }
 
+        let gauge = arena.gauge(Self::LEDGER_TAG, N, capacity);
         let frames_uninit = arena.alloc_uninit::<AlignedFrame<N>>(cap)?;
         // SAFETY: `AlignedFrame<N>` consists solely of `UnsafeCell<[MaybeUninit<u8>; N]>`,
         // which has no validity invariants on its uninitialized byte payload.
         let frames: &'a [AlignedFrame<N>] = unsafe { frames_uninit.assume_init_ref() };
         let free = FreeList::new_in(arena, capacity)?;
 
-        Ok(Self { frames, free })
+        Ok(Self {
+            frames,
+            free,
+            gauge,
+        })
     }
 
     #[inline]
@@ -324,7 +337,15 @@ impl<'a, const N: usize> SizeClassSlab<'a, N> {
 
     #[inline]
     fn alloc_raw(&self) -> Option<(u32, *mut ())> {
-        let idx = self.free.pop()?;
+        let Some(idx) = self.free.pop() else {
+            self.gauge.failed(1);
+            return None;
+        };
+
+        // `frames.len()` is the `u32` capacity this slab was built with.
+        #[allow(clippy::cast_possible_truncation)]
+        self.gauge
+            .observe((self.frames.len() as u32).wrapping_sub(self.free.available()));
         let slot = self.frames.get(idx as usize)?;
         Some((idx, slot.bytes.get().cast::<()>()))
     }

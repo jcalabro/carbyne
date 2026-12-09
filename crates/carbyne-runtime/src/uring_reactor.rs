@@ -113,6 +113,7 @@ impl<'a> UringReactor<'a> {
         cfg.uring.max_inflight_ops = cfg.uring.max_inflight_ops.max(cfg.shard.max_inflight_io);
 
         // Probe and construct `LinuxUring` FIRST so `ENOSYS` fails cleanly before registering globals.
+        arena.section("runtime.uring");
         let ring_val = LinuxUring::new_in(arena, cfg.uring)?;
         let ring = arena.alloc_val(ring_val)?;
         let wake_handle = ring.remote_wake_handle();
@@ -126,6 +127,7 @@ impl<'a> UringReactor<'a> {
             }
         };
 
+        arena.section("runtime.disk_sched");
         let disk_sched = match DiskIoScheduler::new_in(
             arena,
             cfg.shard.max_inflight_io,
@@ -140,6 +142,7 @@ impl<'a> UringReactor<'a> {
         };
 
         let reap_cap = cfg.max_reap_per_tick.clamp(16, 512);
+        arena.section("runtime.cqe_scratch");
         let cqe_scratch = match arena.alloc_with(reap_cap, |_| Completion {
             user_data: 0,
             result: Ok(0),

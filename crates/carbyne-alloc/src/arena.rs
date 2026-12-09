@@ -3,6 +3,7 @@ use core::mem::{self, MaybeUninit};
 use core::ptr;
 use core::slice;
 
+use super::ledger::{Gauge, Kind, Ledger, Track};
 use super::{Align, AllocError, MAX_ALLOC_BYTES, Pool, Zeroable, round_up_pow2};
 
 /// Linear memory partitioner and batch slice allocator over a contiguous `'a` backing span.
@@ -14,6 +15,7 @@ pub struct Arena<'a> {
     rest: &'a mut [MaybeUninit<u8>],
     base_align: Align,
     is_virgin_zeroed: bool,
+    track: Track<'a>,
 }
 
 impl fmt::Debug for Arena<'_> {
@@ -35,6 +37,7 @@ impl<'a> Arena<'a> {
             rest: &mut [],
             base_align,
             is_virgin_zeroed: true,
+            track: Track::NONE,
         }
     }
 
@@ -44,11 +47,13 @@ impl<'a> Arena<'a> {
         rest: &'a mut [MaybeUninit<u8>],
         base_align: Align,
         is_virgin_zeroed: bool,
+        track: Track<'a>,
     ) -> Self {
         Self {
             rest,
             base_align,
             is_virgin_zeroed,
+            track,
         }
     }
 
@@ -101,14 +106,19 @@ impl<'a> Arena<'a> {
                 rest: &mut [],
                 base_align: self.base_align,
                 is_virgin_zeroed: self.is_virgin_zeroed,
+                track: Track::NONE,
             });
         }
 
-        let (chunk, was_zeroed) = self.split_raw(bytes, align)?;
+        let (chunk, was_zeroed, pad) = self.carve(bytes, align)?;
+        let track = self
+            .track
+            .child(Kind::Arena, chunk.as_ptr().addr(), bytes, pad);
         Ok(Self {
             rest: chunk,
             base_align: self.base_align,
             is_virgin_zeroed: was_zeroed,
+            track,
         })
     }
 
@@ -129,6 +139,7 @@ impl<'a> Arena<'a> {
                 rest: &mut [],
                 base_align: self.base_align,
                 is_virgin_zeroed: cur_virgin,
+                track: Track::NONE,
             }));
         }
 
@@ -144,31 +155,37 @@ impl<'a> Arena<'a> {
             return Err(AllocError::LayoutOverflow);
         }
 
-        let (mut slab, was_zeroed) = self.split_raw(total_bytes, align)?;
+        let (mut slab, was_zeroed, lead_pad) = self.carve(total_bytes, align)?;
         let base_align = self.base_align;
+        let parent = self.track;
 
         let mut idx = 0usize;
         Ok([(); N].map(|()| {
             let cur = idx;
             idx += 1;
 
+            // Stride rounding after each element is charged as padding before the next one.
+            let pad = if cur == 0 {
+                lead_pad
+            } else {
+                stride - bytes_each
+            };
+
             let whole = mem::take(&mut slab);
-            if cur + 1 < N {
+            let exact = if cur + 1 < N {
                 let (part, rest) = whole.split_at_mut(stride);
                 let (exact, _) = part.split_at_mut(bytes_each);
                 slab = rest;
-
-                Self {
-                    rest: exact,
-                    base_align,
-                    is_virgin_zeroed: was_zeroed,
-                }
+                exact
             } else {
-                Self {
-                    rest: whole,
-                    base_align,
-                    is_virgin_zeroed: was_zeroed,
-                }
+                whole
+            };
+
+            Self {
+                track: parent.child(Kind::Arena, exact.as_ptr().addr(), bytes_each, pad),
+                rest: exact,
+                base_align,
+                is_virgin_zeroed: was_zeroed,
             }
         }))
     }
@@ -185,11 +202,20 @@ impl<'a> Arena<'a> {
                 &mut [],
                 self.base_align,
                 self.is_virgin_zeroed,
+                Track::NONE,
             ));
         }
 
-        let (chunk, was_zeroed) = self.split_raw(bytes, align)?;
-        Ok(Scratch::from_raw_parts(chunk, self.base_align, was_zeroed))
+        let (chunk, was_zeroed, pad) = self.carve(bytes, align)?;
+        let track = self
+            .track
+            .child(Kind::Scratch, chunk.as_ptr().addr(), bytes, pad);
+        Ok(Scratch::from_raw_parts(
+            chunk,
+            self.base_align,
+            was_zeroed,
+            track,
+        ))
     }
 
     /// Carves a fixed-capacity [`Pool`] for `capacity` elements of `T` at `T`'s natural alignment.
@@ -234,6 +260,7 @@ impl<'a> Arena<'a> {
             rest: self.rest,
             base_align: self.base_align,
             is_virgin_zeroed: virgin,
+            track: self.track.transient(),
         }
     }
 
@@ -387,14 +414,27 @@ impl<'a> Arena<'a> {
         Ok(unsafe { slice::from_raw_parts_mut(ptr, count) })
     }
 
-    /// Internal byte carver used by `Arena` and `Pool`; leaves `self` unchanged on `Err`.
-    #[inline]
     /// Splits an aligned `byte_len` raw slice from this arena, returning `(slice, was_virgin_zeroed)`.
+    /// Leaves `self` unchanged on `Err`.
+    #[inline]
     pub fn split_raw(
         &mut self,
         byte_len: usize,
         align: Align,
     ) -> Result<(&'a mut [MaybeUninit<u8>], bool), AllocError> {
+        let (chunk, was_zeroed, pad) = self.carve(byte_len, align)?;
+        self.track.alloc(byte_len, pad);
+        Ok((chunk, was_zeroed))
+    }
+
+    /// Bumps the cursor and returns `(slice, was_virgin_zeroed, alignment_pad)`. Callers decide
+    /// whether the bytes are a leaf allocation or a child region in the ledger.
+    #[inline]
+    pub(crate) fn carve(
+        &mut self,
+        byte_len: usize,
+        align: Align,
+    ) -> Result<(&'a mut [MaybeUninit<u8>], bool, usize), AllocError> {
         if align > self.base_align {
             return Err(AllocError::AlignmentExceedsBase);
         }
@@ -417,8 +457,46 @@ impl<'a> Arena<'a> {
         let (_, after_pad) = whole.split_at_mut(pad);
         let (chunk, tail) = after_pad.split_at_mut(byte_len);
         self.rest = tail;
+        self.track.bumped(self.rest.as_ptr().addr());
 
-        Ok((chunk, self.is_virgin_zeroed))
+        Ok((chunk, self.is_virgin_zeroed, pad))
+    }
+
+    /// Names this arena's own region in the memory ledger. No-op without `mem-ledger`.
+    #[must_use]
+    #[inline]
+    pub fn tagged(self, tag: &'static str) -> Self {
+        self.track.set_tag(tag);
+        self
+    }
+
+    /// Opens a named ledger section at the current cursor. Allocations and carves that follow
+    /// are attributed to it until the next `section` call. No-op without `mem-ledger`.
+    #[inline]
+    pub fn section(&mut self, tag: &'static str) {
+        self.track.section(tag, self.rest.as_ptr().addr());
+    }
+
+    /// Registers a ledger gauge for a hand-rolled pool of `capacity` slots of `slot_bytes` that
+    /// the caller carves from this arena next. Inert without `mem-ledger`.
+    #[must_use]
+    #[inline]
+    pub fn gauge(&self, tag: &'static str, slot_bytes: usize, capacity: u32) -> Gauge<'a> {
+        let cursor = self.rest.as_ptr().addr();
+        Gauge::new(self.track.gauge(tag, cursor, slot_bytes, capacity))
+    }
+
+    /// Snapshot handle for the ledger of the `MemoryMap` this arena was carved from.
+    #[must_use]
+    #[inline]
+    pub const fn ledger(&self) -> Ledger<'a> {
+        self.track.ledger()
+    }
+
+    #[must_use]
+    #[inline]
+    pub(crate) const fn track(&self) -> Track<'a> {
+        self.track
     }
 
     /// Checks whether sequential allocations `chunks` fit in `self` without mutating `self`.
@@ -476,6 +554,7 @@ pub struct Scratch<'a> {
     backing: &'a mut [MaybeUninit<u8>],
     base_align: Align,
     virgin_zeroed: bool,
+    track: Track<'a>,
 }
 
 impl fmt::Debug for Scratch<'_> {
@@ -494,11 +573,13 @@ impl<'a> Scratch<'a> {
         backing: &'a mut [MaybeUninit<u8>],
         base_align: Align,
         virgin_zeroed: bool,
+        track: Track<'a>,
     ) -> Self {
         Self {
             backing,
             base_align,
             virgin_zeroed,
+            track,
         }
     }
 
@@ -512,6 +593,14 @@ impl<'a> Scratch<'a> {
     #[inline]
     pub const fn base_alignment(&self) -> Align {
         self.base_align
+    }
+
+    /// Names this scratch region in the memory ledger. No-op without `mem-ledger`.
+    #[must_use]
+    #[inline]
+    pub fn tagged(self, tag: &'static str) -> Self {
+        self.track.set_tag(tag);
+        self
     }
 
     /// Starts a fresh allocation scope from byte `0` of this scratch buffer.
@@ -536,7 +625,12 @@ impl<'a> Scratch<'a> {
             }
         }
 
-        Arena::from_raw_parts(self.backing, self.base_align, virgin)
+        Arena::from_raw_parts(
+            self.backing,
+            self.base_align,
+            virgin,
+            self.track.transient(),
+        )
     }
 
     /// Scrubs the entire scratch backing buffer with volatile zeros (for wiping secrets after a

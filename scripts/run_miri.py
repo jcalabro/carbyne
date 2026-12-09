@@ -30,6 +30,7 @@ STACKED_SUITES: Final[tuple[str, ...]] = (
     "startup_and_mem",
     "cpu_and_invariant_suite",
     "alloc_suite",
+    "ledger_suite",
     "math_suite",
     "collections_ext_suite",
     "collections_suite",
@@ -144,6 +145,7 @@ UNSAFE_DUAL_SPECS: Final[tuple[JobSpec, ...]] = (
     JobSpec("text_suite", 28, 10),
     JobSpec("uring_torture_suite", 17, 9),
     JobSpec("alloc_suite", 26, 5),
+    JobSpec("ledger_suite", 10, 5),
     JobSpec("startup_and_mem", 25, 11),
     JobSpec("hash_suite", 20, 8),
     JobSpec("cpu_and_invariant_suite", 1, 1),
@@ -262,10 +264,18 @@ def _parse_shard(spec: str) -> tuple[int, int]:
     return (index, total)
 
 
+def _flag_value(argv: list[str], i: int, hint: str) -> str:
+    if i + 1 >= len(argv):
+        raise ScriptError(hint)
+
+    return argv[i + 1]
+
+
 def _parse_args(
     argv: list[str],
-) -> tuple[tuple[str, ...], bool, bool, bool, tuple[int, int] | None]:
+) -> tuple[tuple[str, ...], tuple[str, ...], bool, bool, bool, tuple[int, int] | None]:
     packages: list[str] = []
+    features: list[str] = []
     sb_only = False
     tb_only = False
     all_tb = False
@@ -275,16 +285,13 @@ def _parse_args(
     while i < len(argv):
         arg = argv[i]
         if arg == "--package":
-            if i + 1 >= len(argv):
-                raise ScriptError("--package requires a crate name")
-
-            packages.append(argv[i + 1])
+            packages.append(_flag_value(argv, i, "--package requires a crate name"))
+            i += 2
+        elif arg == "--features":
+            features.append(_flag_value(argv, i, "--features requires a feature list"))
             i += 2
         elif arg == "--shard":
-            if i + 1 >= len(argv):
-                raise ScriptError("--shard requires I/N (e.g. 1/3)")
-
-            shard = _parse_shard(argv[i + 1])
+            shard = _parse_shard(_flag_value(argv, i, "--shard requires I/N (e.g. 1/3)"))
             i += 2
         elif arg == "--sb-only":
             sb_only = True
@@ -301,7 +308,7 @@ def _parse_args(
     if sb_only and tb_only:
         raise ScriptError("--sb-only and --tb-only are mutually exclusive")
 
-    return (tuple(packages), sb_only, tb_only, all_tb, shard)
+    return (tuple(packages), tuple(features), sb_only, tb_only, all_tb, shard)
 
 
 def _expand_specs(
@@ -422,7 +429,7 @@ def main() -> int:
     cargo = require_tool("cargo")
     miri = require_tool("miri")
     cargo_miri = require_tool("cargo-miri")
-    packages, sb_only, tb_only, all_tb, shard = _parse_args(sys.argv[1:])
+    packages, features, sb_only, tb_only, all_tb, shard = _parse_args(sys.argv[1:])
 
     env = _base_miri_env()
     sysroot = run_cmd(
@@ -456,6 +463,9 @@ def main() -> int:
         build_cmd.append("--tests")
     else:
         build_cmd.extend(["--workspace", "--tests"])
+
+    for feature in features:
+        build_cmd.extend(["--features", feature])
 
     build_out = run_cmd(build_cmd, env=build_env, unset_env=UNSET_ENV).stdout
     binaries = parse_cargo_binaries(build_out, target_triple=MIRI_TARGET)

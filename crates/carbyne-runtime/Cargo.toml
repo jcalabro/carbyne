@@ -20,6 +20,8 @@ bench = false
 [features]
 default = []
 hosted = ["carbyne-sys/hosted"]
+# Memory ledger snapshots; see `carbyne-alloc`.
+mem-ledger = ["carbyne-alloc/mem-ledger"]
 
 [dependencies]
 carbyne-sys = { workspace = true }

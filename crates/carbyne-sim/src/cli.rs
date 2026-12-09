@@ -39,6 +39,7 @@ pub enum SimCliMode {
     Canary,
     Explore,
     Bench,
+    MemLedger,
     Help,
 }
 
@@ -110,6 +111,7 @@ const FLAG_QUIET: u16 = 10;
 const FLAG_HELP: u16 = 11;
 const FLAG_FLAGSHIP: u16 = 12;
 const FLAG_CANARY_EVERY: u16 = 13;
+const FLAG_MEM_LEDGER: u16 = 18;
 const FLAG_STATS_EVERY: u16 = 14;
 const FLAG_NET: u16 = 15;
 const FLAG_STORAGE: u16 = 16;
@@ -213,6 +215,12 @@ pub const SIM_CLI_SPECS: &[FlagSpec] = &[
         Some(b'q'),
         "quiet",
         "Suppress summary banner on success",
+    ),
+    FlagSpec::switch(
+        FLAG_MEM_LEDGER,
+        None,
+        "mem-ledger",
+        "Run each flagship seed in a fresh map and print its memory ledger as JSON Lines",
     ),
     FlagSpec::switch(FLAG_HELP, Some(b'h'), "help", "Print this help message"),
 ];
@@ -337,6 +345,12 @@ impl SimCliOptions {
                 }
                 CliItem::Flag { id: FLAG_BENCH, .. } => {
                     opts.mode = SimCliMode::Bench;
+                }
+                CliItem::Flag {
+                    id: FLAG_MEM_LEDGER,
+                    ..
+                } => {
+                    opts.mode = SimCliMode::MemLedger;
                 }
                 CliItem::Flag { id: FLAG_QUIET, .. } => {
                     opts.quiet = true;
@@ -763,15 +777,10 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
         }
         SimCliMode::Bench => run_wheel_bench(opts.seed, opts.quiet),
         SimCliMode::Explore => run_explore_mode(opts.quiet),
+        SimCliMode::MemLedger => run_mem_ledger_mode(&opts),
         SimCliMode::Run | SimCliMode::Canary => {
             let mut camp_cfg = SwarmCampaignConfig::new(opts.seed, opts.seed_count);
-            camp_cfg.arena_bytes = (4 * 1024 * 1024usize)
-                .saturating_add(
-                    (opts.nodes as usize)
-                        .saturating_mul((opts.shards as usize).max(1))
-                        .saturating_mul(768 * 1024),
-                )
-                .max(8 * 1024 * 1024);
+            camp_cfg.arena_bytes = campaign_arena_bytes(&opts);
             camp_cfg.aslr_canary_every = if opts.mode == SimCliMode::Canary {
                 1
             } else {
@@ -928,6 +937,75 @@ pub fn run_cli(args: ProcessArgs) -> i32 {
             }
         }
     }
+}
+
+fn campaign_arena_bytes(opts: &SimCliOptions) -> usize {
+    (4 * 1024 * 1024usize)
+        .saturating_add(
+            (opts.nodes as usize)
+                .saturating_mul((opts.shards as usize).max(1))
+                .saturating_mul(768 * 1024),
+        )
+        .max(8 * 1024 * 1024)
+}
+
+/// Runs each flagship seed in its own campaign-sized map, outside the usual per-seed scratch
+/// scope, so the ledger keeps the full region tree. Prints one snapshot per seed to stdout.
+#[cfg(feature = "workloads")]
+fn run_mem_ledger_mode(opts: &SimCliOptions) -> i32 {
+    use carbyne_rand::Rng;
+
+    let mut failed = false;
+    for idx in 0..opts.seed_count {
+        let seed = if idx == 0 {
+            opts.seed
+        } else {
+            opts.seed.derive(b"sim.swarm_seed", u64::from(idx))
+        };
+
+        let mut prof_rng = Rng::from_seed(seed.derive(b"sim.swarm_profile", 0));
+        let profile = SwarmProfile::from_swarm_rng(&mut prof_rng);
+        let Ok(mut map) = map_sim_memory(campaign_arena_bytes(opts)) else {
+            return 1;
+        };
+
+        {
+            let mut arena = map.arena().tagged("seed");
+            failed |= run_flagship_seed(
+                &mut arena,
+                seed,
+                profile,
+                None,
+                opts.nodes,
+                opts.shards,
+                opts.chaos_ms,
+            )
+            .is_err();
+        }
+
+        let mut label_buf = [core::mem::MaybeUninit::uninit(); 24];
+        let mut label = ByteBuf::from_uninit_slice(&mut label_buf);
+        let _ = write!(label, "seed{idx}");
+        let name = core::str::from_utf8(label.as_bytes()).unwrap_or("seed");
+        map.ledger()
+            .write_jsonl(name, u64::from(idx), 0, &mut |line| {
+                let _ = carbyne_sys::write_stdout_all(line);
+            });
+    }
+
+    if !map_sim_memory(65_536).is_ok_and(|map| map.ledger().is_enabled()) {
+        let _ = carbyne_sys::write_stderr_all(
+            b"carbyne_sim: --mem-ledger needs a build with --features mem-ledger\n",
+        );
+        return 2;
+    }
+
+    i32::from(failed)
+}
+
+#[cfg(not(feature = "workloads"))]
+const fn run_mem_ledger_mode(_opts: &SimCliOptions) -> i32 {
+    2
 }
 
 fn run_explore_mode(quiet: bool) -> i32 {

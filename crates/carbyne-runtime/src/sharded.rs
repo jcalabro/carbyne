@@ -6,7 +6,7 @@
 //! per-shard [`IoPool`]s, the `128 B`-isolated [`SmpMesh`], and portable [`SharedTcpListener`]s,
 //! and enforces a two-phase shutdown rendezvous so no peer ever wakes a torn-down reactor.
 
-use core::fmt;
+use core::fmt::{self, Write as _};
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -19,6 +19,7 @@ use carbyne_alloc::{
     Align, AllocError, Arena, GuardPolicy, HugePagePolicy, MapConfig, MapError, MemoryMap,
     PrefaultPolicy,
 };
+use carbyne_bytes::InlineStr;
 use carbyne_collections::{FixedVec, FullError};
 use carbyne_io::{IoPool, IoPoolConfig, IoPoolError, ShardId, TcpListenerCap};
 use carbyne_rand::Seed;
@@ -388,6 +389,21 @@ impl ShardedMaps {
         &self.topology
     }
 
+    /// Writes a memory-ledger snapshot of the coordinator map and every shard map (labelled
+    /// `coord`, `shard0`, ...). Writes nothing unless `carbyne-alloc/mem-ledger` is enabled.
+    pub fn write_mem_ledger(&self, seq: u64, t_ns: u64, emit: &mut dyn FnMut(&[u8])) {
+        self.coord_map
+            .ledger()
+            .write_jsonl("coord", seq, t_ns, emit);
+        for (idx, map) in self.shard_maps.iter().enumerate() {
+            if let Some(map) = map {
+                let mut label = InlineStr::<16>::new();
+                let _ = write!(label, "shard{idx}");
+                map.ledger().write_jsonl(label.as_str(), seq, t_ns, emit);
+            }
+        }
+    }
+
     #[must_use]
     #[inline]
     pub const fn num_shards(&self) -> u16 {
@@ -691,6 +707,7 @@ impl ShardedRuntime {
         let num_shards = topology.num_shards().clamp(1, MAX_SHARDS as u16);
         let n = num_shards as usize;
 
+        coord_arena.section("runtime.mesh");
         let topology_ref = coord_arena.alloc_val(*topology)?;
         let mesh_val = SmpMesh::new_in(coord_arena, num_shards, config.smp_ring_capacity)?;
         let mesh_ref = coord_arena.alloc_val(mesh_val)?;
@@ -840,7 +857,7 @@ impl ShardedRuntime {
 #[allow(clippy::too_many_lines)]
 fn run_one_shard<'s, M, R, F>(
     sid: ShardId,
-    mut arena: Arena<'s>,
+    arena: Arena<'s>,
     shared: &SharedLaunchState<'s, M>,
     shard_fn: &F,
 ) -> ShardOutcome<R>
@@ -861,6 +878,7 @@ where
         return ShardOutcome::InitErr(ShardedError::Topology(err));
     }
 
+    let mut arena = arena.tagged("shard");
     let mut rcfg = shared.config.reactor;
     rcfg.shard.shard_id = sid;
     rcfg.shard.seed = derive_shard_seed(rcfg.shard.seed, sid);
@@ -886,6 +904,7 @@ where
     if !shared.has_init_err.load(Ordering::Acquire)
         && let Some(pcfg) = shared.config.io_pool
     {
+        arena.section("runtime.io_pool");
         match IoPool::new_in(&mut arena, pcfg) {
             Ok(pool_val) => match arena.alloc_val(pool_val) {
                 Ok(pref) => match reactor.register_io_pool(pref) {
@@ -924,6 +943,7 @@ where
         return ShardOutcome::InitErr(ShardedError::MeshAlloc(AllocError::OutOfMemory));
     };
 
+    arena.section("runtime.smp");
     let endpoint_ref = match arena.alloc_val(ep) {
         Ok(ep_ref) => &*ep_ref,
         Err(aerr) => {
@@ -955,6 +975,7 @@ where
         arena,
     };
 
+    rt.arena.section("app");
     let outcome = match shard_fn(&mut rt) {
         Ok(val) => ShardOutcome::Ok(val),
         Err(err) => {

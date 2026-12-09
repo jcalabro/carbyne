@@ -8,6 +8,7 @@ use core::mem::{self, ManuallyDrop, MaybeUninit};
 use core::ops::{Deref, DerefMut};
 use core::ptr::{self, NonNull};
 
+use super::ledger::{PoolSpan, Track};
 use super::{Align, AllocError, Arena, MAX_ALLOC_BYTES, Zeroable, round_up_pow2};
 
 /// Type-erased single-threaded LIFO free-pointer stack shared by `Pool<'a, T>` and `Lease<'pool, U>`.
@@ -23,6 +24,7 @@ struct PoolFreeList<'a> {
     #[cfg(miri)]
     slot_size: usize,
 
+    track: Track<'a>,
     _marker: PhantomData<&'a ()>,
 }
 
@@ -55,6 +57,7 @@ impl PoolFreeList<'_> {
         }
 
         self.free_top.set(top.wrapping_add(1));
+        self.track.pool_released(1);
     }
 }
 
@@ -136,19 +139,42 @@ impl<'a, T> Pool<'a, T> {
             )?;
         }
 
-        let slots_base = if slots_bytes_len == 0 {
+        let (slots_base, slots_pad) = if slots_bytes_len == 0 {
             // Non-null aligned dangling pointer for ZSTs or `capacity == 0`.
-            NonNull::without_provenance(eff_align.as_non_zero())
+            (NonNull::without_provenance(eff_align.as_non_zero()), 0)
         } else {
-            let (raw_slots, _) = arena.split_raw(slots_bytes_len, eff_align)?;
-            NonNull::from_mut(raw_slots).cast::<u8>()
+            let (raw_slots, _, pad) = arena.carve(slots_bytes_len, eff_align)?;
+            (NonNull::from_mut(raw_slots).cast::<u8>(), pad)
         };
 
-        let free_slots = if cap == 0 {
-            NonNull::<NonNull<u8>>::dangling()
+        let (free_slots, stack_pad) = if cap == 0 {
+            (NonNull::<NonNull<u8>>::dangling(), 0)
         } else {
-            let raw_stack = arena.alloc_uninit::<NonNull<u8>>(cap)?;
-            NonNull::from_mut(raw_stack).cast::<NonNull<u8>>()
+            let (raw_stack, _, pad) = arena.carve(stack_bytes_len, Align::of::<NonNull<u8>>())?;
+            (NonNull::from_mut(raw_stack).cast::<NonNull<u8>>(), pad)
+        };
+
+        let track = if cap == 0 {
+            Track::NONE
+        } else {
+            let overhead = stack_pad + stack_bytes_len;
+            let base = if slots_bytes_len == 0 {
+                free_slots.addr().get()
+            } else {
+                slots_base.addr().get()
+            };
+
+            arena.track().child_pool(
+                PoolSpan {
+                    base,
+                    len: slots_bytes_len + overhead,
+                    pad: slots_pad,
+                    slot_bytes: slot_stride,
+                    capacity,
+                    overhead,
+                },
+                core::any::type_name::<T>(),
+            )
         };
 
         Ok(Self {
@@ -157,6 +183,7 @@ impl<'a, T> Pool<'a, T> {
                 free_top: Cell::new(0),
                 #[cfg(miri)]
                 slot_size,
+                track,
                 _marker: PhantomData,
             },
             slots_base,
@@ -166,6 +193,14 @@ impl<'a, T> Pool<'a, T> {
             slot_align: eff_align,
             _marker: PhantomData,
         })
+    }
+
+    /// Names this pool in the memory ledger. No-op without `mem-ledger`.
+    #[must_use]
+    #[inline]
+    pub fn tagged(self, tag: &'static str) -> Self {
+        self.freelist.track.set_tag(tag);
+        self
     }
 
     #[must_use]
@@ -215,6 +250,7 @@ impl<'a, T> Pool<'a, T> {
         self.clear_existing_leases(out);
 
         if self.available() < out.len() {
+            self.freelist.track.pool_failed(out.len());
             return Err(AllocError::OutOfMemory);
         }
 
@@ -244,6 +280,7 @@ impl<'a, T> Pool<'a, T> {
         self.clear_existing_leases(out);
 
         if self.available() < out.len() {
+            self.freelist.track.pool_failed(out.len());
             return Err(AllocError::OutOfMemory);
         }
 
@@ -291,6 +328,7 @@ impl<'a, T> Pool<'a, T> {
         self.clear_existing_leases(out);
 
         if self.available() < out.len() {
+            self.freelist.track.pool_failed(out.len());
             return Err(AllocError::OutOfMemory);
         }
 
@@ -333,9 +371,12 @@ impl<'a, T> Pool<'a, T> {
         let unbumped = self.capacity.wrapping_sub(bump_cur_u32) as usize;
         let avail = stack_top.wrapping_add(unbumped);
         let count = out.len().min(avail);
+        self.freelist.track.pool_failed(out.len() - count);
         if count == 0 {
             return 0;
         }
+
+        self.freelist.track.pool_acquired(count, bump_cur_u32);
 
         // `count <= stack_top + unbumped <= self.capacity <= u32::MAX`.
         #[allow(clippy::cast_possible_truncation)]
@@ -375,7 +416,9 @@ impl<'a, T> Pool<'a, T> {
         }
 
         let from_bump_u32 = count_u32.wrapping_sub(stack_top_u32);
-        self.bump_next.set(bump_cur_u32.wrapping_add(from_bump_u32));
+        let bump_new = bump_cur_u32.wrapping_add(from_bump_u32);
+        self.bump_next.set(bump_new);
+        self.freelist.track.pool_acquired(0, bump_new);
 
         if size_of::<T>() == 0 {
             let zst_ptr = self.slots_base;
@@ -509,6 +552,7 @@ impl<'a, T> Pool<'a, T> {
         let needed = out.len();
 
         if self.available() < needed {
+            self.freelist.track.pool_failed(needed);
             return Err(AllocError::OutOfMemory);
         }
 
@@ -545,6 +589,7 @@ impl<'a, T> Pool<'a, T> {
             let stack_slot = unsafe { self.freelist.free_slots.as_ptr().add(new_top as usize) };
             // SAFETY: `stack_slot` holds an initialized returned slot pointer.
             let slot_ptr = unsafe { ptr::read(stack_slot) };
+            self.freelist.track.pool_acquired(1, self.bump_next.get());
             return Some(Lease {
                 freelist: &self.freelist,
                 ptr: slot_ptr.cast::<MaybeUninit<T>>(),
@@ -553,10 +598,12 @@ impl<'a, T> Pool<'a, T> {
 
         let next = self.bump_next.get();
         if next == self.capacity {
+            self.freelist.track.pool_failed(1);
             return None;
         }
 
         self.bump_next.set(next.wrapping_add(1));
+        self.freelist.track.pool_acquired(1, next.wrapping_add(1));
 
         let slot_ptr = if size_of::<T>() == 0 {
             self.slots_base
@@ -659,6 +706,7 @@ impl<'a, T> Pool<'a, T> {
         let stack_base = self.freelist.free_slots.as_ptr();
         let self_fl: *const PoolFreeList<'_> = &raw const self.freelist;
         let mut released = 0usize;
+        let mut own_released = 0usize;
 
         for slot in slice {
             if let Some(lease) = slot.take() {
@@ -686,6 +734,7 @@ impl<'a, T> Pool<'a, T> {
                     }
 
                     top = top.wrapping_add(1);
+                    own_released = own_released.wrapping_add(1);
                 } else {
                     top = return_foreign_slot(&self.freelist, top, manual.freelist, raw_ptr);
                 }
@@ -695,6 +744,7 @@ impl<'a, T> Pool<'a, T> {
         }
 
         self.freelist.free_top.set(top);
+        self.freelist.track.pool_released(own_released);
         released
     }
 

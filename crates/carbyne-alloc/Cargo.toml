@@ -17,6 +17,11 @@ test = false
 doctest = false
 bench = false
 
+[features]
+default = []
+# Records every carved region, its peak use, and pool traffic for JSON Lines snapshots.
+mem-ledger = []
+
 [dependencies]
 carbyne-sys = { workspace = true }
 
@@ -25,6 +30,10 @@ carbyne-prop = { workspace = true }
 
 [[test]]
 name = "alloc_suite"
+harness = false
+
+[[test]]
+name = "ledger_suite"
 harness = false
 
 [[bench]]

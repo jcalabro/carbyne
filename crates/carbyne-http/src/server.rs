@@ -434,9 +434,15 @@ impl<'a> HttpServer<'a> {
         max_h2_conns: u32,
     ) -> Result<Self, AllocError> {
         let scratch_len = cfg.max_response_body_bytes.max(512);
+        arena.section("http.resp_scratch");
         let resp_scratch = arena.alloc_uninit::<u8>(scratch_len)?;
+        arena.section("http.h2_sessions");
         let h2_pool = if max_h2_conns > 0 {
-            Some(arena.carve_pool_aligned::<H2Session<'a>>(max_h2_conns, Align::CACHE_LINE)?)
+            Some(
+                arena
+                    .carve_pool_aligned::<H2Session<'a>>(max_h2_conns, Align::CACHE_LINE)?
+                    .tagged("h2_sessions"),
+            )
         } else {
             None
         };
@@ -485,6 +491,7 @@ impl<'a> HttpServer<'a> {
     ) -> Result<Self, AllocError> {
         let mut srv = Self::new_in(arena, io_pool, cfg, max_h2_conns)?;
         if max_tls_conns > 0 {
+            arena.section("http.tls_pools");
             srv.tls_pools = Some(arena.carve_tls_pools(
                 max_tls_conns,
                 max_concurrent_handshakes.max(1),

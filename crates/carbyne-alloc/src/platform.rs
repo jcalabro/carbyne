@@ -77,6 +77,7 @@ impl MemoryMap {
                 base_align,
                 false,
             );
+            map.init_ledger()?;
 
             if config.exclude_core_dump {
                 // SAFETY: `DontDump` does not alter memory contents or permissions.
@@ -105,13 +106,10 @@ impl MemoryMap {
             let usable_ptr =
                 carbyne_sys::os::mem::miri_map_zeroed(usable_len, base_align.as_usize())
                     .map_err(MapError::Sys)?;
-            Ok(Self::from_miri_mapped(
-                usable_ptr,
-                usable_len,
-                config.page_size,
-                base_align,
-                false,
-            ))
+            let mut map =
+                Self::from_miri_mapped(usable_ptr, usable_len, config.page_size, base_align, false);
+            map.init_ledger()?;
+            Ok(map)
         }
     }
 }

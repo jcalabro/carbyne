@@ -20,6 +20,8 @@ bench = false
 [features]
 default = ["server-bin"]
 server-bin = ["dep:carbyne-cli"]
+# Memory ledger snapshots; see `carbyne-alloc`.
+mem-ledger = ["carbyne-alloc/mem-ledger"]
 
 [dependencies]
 carbyne-sys = { workspace = true }
