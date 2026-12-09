@@ -63,17 +63,29 @@ struct Model<'a> {
     map: SlotMap<'a, u8>,
     live: Live,
     cap: usize,
+    // One key Kani picks up front. Handing it out twice would bring a stale key back to
+    // life, and since it can be any key, this covers them all.
+    watched: Option<SlotKey>,
+    watched_issued: bool,
 }
 
 impl Model<'_> {
+    fn issued(&mut self, key: SlotKey, value: u8) {
+        assert!(self.live.find(key).is_none());
+        if Some(key) == self.watched {
+            assert!(!self.watched_issued);
+            self.watched_issued = true;
+        }
+        self.live.add(key, value);
+    }
+
     fn insert(&mut self) {
         let value: u8 = kani::any();
         let had_room = self.live.count() < self.cap;
         let inserted = self.map.try_insert(value).ok();
         assert!(inserted.is_some() == had_room);
         if let Some(key) = inserted {
-            assert!(self.live.find(key).is_none());
-            self.live.add(key, value);
+            self.issued(key, value);
         }
     }
 
@@ -85,10 +97,15 @@ impl Model<'_> {
         }
     }
 
-    /// Any state two inserts and a remove can reach: fresh slots, reused slots, or both.
+    /// Any state up to two inserts and a remove can reach: fresh slots, reused slots, or
+    /// both.
     fn churn(&mut self) {
-        self.insert();
-        self.insert();
+        if kani::any() {
+            self.insert();
+        }
+        if kani::any() {
+            self.insert();
+        }
         self.remove_any();
     }
 
@@ -96,6 +113,7 @@ impl Model<'_> {
     /// 64-bit value, so this covers stale keys and keys that were never issued.
     fn check(&self) {
         assert!(self.map.len() as usize == self.live.count());
+        assert!(self.map.capacity() as usize == self.cap);
         assert!(self.map.remaining() as usize == self.cap - self.live.count());
         if let Some(probe) = SlotKey::from_u64(kani::any()) {
             let expect = self.live.value(probe);
@@ -115,6 +133,8 @@ fn with_map(body: impl FnOnce(Model<'_>)) {
         map,
         live: Live([None; CAP]),
         cap,
+        watched: SlotKey::from_u64(kani::any()),
+        watched_issued: false,
     });
 }
 
@@ -238,9 +258,7 @@ fn slot_map_batch_insert() {
         assert!(inserted == (count <= room));
         if inserted {
             for i in 0..count {
-                let key = keys[i].unwrap();
-                assert!(m.live.find(key).is_none());
-                m.live.add(key, values[i]);
+                m.issued(keys[i].unwrap(), values[i]);
             }
         }
         m.check();
