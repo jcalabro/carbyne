@@ -95,6 +95,7 @@ CONST_MANIFEST: Final[tuple[ConstEntry, ...]] = (
     ConstEntry("F_PREALLOCATE", "(int64_t)F_PREALLOCATE", (10, 3), (2, 0)),
     ConstEntry("F_NOCACHE", "(int64_t)F_NOCACHE", (10, 0), (2, 0)),
     ConstEntry("F_FULLFSYNC", "(int64_t)F_FULLFSYNC", (10, 3), (2, 0)),
+    ConstEntry("F_SETNOSIGPIPE", "(int64_t)F_SETNOSIGPIPE", (10, 7), (4, 3)),
     ConstEntry("F_BARRIERFSYNC", "(int64_t)F_BARRIERFSYNC", (10, 12), (10, 0)),
     ConstEntry("F_PUNCHHOLE", "(int64_t)F_PUNCHHOLE", (10, 14), (12, 0)),
     ConstEntry("F_ALLOCATEALL", "(int64_t)F_ALLOCATEALL", (10, 3), (2, 0)),

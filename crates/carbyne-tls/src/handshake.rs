@@ -4446,6 +4446,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         self.client_on_certificate(hs, decomp.as_bytes(), cfg, server_name, now)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn client_on_certificate(
         &mut self,
         hs: &mut TlsHandshakeScratchWith<C>,
@@ -4469,14 +4470,53 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         let trust_store = match cfg.trust_policy {
             TrustPolicy::Custom(store) => store,
             TrustPolicy::System => {
-                if leaf_ocsp.is_none()
-                    && matches!(cfg.revocation, RevocationPolicy::RequireValidOcspStaple)
-                {
+                // Enforce configured revocation policy before offloading OS trust evaluation so
+                // neither CRLs nor `RequireValidOcspStaple` can be bypassed under `TrustPolicy::System`.
+                if let Some(crl) = crl_opt {
+                    for &der in chain.as_slice() {
+                        match crl.is_der_revoked(der) {
+                            Ok(true) => {
+                                let _ = self
+                                    .queue_fatal_alert_hs(hs, AlertDescription::CertificateRevoked);
+                                return Err(TlsError::X509(X509Error::CertificateRevoked));
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                let alert = x509_error_to_alert(e);
+                                let _ = self.queue_fatal_alert_hs(hs, alert);
+                                return Err(TlsError::X509(e));
+                            }
+                        }
+                    }
+                }
+
+                let leaf_der = chain.as_slice().first().copied().unwrap_or(&[]);
+                if let Some(ocsp_der) = leaf_ocsp {
+                    if let Some(&issuer_der) = chain.as_slice().get(1) {
+                        if let Err(e) =
+                            verify_ocsp_response_with::<C>(ocsp_der, leaf_der, issuer_der, now)
+                        {
+                            let _ = self.queue_fatal_alert_hs(
+                                hs,
+                                AlertDescription::BadCertificateStatusResponse,
+                            );
+                            return Err(TlsError::X509(e));
+                        }
+                        self.set_flag(FLAG_OCSP_STAPLED_VERIFIED, true);
+                    } else if matches!(cfg.revocation, RevocationPolicy::RequireValidOcspStaple) {
+                        // Fail closed: cannot cryptographically verify the OCSP staple without
+                        // an issuer certificate in the peer chain.
+                        let _ = self.queue_fatal_alert_hs(
+                            hs,
+                            AlertDescription::BadCertificateStatusResponse,
+                        );
+                        return Err(TlsError::X509(X509Error::OcspInvalid));
+                    }
+                } else if matches!(cfg.revocation, RevocationPolicy::RequireValidOcspStaple) {
                     return Err(self
                         .queue_fatal_alert_hs(hs, AlertDescription::BadCertificateStatusResponse));
                 }
 
-                let leaf_der = chain.as_slice().first().copied().unwrap_or(&[]);
                 let leaf = match parse_cert_der(leaf_der) {
                     Ok(cert) => cert,
                     Err(e) => {

@@ -226,6 +226,22 @@ pub const fn signal_from_darwin_signo(signo: i32) -> Option<crate::signal::Signa
     darwin::signal_from_darwin_signo(signo)
 }
 
+/// Refcounted `SIG_IGN` acquisition preserving the full prior `struct sigaction` (`sa_handler`,
+/// `sa_mask`, `sa_flags`) across concurrent `SignalCap` watchers.
+#[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+#[inline]
+pub fn acquire_signal_ignore(signal: crate::signal::Signal) -> Result<(), OsError> {
+    darwin::acquire_signal_ignore(signal)
+}
+
+/// Releases one `SIG_IGN` watcher reference, restoring the exact original `struct sigaction` when
+/// the last watcher for `signal` closes.
+#[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+#[inline]
+pub fn release_signal_ignore(signal: crate::signal::Signal) -> Result<(), OsError> {
+    darwin::release_signal_ignore(signal)
+}
+
 /// Sets process disposition of `signal` to `SIG_IGN` (used by `EVFILT_SIGNAL`), returning the
 /// previous handler value for restoration.
 #[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]

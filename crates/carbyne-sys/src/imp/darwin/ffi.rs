@@ -43,6 +43,7 @@ pub(super) const F_SETFL: c_int = 4;
 pub(super) const F_PREALLOCATE: c_int = 42;
 pub(super) const F_NOCACHE: c_int = 48;
 pub(super) const F_FULLFSYNC: c_int = 51;
+pub(super) const F_SETNOSIGPIPE: c_int = 73;
 pub(super) const F_BARRIERFSYNC: c_int = 85;
 pub(super) const F_PUNCHHOLE: c_int = 99;
 pub(super) const F_ALLOCATEALL: c_uint = 0x0000_0004;
@@ -361,7 +362,6 @@ const _: () = {
 #[link(name = "System", kind = "dylib")]
 unsafe extern "C" {
     pub(super) fn _exit(status: c_int) -> !;
-    #[cfg(all(not(test), not(feature = "hosted")))]
     pub(super) fn abort() -> !;
     pub(super) fn close(fd: c_int) -> c_int;
     pub(super) fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
@@ -626,6 +626,7 @@ pub(crate) const fn abi_probe_entries() -> &'static [(&'static str, i64)] {
         ("const:F_PREALLOCATE", F_PREALLOCATE as i64),
         ("const:F_NOCACHE", F_NOCACHE as i64),
         ("const:F_FULLFSYNC", F_FULLFSYNC as i64),
+        ("const:F_SETNOSIGPIPE", F_SETNOSIGPIPE as i64),
         ("const:F_BARRIERFSYNC", F_BARRIERFSYNC as i64),
         ("const:F_PUNCHHOLE", F_PUNCHHOLE as i64),
         ("const:F_ALLOCATEALL", F_ALLOCATEALL as i64),

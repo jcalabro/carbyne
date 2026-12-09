@@ -289,6 +289,10 @@ pub(crate) fn os_exit(code: i32) -> ! {
     super::exit_group(code)
 }
 
+pub(crate) fn os_abort() -> ! {
+    super::exit_group(101)
+}
+
 pub(crate) fn os_close(fd: Fd) -> Result<(), OsError> {
     super::close_fd(fd).map_err(OsError::from)
 }

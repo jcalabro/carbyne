@@ -415,6 +415,19 @@ fn set_fd_nonblock(raw: c_int) -> Result<(), OsError> {
 }
 
 #[allow(unsafe_code)]
+fn set_fd_nosigpipe(raw: c_int) -> Result<(), OsError> {
+    let one: c_int = 1;
+    // SAFETY: Variadic `fcntl(fd, F_SETNOSIGPIPE, 1)` suppresses `SIGPIPE` per pipe fd without
+    // mutating process-wide signal dispositions.
+    let ret = unsafe { ffi::fcntl(raw, ffi::F_SETNOSIGPIPE, one) };
+    if ret != 0 {
+        return Err(last_os_error());
+    }
+
+    Ok(())
+}
+
+#[allow(unsafe_code)]
 pub(crate) fn os_pipe_cloexec() -> Result<(Fd, Fd), OsError> {
     let mut fds: [c_int; 2] = [-1, -1];
     // SAFETY: `fds` points to 2 writable `c_int` slots.
@@ -424,7 +437,11 @@ pub(crate) fn os_pipe_cloexec() -> Result<(Fd, Fd), OsError> {
     }
 
     let [read_raw, write_raw] = fds;
-    if let Err(err) = set_fd_cloexec(read_raw).and_then(|()| set_fd_cloexec(write_raw)) {
+    if let Err(err) = set_fd_cloexec(read_raw)
+        .and_then(|()| set_fd_cloexec(write_raw))
+        .and_then(|()| set_fd_nosigpipe(read_raw))
+        .and_then(|()| set_fd_nosigpipe(write_raw))
+    {
         // SAFETY: Closing freshly created pipe ends on setup error.
         let _ = unsafe { ffi::close(read_raw) };
         // SAFETY: Closing freshly created pipe ends on setup error.
@@ -495,6 +512,12 @@ pub(crate) fn os_open_at(
 
     if flags.contains(OpenFlags::CLOEXEC) {
         oflag |= ffi::O_CLOEXEC;
+    }
+
+    let needs_beneath = resolve.contains(ResolveMode::BENEATH)
+        || (resolve.contains(ResolveMode::NO_SYMLINKS) && dir.is_some());
+    if cfg!(feature = "hosted") && needs_beneath && !crate::os::embed::is_attached() {
+        return Err(OsError::from_carbyne(ErrorKind::NotCapable));
     }
 
     if resolve.contains(ResolveMode::BENEATH) {
@@ -894,9 +917,15 @@ pub(crate) fn os_fallocate(
                 return Ok(());
             }
 
+            let st_blk = u64::from(st.blksize);
+            let blk = if st_blk >= APFS_BLK && st_blk.is_power_of_two() {
+                st_blk
+            } else {
+                APFS_BLK
+            };
             let clamped_end = end.min(st.size);
-            let aligned_start = offset.next_multiple_of(APFS_BLK);
-            let aligned_end = clamped_end & !(APFS_BLK - 1);
+            let aligned_start = offset.next_multiple_of(blk);
+            let aligned_end = clamped_end & !(blk - 1);
 
             if aligned_start < aligned_end {
                 let mut ph = ffi::Fpunchhole {
@@ -1051,6 +1080,12 @@ pub(crate) fn cache_dir(buf: &mut [u8]) -> Result<usize, OsError> {
 pub(crate) fn os_exit(code: i32) -> ! {
     // SAFETY: `_exit` terminates the process immediately without running C `atexit` handlers.
     unsafe { ffi::_exit(code) }
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn os_abort() -> ! {
+    // SAFETY: `abort()` triggers SIGABRT so macOS/iOS CrashReporter captures a crash report (D3).
+    unsafe { ffi::abort() }
 }
 
 #[cfg(all(not(test), not(feature = "hosted")))]
@@ -2420,6 +2455,136 @@ pub(crate) const fn signal_to_darwin_signo(signal: Signal) -> i32 {
 #[inline]
 pub(crate) const fn signal_from_darwin_signo(signo: i32) -> Option<Signal> {
     Signal::from_darwin_signo(signo)
+}
+
+#[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+#[allow(unsafe_code)]
+mod signal_refcount {
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use super::{OsError, Signal, ffi, last_os_error};
+
+    const MAX_DARWIN_SIGNO: usize = 32;
+
+    #[derive(Clone, Copy)]
+    struct Entry {
+        refs: u32,
+        saved: ffi::SigAction,
+    }
+
+    impl Entry {
+        const EMPTY: Self = Self {
+            refs: 0,
+            saved: ffi::SigAction {
+                sa_handler: ffi::SIG_DFL,
+                sa_mask: 0,
+                sa_flags: 0,
+            },
+        };
+    }
+
+    struct Table {
+        lock: AtomicBool,
+        entries: UnsafeCell<[Entry; MAX_DARWIN_SIGNO]>,
+    }
+
+    // SAFETY: All reads and writes to `entries` are serialized by `self.lock`.
+    unsafe impl Sync for Table {}
+
+    static TABLE: Table = Table {
+        lock: AtomicBool::new(false),
+        entries: UnsafeCell::new([Entry::EMPTY; MAX_DARWIN_SIGNO]),
+    };
+
+    fn with_table<R>(f: impl FnOnce(&mut [Entry; MAX_DARWIN_SIGNO]) -> R) -> R {
+        while TABLE
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        // SAFETY: Exclusive access guaranteed by `TABLE.lock`.
+        let entries = unsafe { &mut *TABLE.entries.get() };
+        let res = f(entries);
+        TABLE.lock.store(false, Ordering::Release);
+        res
+    }
+
+    pub(super) fn acquire(signal: Signal) -> Result<(), OsError> {
+        let signo = signal.to_darwin_signo();
+        let idx = usize::try_from(signo).map_err(|_| OsError::invalid_input())?;
+        if idx == 0 || idx >= MAX_DARWIN_SIGNO {
+            return Err(OsError::invalid_input());
+        }
+
+        with_table(|entries| {
+            let Some(entry) = entries.get_mut(idx) else {
+                return Err(OsError::invalid_input());
+            };
+            if entry.refs == 0 {
+                let act = ffi::SigAction {
+                    sa_handler: ffi::SIG_IGN,
+                    sa_mask: 0,
+                    sa_flags: 0,
+                };
+                let mut old = ffi::SigAction {
+                    sa_handler: ffi::SIG_DFL,
+                    sa_mask: 0,
+                    sa_flags: 0,
+                };
+                // SAFETY: `act` and `old` are valid `struct sigaction` values on Darwin.
+                let rc = unsafe { ffi::sigaction(signo, &raw const act, &raw mut old) };
+                if rc != 0 {
+                    return Err(last_os_error());
+                }
+                entry.saved = old;
+                entry.refs = 1;
+            } else {
+                entry.refs = entry.refs.saturating_add(1);
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn release(signal: Signal) -> Result<(), OsError> {
+        let signo = signal.to_darwin_signo();
+        let idx = usize::try_from(signo).map_err(|_| OsError::invalid_input())?;
+        if idx == 0 || idx >= MAX_DARWIN_SIGNO {
+            return Err(OsError::invalid_input());
+        }
+
+        with_table(|entries| {
+            let Some(entry) = entries.get_mut(idx) else {
+                return Err(OsError::invalid_input());
+            };
+            if entry.refs == 0 {
+                return Ok(());
+            }
+            entry.refs -= 1;
+            if entry.refs == 0 {
+                let saved = entry.saved;
+                // SAFETY: Restores the exact `struct sigaction` (`sa_handler`, `sa_mask`, `sa_flags`)
+                // captured when the first watcher installed `SIG_IGN`.
+                let rc = unsafe { ffi::sigaction(signo, &raw const saved, core::ptr::null_mut()) };
+                if rc != 0 {
+                    return Err(last_os_error());
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+pub(crate) fn acquire_signal_ignore(signal: Signal) -> Result<(), OsError> {
+    signal_refcount::acquire(signal)
+}
+
+#[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]
+pub(crate) fn release_signal_ignore(signal: Signal) -> Result<(), OsError> {
+    signal_refcount::release(signal)
 }
 
 #[cfg(all(not(target_os = "ios"), not(feature = "hosted")))]

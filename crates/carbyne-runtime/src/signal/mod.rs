@@ -4,6 +4,7 @@
 //! Deterministic async signal delivery via completion I/O (`signalfd` on Linux, `EVFILT_SIGNAL`
 //! on Darwin, and virtual signal channels inside `SimEngine`).
 
+use core::cell::Cell;
 use core::fmt;
 
 use crate::ShardCtx;
@@ -102,11 +103,18 @@ impl SignalSet {
 pub struct SignalCap {
     pub(crate) handle: RawIoHandle,
     pub(crate) mask: SignalSet,
+    #[allow(dead_code)]
+    pub(crate) pending_counts: [Cell<u32>; 32],
+    pub(crate) owns_dispositions: bool,
 }
 
 impl Drop for SignalCap {
     fn drop(&mut self) {
         if let RawIoHandle::OsFd(fd) = self.handle {
+            if self.owns_dispositions {
+                crate::platform::release_signal_cap_dispositions(self.mask);
+                self.owns_dispositions = false;
+            }
             let _ = carbyne_sys::os::fs::close(fd);
         }
     }
@@ -117,7 +125,24 @@ impl SignalCap {
     #[must_use]
     #[inline]
     pub const fn from_raw(handle: RawIoHandle, mask: SignalSet) -> Self {
-        Self { handle, mask }
+        Self {
+            handle,
+            mask,
+            pending_counts: [const { Cell::new(0) }; 32],
+            owns_dispositions: false,
+        }
+    }
+
+    #[allow(dead_code)]
+    #[must_use]
+    #[inline]
+    pub(crate) const fn from_owned_os(handle: RawIoHandle, mask: SignalSet) -> Self {
+        Self {
+            handle,
+            mask,
+            pending_counts: [const { Cell::new(0) }; 32],
+            owns_dispositions: true,
+        }
     }
 
     #[must_use]
@@ -134,7 +159,10 @@ impl SignalCap {
 
     /// Consumes this `SignalCap` without running `Drop::close`, returning its raw handle.
     #[must_use]
-    pub const fn into_raw(self) -> RawIoHandle {
+    pub fn into_raw(self) -> RawIoHandle {
+        if self.owns_dispositions && matches!(self.handle, RawIoHandle::OsFd(_)) {
+            crate::platform::release_signal_cap_dispositions(self.mask);
+        }
         let h = self.handle;
         core::mem::forget(self);
         h
@@ -160,7 +188,7 @@ impl SignalCap {
 
         let max_bytes = max_records * SIGNAL_WIRE_BYTES;
         let (res, out_buf) =
-            crate::platform::read_signal_stream(self.handle, ctx, buf, max_bytes, deadline).await;
+            crate::platform::read_signal_stream(self, ctx, buf, max_bytes, deadline).await;
         match res {
             Ok(n_bytes) if n_bytes >= SIGNAL_WIRE_BYTES => {
                 (Ok(n_bytes / SIGNAL_WIRE_BYTES), out_buf)
@@ -182,8 +210,7 @@ impl SignalCap {
         }
 
         let (res, out_buf) =
-            crate::platform::read_signal_stream(self.handle, ctx, buf, SIGNAL_WIRE_BYTES, deadline)
-                .await;
+            crate::platform::read_signal_stream(self, ctx, buf, SIGNAL_WIRE_BYTES, deadline).await;
         match res {
             Ok(n) if n >= SIGNAL_WIRE_BYTES => {
                 let mut one = [SignalInfo::new(Signal::SIGINT); 1];

@@ -953,61 +953,118 @@ pub mod signal_ext {
     }
 }
 
+#[allow(clippy::missing_const_for_fn)]
+pub(crate) fn release_signal_cap_dispositions(mask: __sim_signal::SignalSet) {
+    #[cfg(all(target_os = "macos", not(feature = "hosted")))]
+    {
+        use carbyne_sys::os::darwin::release_signal_ignore;
+        use carbyne_sys::signal::Signal;
+
+        for &sig in Signal::ALL {
+            if mask.contains(sig) && sig != Signal::SIGCHLD {
+                let _ = release_signal_ignore(sig);
+            }
+        }
+    }
+    #[cfg(not(all(target_os = "macos", not(feature = "hosted"))))]
+    {
+        let _ = mask;
+    }
+}
+
+#[cfg(all(target_os = "macos", not(feature = "hosted")))]
+fn drain_pending_signals_into_buf(
+    cap: &__sim_signal::SignalCap,
+    buf: &mut carbyne_io::IoBuf<'_>,
+    max_records: usize,
+) -> usize {
+    use carbyne_sys::os::darwin::signal_from_darwin_signo;
+    use carbyne_sys::signal::{SIGNAL_WIRE_BYTES, SignalInfo};
+
+    buf.clear();
+    let mut written = 0usize;
+    let mut records = 0usize;
+    for (signo, cell) in cap.pending_counts.iter().enumerate() {
+        if records >= max_records {
+            break;
+        }
+        let avail = cell.get();
+        if avail == 0 {
+            continue;
+        }
+        let Ok(signo_i32) = i32::try_from(signo) else {
+            cell.set(0);
+            continue;
+        };
+        let Some(sig) = signal_from_darwin_signo(signo_i32) else {
+            cell.set(0);
+            continue;
+        };
+        let want = (avail as usize).min(max_records.saturating_sub(records));
+        let wire = SignalInfo::new(sig).encode_wire();
+        let mut emitted = 0u32;
+        for _ in 0..want {
+            if buf.put_slice(&wire).is_err() {
+                break;
+            }
+            written += SIGNAL_WIRE_BYTES;
+            records += 1;
+            emitted = emitted.saturating_add(1);
+        }
+        cell.set(avail.saturating_sub(emitted));
+    }
+    written
+}
+
+#[cfg(all(target_os = "macos", not(feature = "hosted")))]
+fn accumulate_kevent_signals(
+    cap: &__sim_signal::SignalCap,
+    evs: &[carbyne_sys::os::darwin::Kevent64],
+) {
+    use carbyne_sys::os::darwin::EVFILT_SIGNAL;
+
+    for ev in evs {
+        if ev.filter != EVFILT_SIGNAL {
+            continue;
+        }
+        let Ok(signo) = usize::try_from(ev.ident) else {
+            continue;
+        };
+        if let Some(cell) = cap.pending_counts.get(signo) {
+            let deliveries = u32::try_from(ev.data.max(1)).unwrap_or(u32::MAX);
+            cell.set(cell.get().saturating_add(deliveries));
+        }
+    }
+}
+
 #[allow(clippy::future_not_send, unused_mut)]
 pub(crate) async fn read_signal_stream<'a>(
-    handle: RawIoHandle,
+    cap: &__sim_signal::SignalCap,
     ctx: ShardCtx<'a>,
     mut buf: carbyne_io::IoBuf<'a>,
     max_bytes: usize,
     deadline: Option<Deadline>,
 ) -> (Result<usize, OsError>, carbyne_io::IoBuf<'a>) {
+    let handle = cap.handle;
     #[cfg(all(target_os = "macos", not(feature = "hosted")))]
     if let RawIoHandle::OsFd(sig_kq) = handle {
         use carbyne_io::Interest;
-        use carbyne_sys::os::darwin::{
-            EVFILT_SIGNAL, Kevent64, kevent64, signal_from_darwin_signo,
-        };
-        use carbyne_sys::signal::{SIGNAL_WIRE_BYTES, SignalInfo};
+        use carbyne_sys::os::darwin::{Kevent64, kevent64};
+        use carbyne_sys::signal::SIGNAL_WIRE_BYTES;
 
         let max_records = (max_bytes / SIGNAL_WIRE_BYTES).max(1);
-        let mut evs = [Kevent64::default(); 8];
-        let cap = evs.len().min(max_records);
+        let mut evs = [Kevent64::default(); 16];
 
         loop {
-            match kevent64(
-                sig_kq,
-                &[],
-                evs.get_mut(..cap).unwrap_or(&mut []),
-                true,
-                None,
-            ) {
+            let buffered = drain_pending_signals_into_buf(cap, &mut buf, max_records);
+            if buffered >= SIGNAL_WIRE_BYTES {
+                return (Ok(buffered), buf);
+            }
+
+            match kevent64(sig_kq, &[], &mut evs, true, None) {
                 Ok(n) if n > 0 => {
-                    buf.clear();
-                    let mut written = 0usize;
-                    let mut records = 0usize;
-                    for ev in evs.iter().take(n) {
-                        if ev.filter != EVFILT_SIGNAL {
-                            continue;
-                        }
-                        #[allow(clippy::cast_possible_truncation)]
-                        let signo = ev.ident as i32;
-                        let Some(sig) = signal_from_darwin_signo(signo) else {
-                            continue;
-                        };
-                        let deliveries = usize::try_from(ev.data.max(1)).unwrap_or(1);
-                        let emit = deliveries.min(max_records.saturating_sub(records));
-                        let wire = SignalInfo::new(sig).encode_wire();
-                        for _ in 0..emit {
-                            if buf.put_slice(&wire).is_err() {
-                                break;
-                            }
-                            written += SIGNAL_WIRE_BYTES;
-                            records += 1;
-                        }
-                        if records >= max_records {
-                            break;
-                        }
-                    }
+                    accumulate_kevent_signals(cap, evs.get(..n).unwrap_or(&[]));
+                    let written = drain_pending_signals_into_buf(cap, &mut buf, max_records);
                     if written >= SIGNAL_WIRE_BYTES {
                         return (Ok(written), buf);
                     }
@@ -1029,51 +1086,41 @@ pub(crate) async fn read_signal_stream<'a>(
 pub mod signal_ext {
     use carbyne_io::RawIoHandle;
     use carbyne_sys::os::darwin::{
-        EV_ADD, EV_DELETE, EV_ENABLE, EVFILT_SIGNAL, Kevent64, kevent64, kqueue,
-        restore_signal_handler, set_signal_ignore, signal_from_darwin_signo,
-        signal_to_darwin_signo,
+        EV_ADD, EV_DELETE, EV_ENABLE, EVFILT_SIGNAL, Kevent64, acquire_signal_ignore, kevent64,
+        kqueue, release_signal_ignore, signal_from_darwin_signo, signal_to_darwin_signo,
     };
     use carbyne_sys::os::fs::close;
     use carbyne_sys::signal::{Signal, SignalInfo};
     use carbyne_sys::{ErrorKind, OsError};
 
     use super::__sim_signal::{SignalCap, SignalSet};
+    use super::accumulate_kevent_signals;
 
-    /// Previous Darwin signal dispositions captured by [`SignalCap::open_masked`].
+    /// Guard token returned by [`SignalCap::open_masked`] on Darwin.
+    ///
+    /// Signal dispositions are refcounted per signal across all live `SignalCap` instances and
+    /// restored automatically with their full original `struct sigaction` when the last watcher
+    /// closes; [`Self::restore`] is kept as an idempotent API compatibility no-op.
     #[derive(Debug, Clone, Copy)]
-    pub struct SavedDispositions {
-        entries: [(Signal, usize); 29],
-        len: usize,
-    }
+    pub struct SavedDispositions;
 
     impl SavedDispositions {
-        /// Restores the saved signal dispositions via `sigaction(2)`.
-        pub fn restore(&self) -> Result<(), OsError> {
-            let mut first_err: Option<OsError> = None;
-            for &(sig, prev) in self.entries.get(..self.len).unwrap_or(&[]) {
-                if let Err(err) = restore_signal_handler(sig, prev)
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
-                }
-            }
-            first_err.map_or(Ok(()), Err)
+        /// Idempotent compatibility method; dispositions are refcounted and restored on `SignalCap` drop.
+        pub const fn restore(&self) -> Result<(), OsError> {
+            Ok(())
         }
     }
 
     impl SignalCap {
-        /// Sets watched non-`SIGCHLD` signals to `SIG_IGN` (keeping `SIGCHLD = SIG_DFL` so
-        /// `waitpid` never fails with `ECHILD`, E10–E11) and opens an `EVFILT_SIGNAL` kqueue.
+        /// Registers `EVFILT_SIGNAL` knotes first and then acquires refcounted `SIG_IGN`
+        /// dispositions for watched non-`SIGCHLD` signals (keeping `SIGCHLD = SIG_DFL` so
+        /// `waitpid` never fails with `ECHILD`, E10–E11).
         pub fn open_masked(mask: SignalSet) -> Result<(Self, SavedDispositions), OsError> {
             if mask.is_empty() {
                 return Err(OsError::invalid_input());
             }
 
             let sig_kq = kqueue()?;
-            let mut saved = SavedDispositions {
-                entries: [(Signal::SIGINT, 0); 29],
-                len: 0,
-            };
             let mut changes = [Kevent64::default(); 29];
             let mut n_changes = 0usize;
 
@@ -1081,24 +1128,6 @@ pub mod signal_ext {
                 if !mask.contains(sig) {
                     continue;
                 }
-
-                // Keep `SIGCHLD = SIG_DFL` so XNU does not auto-reap children (E11).
-                if sig != Signal::SIGCHLD {
-                    match set_signal_ignore(sig) {
-                        Ok(prev) => {
-                            if let Some(slot) = saved.entries.get_mut(saved.len) {
-                                *slot = (sig, prev);
-                                saved.len += 1;
-                            }
-                        }
-                        Err(err) => {
-                            let _ = saved.restore();
-                            let _ = close(sig_kq);
-                            return Err(err);
-                        }
-                    }
-                }
-
                 if let Some(ch) = changes.get_mut(n_changes) {
                     let signo = signal_to_darwin_signo(sig);
                     *ch = Kevent64 {
@@ -1114,6 +1143,8 @@ pub mod signal_ext {
                 }
             }
 
+            // Register EVFILT_SIGNAL knotes BEFORE installing SIG_IGN so signals arriving in the
+            // setup window are recorded by kqueue rather than silently discarded.
             if let Err(err) = kevent64(
                 sig_kq,
                 changes.get(..n_changes).unwrap_or(&[]),
@@ -1121,15 +1152,41 @@ pub mod signal_ext {
                 true,
                 None,
             ) {
-                let _ = saved.restore();
                 let _ = close(sig_kq);
                 return Err(err);
             }
 
-            Ok((Self::from_raw(RawIoHandle::OsFd(sig_kq), mask), saved))
+            let mut acquired = [Signal::SIGINT; 29];
+            let mut n_acquired = 0usize;
+            for &sig in Signal::ALL {
+                if !mask.contains(sig) || sig == Signal::SIGCHLD {
+                    continue;
+                }
+                match acquire_signal_ignore(sig) {
+                    Ok(()) => {
+                        if let Some(slot) = acquired.get_mut(n_acquired) {
+                            *slot = sig;
+                            n_acquired += 1;
+                        }
+                    }
+                    Err(err) => {
+                        for &prev in acquired.get(..n_acquired).unwrap_or(&[]) {
+                            let _ = release_signal_ignore(prev);
+                        }
+                        let _ = close(sig_kq);
+                        return Err(err);
+                    }
+                }
+            }
+
+            Ok((
+                Self::from_owned_os(RawIoHandle::OsFd(sig_kq), mask),
+                SavedDispositions,
+            ))
         }
 
         /// Updates the watched [`SignalSet`] on an existing Darwin `SignalCap`.
+        #[allow(clippy::too_many_lines)]
         pub fn reconfigure(&mut self, new_mask: SignalSet) -> Result<(), OsError> {
             if new_mask.is_empty() {
                 return Err(OsError::invalid_input());
@@ -1139,8 +1196,10 @@ pub mod signal_ext {
                 return Err(OsError::unsupported());
             };
 
-            let mut changes = [Kevent64::default(); 29];
-            let mut n_changes = 0usize;
+            let mut add_changes = [Kevent64::default(); 29];
+            let mut n_add = 0usize;
+            let mut del_changes = [Kevent64::default(); 29];
+            let mut n_del = 0usize;
 
             for &sig in Signal::ALL {
                 let was = self.mask.contains(sig);
@@ -1148,33 +1207,98 @@ pub mod signal_ext {
                 if was == now {
                     continue;
                 }
-
                 let signo = signal_to_darwin_signo(sig);
-                if now && sig != Signal::SIGCHLD {
-                    let _ = set_signal_ignore(sig)?;
-                }
-
-                if let Some(ch) = changes.get_mut(n_changes) {
+                if now {
+                    if let Some(ch) = add_changes.get_mut(n_add) {
+                        *ch = Kevent64 {
+                            ident: u64::from(signo.cast_unsigned()),
+                            filter: EVFILT_SIGNAL,
+                            flags: EV_ADD | EV_ENABLE,
+                            fflags: 0,
+                            data: 0,
+                            udata: 0,
+                            ext: [0; 2],
+                        };
+                        n_add += 1;
+                    }
+                } else if let Some(ch) = del_changes.get_mut(n_del) {
                     *ch = Kevent64 {
                         ident: u64::from(signo.cast_unsigned()),
                         filter: EVFILT_SIGNAL,
-                        flags: if now { EV_ADD | EV_ENABLE } else { EV_DELETE },
+                        flags: EV_DELETE,
                         fflags: 0,
                         data: 0,
                         udata: 0,
                         ext: [0; 2],
                     };
-                    n_changes += 1;
+                    n_del += 1;
                 }
             }
 
-            let _ = kevent64(
-                sig_kq,
-                changes.get(..n_changes).unwrap_or(&[]),
-                &mut [],
-                true,
-                None,
-            )?;
+            if n_add > 0 {
+                let _ = kevent64(
+                    sig_kq,
+                    add_changes.get(..n_add).unwrap_or(&[]),
+                    &mut [],
+                    true,
+                    None,
+                )?;
+            }
+
+            if self.owns_dispositions {
+                let mut added_sigs = [Signal::SIGINT; 29];
+                let mut n_added_sigs = 0usize;
+                for &sig in Signal::ALL {
+                    if !self.mask.contains(sig) && new_mask.contains(sig) && sig != Signal::SIGCHLD
+                    {
+                        if let Err(err) = acquire_signal_ignore(sig) {
+                            for &prev in added_sigs.get(..n_added_sigs).unwrap_or(&[]) {
+                                let _ = release_signal_ignore(prev);
+                            }
+                            for ch in add_changes.iter_mut().take(n_add) {
+                                ch.flags = EV_DELETE;
+                            }
+                            if n_add > 0 {
+                                let _ = kevent64(
+                                    sig_kq,
+                                    add_changes.get(..n_add).unwrap_or(&[]),
+                                    &mut [],
+                                    true,
+                                    None,
+                                );
+                            }
+                            return Err(err);
+                        }
+                        if let Some(slot) = added_sigs.get_mut(n_added_sigs) {
+                            *slot = sig;
+                            n_added_sigs += 1;
+                        }
+                    }
+                }
+            }
+
+            if n_del > 0 {
+                let _ = kevent64(
+                    sig_kq,
+                    del_changes.get(..n_del).unwrap_or(&[]),
+                    &mut [],
+                    true,
+                    None,
+                );
+            }
+            for &sig in Signal::ALL {
+                if self.mask.contains(sig) && !new_mask.contains(sig) {
+                    if let Ok(idx) = usize::try_from(signal_to_darwin_signo(sig))
+                        && let Some(cell) = self.pending_counts.get(idx)
+                    {
+                        cell.set(0);
+                    }
+                    if self.owns_dispositions && sig != Signal::SIGCHLD {
+                        let _ = release_signal_ignore(sig);
+                    }
+                }
+            }
+
             self.mask = new_mask;
             Ok(())
         }
@@ -1189,40 +1313,53 @@ pub mod signal_ext {
                 return Err(OsError::unsupported());
             };
 
-            let mut evs = [Kevent64::default(); 8];
+            let mut evs = [Kevent64::default(); 16];
             let mut total = 0usize;
             while total < out.len() {
-                let cap = (out.len() - total).min(evs.len());
-                let n = match kevent64(
-                    sig_kq,
-                    &[],
-                    evs.get_mut(..cap).unwrap_or(&mut []),
-                    true,
-                    None,
-                ) {
+                let mut drained_any = false;
+                for (signo, cell) in self.pending_counts.iter().enumerate() {
+                    if total >= out.len() {
+                        break;
+                    }
+                    let avail = cell.get();
+                    if avail == 0 {
+                        continue;
+                    }
+                    let Ok(signo_i32) = i32::try_from(signo) else {
+                        cell.set(0);
+                        continue;
+                    };
+                    let Some(sig) = signal_from_darwin_signo(signo_i32) else {
+                        cell.set(0);
+                        continue;
+                    };
+                    let want = (avail as usize).min(out.len().saturating_sub(total));
+                    let mut emitted = 0u32;
+                    for _ in 0..want {
+                        if let Some(dst) = out.get_mut(total) {
+                            *dst = SignalInfo::new(sig);
+                            total += 1;
+                            emitted = emitted.saturating_add(1);
+                            drained_any = true;
+                        }
+                    }
+                    cell.set(avail.saturating_sub(emitted));
+                }
+
+                if total >= out.len() {
+                    break;
+                }
+
+                let n = match kevent64(sig_kq, &[], &mut evs, true, None) {
                     Ok(0) => break,
                     Ok(n) => n,
                     Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                     Err(err) => return Err(err),
                 };
 
-                for ev in evs.iter().take(n) {
-                    if ev.filter != EVFILT_SIGNAL {
-                        continue;
-                    }
-                    #[allow(clippy::cast_possible_truncation)]
-                    let signo = ev.ident as i32;
-                    let Some(sig) = signal_from_darwin_signo(signo) else {
-                        continue;
-                    };
-                    let deliveries = usize::try_from(ev.data.max(1)).unwrap_or(1);
-                    let emit = deliveries.min(out.len().saturating_sub(total));
-                    for _ in 0..emit {
-                        if let Some(dst) = out.get_mut(total) {
-                            *dst = SignalInfo::new(sig);
-                            total += 1;
-                        }
-                    }
+                accumulate_kevent_signals(self, evs.get(..n).unwrap_or(&[]));
+                if !drained_any && n == 0 {
+                    break;
                 }
             }
 
@@ -1839,6 +1976,12 @@ mod process_darwin {
         /// `argv`/`envp` pointer arrays in `scratch`.
         #[allow(clippy::too_many_lines)]
         pub fn spawn_in(&self, scratch: &mut Arena<'_>) -> Result<SpawnedChild, SpawnError> {
+            // XNU has no `PR_SET_PDEATHSIG` equivalent; fail explicitly rather than silently
+            // ignoring `kill_on_parent_death`.
+            if self.kill_on_parent_death.is_some() {
+                return Err(SpawnError::Os(OsError::unsupported()));
+            }
+
             let mut cwd_fd = match self.current_dir {
                 Some(d) => match d.raw_handle() {
                     RawIoHandle::OsFd(fd) => Some(fd),

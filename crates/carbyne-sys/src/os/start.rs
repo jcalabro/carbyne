@@ -28,3 +28,9 @@ pub fn write_stderr_all(bytes: &[u8]) -> Result<(), OsError> {
 pub fn exit(code: i32) -> ! {
     active::os_exit(code)
 }
+
+/// Terminates the process abnormally (`abort()` on Darwin for `CrashReporter`; `exit(101)` on Linux).
+#[inline]
+pub fn abort() -> ! {
+    active::os_abort()
+}

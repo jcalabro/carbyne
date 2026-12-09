@@ -54,7 +54,8 @@ const UDATA_PROC_TAG: u64 = 1u64 << 63;
 const DARWIN_ESRCH: i64 = 3;
 
 const MAX_DISK_WORKERS: usize = 8;
-const DISK_WORKER_STACK_BYTES: usize = 128 * 1024;
+// 256 KiB gives generous headroom for Apple `SecTrustEvaluateWithError` / CoreFoundation offload.
+const DISK_WORKER_STACK_BYTES: usize = 256 * 1024;
 const MAX_SHARED_LISTENERS: usize = 4;
 const DEFAULT_ACCEPT_BATCH: u32 = 8;
 const MAX_MULTISHOT_PER_TICK: usize = 8;
@@ -146,7 +147,10 @@ impl KqueueRemoteWake {
             udata: UDATA_WAKE,
             ext: [0; 2],
         };
-        let _ = os_darwin::kevent64(Fd::from_raw_fd(raw), &[ev], &mut [], true, None)?;
+        if let Err(err) = os_darwin::kevent64(Fd::from_raw_fd(raw), &[ev], &mut [], true, None) {
+            self.pending.store(false, Ordering::SeqCst);
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -394,39 +398,60 @@ impl DarwinSharedTcpListener {
             return;
         }
 
-        let handoff = self.with_state(|st| {
+        self.with_state(|st| {
             if let Some(slot) = st.kq_fds.get_mut(shard_idx) {
                 *slot = -1;
             }
 
             st.active_mask &= !(1u64 << shard_idx);
             if usize::from(st.holder) == shard_idx {
-                Self::transfer_to_next(st, shard_idx)
-            } else {
-                None
+                let _ = Self::transfer_to_next(self.listener_fd, st, shard_idx);
             }
         });
-
-        if let Some(next_kq) = handoff {
-            self.arm_remote_kqueue(next_kq);
-        }
     }
 
-    fn transfer_to_next(st: &mut CoordinatorState, from: usize) -> Option<i32> {
+    fn arm_remote_kqueue_locked(listener_fd: Fd, target_kq: i32) -> Result<(), OsError> {
+        if target_kq < 0 {
+            return Err(OsError::bad_handle());
+        }
+
+        let ch = Kevent64 {
+            ident: u64::from(listener_fd.as_raw_fd().cast_unsigned()),
+            filter: EVFILT_READ,
+            flags: EV_ADD | EV_ENABLE | EV_DISPATCH,
+            fflags: 0,
+            data: 0,
+            udata: UDATA_FD_READ,
+            ext: [0; 2],
+        };
+        let _ = os_darwin::kevent64(Fd::from_raw_fd(target_kq), &[ch], &mut [], true, None)?;
+        Ok(())
+    }
+
+    /// Selects and arms the next active shard's kqueue while holding the coordinator spinlock so
+    /// a remote `kevent64` can never race with `unregister_shard` / kqueue close, and advances
+    /// automatically if arming a peer fails.
+    fn transfer_to_next(listener_fd: Fd, st: &mut CoordinatorState, from: usize) -> bool {
         let mut cur = from;
         while let Some(next) = Self::pick_next_active(st.active_mask, cur) {
-            let kq = st.kq_fds.get(usize::from(next)).copied().unwrap_or(-1);
-            if kq >= 0 {
+            let next_idx = usize::from(next);
+            let kq = st.kq_fds.get(next_idx).copied().unwrap_or(-1);
+            if kq >= 0 && Self::arm_remote_kqueue_locked(listener_fd, kq).is_ok() {
                 st.holder = next;
-                return Some(kq);
+                return true;
             }
 
             st.active_mask &= !(1u64 << next);
-            cur = usize::from(next);
+            if kq < 0
+                && let Some(slot) = st.kq_fds.get_mut(next_idx)
+            {
+                *slot = -1;
+            }
+            cur = next_idx;
         }
 
         st.holder = NO_HOLDER;
-        None
+        false
     }
 
     /// Marks `shard_idx` as having at least one pending `Accept`. Returns `true` if `shard_idx`
@@ -451,15 +476,11 @@ impl DarwinSharedTcpListener {
         })
     }
 
-    /// Rotates the accept token after `shard_idx` completed `>= 1` accepts (or hit batch cap).
-    /// Returns `(keep_self_armed, remote_kq_to_arm)`.
-    pub(crate) fn rotate_after_accept(
-        &self,
-        shard_idx: usize,
-        still_active: bool,
-    ) -> (bool, Option<i32>) {
+    /// Rotates the accept token after `shard_idx` completed `>= 1` accepts (or hit batch cap),
+    /// arming any peer kqueue under the lock. Returns `true` if `shard_idx` retains the token.
+    pub(crate) fn rotate_after_accept(&self, shard_idx: usize, still_active: bool) -> bool {
         if shard_idx >= MAX_SHARDS {
-            return (still_active, None);
+            return still_active;
         }
 
         self.with_state(|st| {
@@ -470,30 +491,29 @@ impl DarwinSharedTcpListener {
             }
 
             if usize::from(st.holder) != shard_idx {
-                return (false, None);
+                return false;
             }
 
             let next = Self::pick_next_active(st.active_mask, shard_idx);
             match next {
                 None => {
                     st.holder = NO_HOLDER;
-                    (false, None)
+                    false
                 }
-                Some(n) if usize::from(n) == shard_idx => (still_active, None),
+                Some(n) if usize::from(n) == shard_idx => still_active,
                 Some(_) => {
-                    let remote = Self::transfer_to_next(st, shard_idx);
-                    if remote.is_some() {
-                        (false, remote)
+                    if Self::transfer_to_next(self.listener_fd, st, shard_idx) {
+                        false
                     } else if still_active {
                         #[allow(clippy::cast_possible_truncation)]
                         {
                             st.holder = shard_idx as u8;
                         }
 
-                        (true, None)
+                        true
                     } else {
                         st.holder = NO_HOLDER;
-                        (false, None)
+                        false
                     }
                 }
             }
@@ -501,37 +521,18 @@ impl DarwinSharedTcpListener {
     }
 
     /// Releases the accept token when `shard_idx` no longer has any pending `Accept` submissions
-    /// (on completion or cancellation). Returns a peer kqueue fd to arm immediately if any.
-    pub(crate) fn on_accept_idle(&self, shard_idx: usize) -> Option<i32> {
+    /// (on completion or cancellation), arming the next active peer under the lock.
+    pub(crate) fn on_accept_idle(&self, shard_idx: usize) {
         if shard_idx >= MAX_SHARDS {
-            return None;
+            return;
         }
 
         self.with_state(|st| {
             st.active_mask &= !(1u64 << shard_idx);
             if usize::from(st.holder) == shard_idx {
-                Self::transfer_to_next(st, shard_idx)
-            } else {
-                None
+                let _ = Self::transfer_to_next(self.listener_fd, st, shard_idx);
             }
-        })
-    }
-
-    pub(crate) fn arm_remote_kqueue(&self, target_kq: i32) {
-        if target_kq < 0 {
-            return;
-        }
-
-        let ch = Kevent64 {
-            ident: u64::from(self.listener_fd.as_raw_fd().cast_unsigned()),
-            filter: EVFILT_READ,
-            flags: EV_ADD | EV_ENABLE | EV_DISPATCH,
-            fflags: 0,
-            data: 0,
-            udata: UDATA_FD_READ,
-            ext: [0; 2],
-        };
-        let _ = os_darwin::kevent64(Fd::from_raw_fd(target_kq), &[ch], &mut [], true, None);
+        });
     }
 }
 
@@ -584,6 +585,13 @@ impl<'a, T: Copy> SpscRing<'a, T> {
     #[inline]
     fn is_empty(&self) -> bool {
         self.head.val.load(Ordering::Acquire) == self.tail.val.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn is_full(&self) -> bool {
+        let tail = self.tail.val.load(Ordering::Relaxed);
+        let head = self.head.val.load(Ordering::Acquire);
+        tail.wrapping_sub(head) > self.mask
     }
 
     #[inline]
@@ -1219,7 +1227,21 @@ impl<'a> DarwinDiskPool<'a> {
         false
     }
 
-    fn drain_completions(&mut self, out: &mut RingBuf<'_, Completion>) -> usize {
+    fn can_accept(&self) -> bool {
+        if self.shut_down || self.num_workers == 0 {
+            return false;
+        }
+        self.channels
+            .iter()
+            .take(self.num_workers)
+            .flatten()
+            .any(|ch| !ch.sub.is_full())
+    }
+
+    fn drain_completions<F>(&mut self, out: &mut RingBuf<'_, Completion>, mut on_done: F) -> usize
+    where
+        F: FnMut(Completion, &mut RingBuf<'_, Completion>),
+    {
         let mut drained = 0usize;
         for w in 0..self.num_workers {
             let Some(Some(ch)) = self.channels.get(w) else {
@@ -1237,6 +1259,7 @@ impl<'a> DarwinDiskPool<'a> {
                 }
 
                 self.total_inflight = self.total_inflight.saturating_sub(1);
+                on_done(comp, out);
                 drained = drained.saturating_add(1);
             }
         }
@@ -1281,6 +1304,7 @@ enum WaitKindSlot {
     Poll,
     Disk,
     Proc,
+    DeferredClose,
 }
 
 #[derive(Clone, Copy)]
@@ -1291,6 +1315,7 @@ struct WaitSlot {
     dma_ptr: *mut u8,
     dma_len: u32,
     fd: i32,
+    fd2: i32,
     in_read_q: bool,
     in_write_q: bool,
     read_prev: u32,
@@ -1307,6 +1332,7 @@ impl WaitSlot {
         dma_ptr: ptr::null_mut(),
         dma_len: 0,
         fd: -1,
+        fd2: -1,
         in_read_q: false,
         in_write_q: false,
         read_prev: NONE_U32,
@@ -1325,6 +1351,9 @@ struct FdEntry {
     write_tail: u32,
     read_armed: bool,
     write_armed: bool,
+    disk_inflight: u32,
+    pending_close: Option<SlotKey>,
+    detached_close: bool,
 }
 
 impl FdEntry {
@@ -1336,6 +1365,9 @@ impl FdEntry {
         write_tail: NONE_U32,
         read_armed: false,
         write_armed: false,
+        disk_inflight: 0,
+        pending_close: None,
+        detached_close: false,
     };
 
     #[inline]
@@ -1349,6 +1381,9 @@ impl FdEntry {
             && self.write_head == NONE_U32
             && !self.read_armed
             && !self.write_armed
+            && self.disk_inflight == 0
+            && self.pending_close.is_none()
+            && !self.detached_close
     }
 }
 
@@ -2592,17 +2627,13 @@ impl<'a> KqueueReactor<'a> {
         if let Some(shared) = shared_listener {
             let sid = self.shard_id.as_usize();
             if accepted_on_shared > 0 || !still_has_readers {
-                let (keep_self, remote_kq) = shared.rotate_after_accept(sid, still_has_readers);
+                let keep_self = shared.rotate_after_accept(sid, still_has_readers);
                 if keep_self
                     && let Some(e) = self.fd_table.get_mut(fd_idx)
                     && !e.read_armed
                 {
                     e.read_armed = true;
                     self.queue_arm_fd(fd, EVFILT_READ);
-                }
-
-                if let Some(rkq) = remote_kq {
-                    shared.arm_remote_kqueue(rkq);
                 }
             } else if still_has_readers
                 && let Some(e) = self.fd_table.get_mut(fd_idx)
@@ -2751,10 +2782,21 @@ impl<'a> KqueueReactor<'a> {
         }
     }
 
+    /// Reserves `wait_slots.len() + 16` slots in `synthetic_cqes` so multishot `MORE` bursts
+    /// can never starve terminal completions (close, cancel, disk, error).
+    #[inline]
+    const fn has_multishot_headroom(&self) -> bool {
+        let free = self
+            .synthetic_cqes
+            .capacity()
+            .saturating_sub(self.synthetic_cqes.len());
+        free > self.wait_slots.len().saturating_add(16)
+    }
+
     fn drain_multishot_accept(&mut self, key: SlotKey, fd: i32, max_count: usize) -> (u32, bool) {
         let mut accepted = 0u32;
         for _ in 0..max_count {
-            if self.synthetic_cqes.is_full() {
+            if !self.has_multishot_headroom() {
                 break;
             }
 
@@ -2785,7 +2827,7 @@ impl<'a> KqueueReactor<'a> {
     #[allow(unsafe_code, clippy::cast_possible_truncation)]
     fn drain_multishot_recv(&mut self, key: SlotKey, fd: i32, flags: u32) -> bool {
         for _ in 0..MAX_MULTISHOT_PER_TICK {
-            if self.synthetic_cqes.is_full() {
+            if !self.has_multishot_headroom() {
                 break;
             }
 
@@ -3107,6 +3149,133 @@ impl<'a> KqueueReactor<'a> {
         )
     }
 
+    fn disk_op_fds(op: &OpDescriptor) -> (i32, i32) {
+        match *op {
+            OpDescriptor::ReadAt {
+                handle: RawIoHandle::OsFd(fd),
+                ..
+            }
+            | OpDescriptor::WriteAt {
+                handle: RawIoHandle::OsFd(fd),
+                ..
+            }
+            | OpDescriptor::Fsync {
+                handle: RawIoHandle::OsFd(fd),
+                ..
+            }
+            | OpDescriptor::Fallocate {
+                handle: RawIoHandle::OsFd(fd),
+                ..
+            }
+            | OpDescriptor::Ftruncate {
+                handle: RawIoHandle::OsFd(fd),
+                ..
+            }
+            | OpDescriptor::Fstat {
+                handle: RawIoHandle::OsFd(fd),
+            }
+            | OpDescriptor::OpenAt2 {
+                dir: RawIoHandle::OsFd(fd),
+                ..
+            }
+            | OpDescriptor::StatAt {
+                dir: RawIoHandle::OsFd(fd),
+                ..
+            }
+            | OpDescriptor::UnlinkAt {
+                dir: RawIoHandle::OsFd(fd),
+                ..
+            }
+            | OpDescriptor::MkdirAt {
+                dir: RawIoHandle::OsFd(fd),
+                ..
+            } => (fd.as_raw_fd(), -1),
+            OpDescriptor::RenameAt {
+                old_dir, new_dir, ..
+            } => {
+                let f1 = match old_dir {
+                    RawIoHandle::OsFd(fd) => fd.as_raw_fd(),
+                    _ => -1,
+                };
+                let f2 = match new_dir {
+                    RawIoHandle::OsFd(fd) => fd.as_raw_fd(),
+                    _ => -1,
+                };
+                if f1 == f2 { (f1, -1) } else { (f1, f2) }
+            }
+            _ => (-1, -1),
+        }
+    }
+
+    fn note_disk_op_fd(&mut self, raw_fd: i32) {
+        if raw_fd >= 0
+            && let Some(fd_idx) = self.fd_table.get_or_insert_idx(raw_fd)
+            && let Some(e) = self.fd_table.get_mut(fd_idx)
+        {
+            e.disk_inflight = e.disk_inflight.saturating_add(1);
+        }
+    }
+
+    fn release_disk_op_fd(
+        fd_table: &mut FdTable<'_>,
+        wait_slots: &mut [WaitSlot],
+        out: &mut RingBuf<'_, Completion>,
+        raw_fd: i32,
+    ) {
+        if raw_fd < 0 {
+            return;
+        }
+        let Some(fd_idx) = fd_table.find_idx(raw_fd) else {
+            return;
+        };
+        let (should_close, pending_close_key) = if let Some(e) = fd_table.get_mut(fd_idx) {
+            e.disk_inflight = e.disk_inflight.saturating_sub(1);
+            if e.disk_inflight == 0 && (e.pending_close.is_some() || e.detached_close) {
+                let close_key = e.pending_close.take();
+                e.detached_close = false;
+                (true, close_key)
+            } else {
+                (false, None)
+            }
+        } else {
+            (false, None)
+        };
+
+        if should_close {
+            let res = os_fs::close(Fd::from_raw_fd(raw_fd)).map(|()| 0u32);
+            if let Some(ckey) = pending_close_key {
+                if let Some(ws) = wait_slots.get_mut(ckey.index() as usize)
+                    && ws.kind == WaitKindSlot::DeferredClose
+                    && ws.key == Some(ckey)
+                {
+                    *ws = WaitSlot::EMPTY;
+                }
+                let _ = out.try_push(Completion::for_key(ckey, res, CompletionFlags::NONE));
+            }
+        }
+        fd_table.maybe_remove_idle(fd_idx);
+    }
+
+    fn drain_disk_completions(&mut self) -> usize {
+        let fd_table = &mut self.fd_table;
+        let wait_slots = &mut self.wait_slots;
+        self.disk_pool
+            .drain_completions(&mut self.synthetic_cqes, |comp, out| {
+                if let Some(key) = comp.slot_key()
+                    && !comp.flags.has_more()
+                    && let Some(ws) = wait_slots.get_mut(key.index() as usize)
+                    && ws.kind == WaitKindSlot::Disk
+                    && ws.key == Some(key)
+                {
+                    let f1 = ws.fd;
+                    let f2 = ws.fd2;
+                    *ws = WaitSlot::EMPTY;
+                    Self::release_disk_op_fd(fd_table, wait_slots, out, f1);
+                    Self::release_disk_op_fd(fd_table, wait_slots, out, f2);
+                }
+            })
+    }
+
     fn submit_disk_op(
         &mut self,
         key: SlotKey,
@@ -3125,6 +3294,10 @@ impl<'a> KqueueReactor<'a> {
             return false;
         }
 
+        let (fd1, fd2) = Self::disk_op_fds(&op);
+        self.note_disk_op_fd(fd1);
+        self.note_disk_op_fd(fd2);
+
         if let Some(ws) = self.wait_slots.get_mut(slot_idx) {
             *ws = WaitSlot {
                 kind: WaitKindSlot::Disk,
@@ -3132,7 +3305,8 @@ impl<'a> KqueueReactor<'a> {
                 op,
                 dma_ptr,
                 dma_len,
-                fd: -1,
+                fd: fd1,
+                fd2,
                 in_read_q: false,
                 in_write_q: false,
                 read_prev: NONE_U32,
@@ -3172,18 +3346,51 @@ impl<'a> KqueueReactor<'a> {
                 true
             }
             OpDescriptor::Close { handle } => {
-                let res = match handle {
+                match handle {
                     RawIoHandle::OsFd(fd) => {
-                        self.cleanup_fd_before_close(fd.as_raw_fd());
-                        os_fs::close(fd).map(|()| 0u32)
+                        let raw_fd = fd.as_raw_fd();
+                        self.cleanup_fd_before_close(raw_fd);
+                        // Defer `close(fd)` while disk workers still hold in-flight ops on this
+                        // descriptor so a reused fd integer can never receive a zombie write.
+                        if let Some(fd_idx) = self.fd_table.find_idx(raw_fd)
+                            && let Some(e) = self.fd_table.get_mut(fd_idx)
+                            && e.disk_inflight > 0
+                        {
+                            e.pending_close = Some(key);
+                            if let Some(ws) = self.wait_slots.get_mut(slot_idx) {
+                                *ws = WaitSlot {
+                                    kind: WaitKindSlot::DeferredClose,
+                                    key: Some(key),
+                                    op: sub.op,
+                                    dma_ptr: ptr::null_mut(),
+                                    dma_len: 0,
+                                    fd: raw_fd,
+                                    fd2: -1,
+                                    in_read_q: false,
+                                    in_write_q: false,
+                                    read_prev: NONE_U32,
+                                    read_next: NONE_U32,
+                                    write_prev: NONE_U32,
+                                    write_next: NONE_U32,
+                                };
+                            }
+                            return true;
+                        }
+                        let res = os_fs::close(fd).map(|()| 0u32);
+                        let _ = self.synthetic_cqes.try_push(Completion::for_key(
+                            key,
+                            res,
+                            CompletionFlags::NONE,
+                        ));
                     }
-                    _ => Err(OsError::bad_handle()),
-                };
-                let _ = self.synthetic_cqes.try_push(Completion::for_key(
-                    key,
-                    res,
-                    CompletionFlags::NONE,
-                ));
+                    _ => {
+                        let _ = self.synthetic_cqes.try_push(Completion::for_key(
+                            key,
+                            Err(OsError::bad_handle()),
+                            CompletionFlags::NONE,
+                        ));
+                    }
+                }
                 true
             }
             OpDescriptor::Shutdown { sock, how } => {
@@ -3269,10 +3476,8 @@ impl<'a> KqueueReactor<'a> {
                         });
                         let (n_acc, terminal) = self.drain_multishot_accept(key, raw_fd, cap);
                         if terminal {
-                            if let Some(shared) = shared_opt
-                                && let Some(rkq) = shared.on_accept_idle(sid)
-                            {
-                                shared.arm_remote_kqueue(rkq);
+                            if let Some(shared) = shared_opt {
+                                shared.on_accept_idle(sid);
                             }
 
                             return true;
@@ -3281,19 +3486,14 @@ impl<'a> KqueueReactor<'a> {
                         if let Some(shared) = shared_opt
                             && n_acc > 0
                         {
-                            let (keep_self, remote_kq) = shared.rotate_after_accept(sid, true);
-                            let ok = if keep_self {
+                            let keep_self = shared.rotate_after_accept(sid, true);
+                            return if keep_self {
                                 self.park_read_op(slot_idx, key, sub.op, dma_ptr, dma_len, raw_fd)
                             } else {
                                 self.park_read_op_unarmed(
                                     slot_idx, key, sub.op, dma_ptr, dma_len, raw_fd,
                                 )
                             };
-                            if let Some(rkq) = remote_kq {
-                                shared.arm_remote_kqueue(rkq);
-                            }
-
-                            return ok;
                         }
                     } else if let Some(res) = Self::try_accept_one(raw_fd, dma_ptr, dma_len, true) {
                         let _ = self.synthetic_cqes.try_push(Completion::for_key(
@@ -3301,10 +3501,8 @@ impl<'a> KqueueReactor<'a> {
                             res,
                             CompletionFlags::NONE,
                         ));
-                        if let Some(shared) = shared_opt
-                            && let Some(rkq) = shared.on_accept_idle(sid)
-                        {
-                            shared.arm_remote_kqueue(rkq);
+                        if let Some(shared) = shared_opt {
+                            shared.on_accept_idle(sid);
                         }
 
                         return true;
@@ -3422,6 +3620,7 @@ impl<'a> KqueueReactor<'a> {
                         dma_ptr: ptr::null_mut(),
                         dma_len: 0,
                         fd: pid.cast_signed(),
+                        fd2: -1,
                         in_read_q: false,
                         in_write_q: false,
                         read_prev: NONE_U32,
@@ -3488,6 +3687,7 @@ impl<'a> KqueueReactor<'a> {
                 dma_ptr,
                 dma_len,
                 fd,
+                fd2: -1,
                 in_read_q: false,
                 in_write_q: false,
                 read_prev: NONE_U32,
@@ -3534,6 +3734,7 @@ impl<'a> KqueueReactor<'a> {
                 dma_ptr,
                 dma_len,
                 fd,
+                fd2: -1,
                 in_read_q: false,
                 in_write_q: false,
                 read_prev: NONE_U32,
@@ -3573,6 +3774,7 @@ impl<'a> KqueueReactor<'a> {
                 dma_ptr,
                 dma_len,
                 fd,
+                fd2: -1,
                 in_read_q: false,
                 in_write_q: false,
                 read_prev: NONE_U32,
@@ -3625,6 +3827,7 @@ impl<'a> KqueueReactor<'a> {
                 dma_ptr: ptr::null_mut(),
                 dma_len: 0,
                 fd,
+                fd2: -1,
                 in_read_q: false,
                 in_write_q: false,
                 read_prev: NONE_U32,
@@ -3716,6 +3919,23 @@ impl<'a> KqueueReactor<'a> {
             return false;
         }
 
+        if ws.kind == WaitKindSlot::DeferredClose {
+            if let Some(fd_idx) = self.fd_table.find_idx(ws.fd)
+                && let Some(e) = self.fd_table.get_mut(fd_idx)
+                && e.pending_close == Some(target_key)
+            {
+                e.pending_close = None;
+                e.detached_close = true;
+            }
+            self.clear_wait_slot(slot_idx);
+            let _ = self.synthetic_cqes.try_push(Completion::for_key(
+                target_key,
+                Err(OsError::canceled()),
+                CompletionFlags::NONE,
+            ));
+            return true;
+        }
+
         if ws.kind == WaitKindSlot::Proc {
             self.push_change(Kevent64 {
                 ident: u64::from(ws.fd.cast_unsigned()),
@@ -3750,10 +3970,8 @@ impl<'a> KqueueReactor<'a> {
                         self.queue_delete_fd(ws.fd, EVFILT_READ);
                     }
 
-                    if let Some(shared) = self.shared_listener_for(ws.fd)
-                        && let Some(rkq) = shared.on_accept_idle(self.shard_id.as_usize())
-                    {
-                        shared.arm_remote_kqueue(rkq);
+                    if let Some(shared) = self.shared_listener_for(ws.fd) {
+                        shared.on_accept_idle(self.shard_id.as_usize());
                     }
                 }
             }
@@ -3833,7 +4051,7 @@ impl<'a> KqueueReactor<'a> {
         }
 
         let _ = self.executor.drain_external_wakers();
-        let _ = self.disk_pool.drain_completions(&mut self.synthetic_cqes);
+        let _ = self.drain_disk_completions();
 
         // Harvest any ready kernel events non-blockingly (`KEVENT_FLAG_IMMEDIATE`, ~112 ns).
         let _ = self.flush_changes_and_reap_immediate()?;
@@ -3851,15 +4069,6 @@ impl<'a> KqueueReactor<'a> {
                 let Some(cqe) = self.synthetic_cqes.pop() else {
                     break;
                 };
-
-                if let Some(key) = cqe.slot_key()
-                    && !cqe.flags.has_more()
-                    && let Some(ws) = self.wait_slots.get(key.index() as usize)
-                    && ws.kind == WaitKindSlot::Disk
-                    && ws.key == Some(key)
-                {
-                    self.clear_wait_slot(key.index() as usize);
-                }
 
                 self.disk_sched.on_cqe(cqe);
                 if let Some(dst) = self.cqe_scratch.get_mut(n) {
@@ -3880,7 +4089,7 @@ impl<'a> KqueueReactor<'a> {
             }
 
             total_reaped = total_reaped.wrapping_add(n);
-            let _ = self.disk_pool.drain_completions(&mut self.synthetic_cqes);
+            let _ = self.drain_disk_completions();
         }
 
         self.drain_orphaned_opens();
@@ -3910,14 +4119,24 @@ impl<'a> KqueueReactor<'a> {
         let mut staged_batch: [Option<(SlotKey, Submission, *mut u8, u32)>; 64] =
             [const { None }; 64];
 
-        while self.executor.staged_io_count() > 0 && !self.synthetic_cqes.is_full() {
+        while self.executor.staged_io_count() > 0 {
+            let syn_free = self
+                .synthetic_cqes
+                .capacity()
+                .saturating_sub(self.synthetic_cqes.len());
+            let max_batch = syn_free.min(staged_batch.len());
+            if max_batch == 0 {
+                break;
+            }
+
             let mut batch_len = 0usize;
             let ds = &mut self.disk_sched;
+            let disk_can_accept = self.disk_pool.can_accept();
             let mut stalled = false;
 
             let n = self
                 .executor
-                .try_flush_staged_io(64, |view: StagedOpView<'_, '_>| {
+                .try_flush_staged_io(max_batch, |view: StagedOpView<'_, '_>| {
                     if ds.should_schedule(&view.submission.op) {
                         if ds.enqueue(&view) {
                             true
@@ -3925,7 +4144,15 @@ impl<'a> KqueueReactor<'a> {
                             stalled = true;
                             false
                         }
-                    } else if let Some(slot) = staged_batch.get_mut(batch_len) {
+                    } else if (Self::is_disk_op(&view.submission.op)
+                        || matches!(view.submission.op, OpDescriptor::Offload { .. }))
+                        && !disk_can_accept
+                    {
+                        stalled = true;
+                        false
+                    } else if batch_len < max_batch
+                        && let Some(slot) = staged_batch.get_mut(batch_len)
+                    {
                         *slot = Some((view.key, view.submission, view.dma_ptr, view.dma_len));
                         batch_len += 1;
                         true

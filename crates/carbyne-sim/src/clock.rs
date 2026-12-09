@@ -35,6 +35,7 @@ pub struct SimNodeClock {
     anchor_local_ns: u64,
     rate_ppm: u64,
     cur_local_ns: u64,
+    total_suspended_ns: u64,
 }
 
 impl SimNodeClock {
@@ -56,6 +57,7 @@ impl SimNodeClock {
             anchor_local_ns: cfg.boot_offset_ns,
             rate_ppm,
             cur_local_ns: cfg.boot_offset_ns,
+            total_suspended_ns: 0,
         }
     }
 
@@ -88,16 +90,17 @@ impl SimNodeClock {
         *self = Self::new(global_ns, cfg);
     }
 
-    /// Freezes the node-local monotonic clock across an app-suspension interval ending at
-    /// `resume_global`, advancing only the global anchor so subsequent ticks resume from the
-    /// pre-suspension monotonic instant while cluster boot/wall time jumped forward.
+    /// Freezes the node-local monotonic clock across an app-suspension interval of `gap_ns` ending
+    /// at `resume_global`, advancing the global anchor and wall-clock suspension offset so
+    /// monotonic uptime stays frozen while wall/boot time advances by `gap_ns`.
     #[inline]
-    pub const fn apply_suspension(&mut self, resume_global: Instant) {
+    pub const fn apply_suspension(&mut self, resume_global: Instant, gap_ns: u64) {
         let resume_ns = resume_global.as_nanos();
         if resume_ns > self.anchor_global_ns {
             self.anchor_global_ns = resume_ns;
             self.anchor_local_ns = self.cur_local_ns;
         }
+        self.total_suspended_ns = self.total_suspended_ns.saturating_add(gap_ns);
     }
 
     /// Updates and returns the node-local [`Instant`] corresponding to `global`.
@@ -169,6 +172,6 @@ impl Clock for SimNodeClock {
 
     #[inline]
     fn unix_now(&self) -> UnixTimestamp {
-        UnixTimestamp::from_unix_nanos(self.cur_local_ns)
+        UnixTimestamp::from_unix_nanos(self.cur_local_ns.saturating_add(self.total_suspended_ns))
     }
 }

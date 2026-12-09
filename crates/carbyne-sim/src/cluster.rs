@@ -315,6 +315,7 @@ struct NodePartition {
     part_bytes: usize,
     online: bool,
     boot_epoch: u32,
+    suspended_since_ns: u64,
     suspended_until_ns: u64,
     clock: SimNodeClock,
 }
@@ -427,6 +428,7 @@ impl<'a> SimEngine<'a> {
                 part_bytes,
                 online: false,
                 boot_epoch: 0,
+                suspended_since_ns: 0,
                 suspended_until_ns: 0,
                 clock: SimNodeClock::new(
                     0,
@@ -876,6 +878,7 @@ impl<'a> SimEngine<'a> {
 
         if let Some(np) = self.nodes.get_mut(node_id as usize) {
             np.online = false;
+            np.suspended_since_ns = 0;
             np.suspended_until_ns = 0;
         }
 
@@ -903,10 +906,16 @@ impl<'a> SimEngine<'a> {
             return false;
         }
 
-        let _ = np.clock.sync_global(Instant::from_nanos(now));
+        let already_suspended = np.suspended_until_ns > now;
+        if !already_suspended {
+            let _ = np.clock.sync_global(Instant::from_nanos(now));
+            np.suspended_since_ns = now;
+        }
         let resume_at = now.saturating_add(gap_ns);
-        np.suspended_until_ns = np.suspended_until_ns.max(resume_at);
-        self.push_wheel_checked(resume_at, SimEvent::NodeResume { node_id, gap_ns });
+        if resume_at > np.suspended_until_ns {
+            np.suspended_until_ns = resume_at;
+            self.push_wheel_checked(resume_at, SimEvent::NodeResume { node_id, gap_ns });
+        }
         true
     }
 
@@ -1209,18 +1218,27 @@ impl<'a> SimEngine<'a> {
         }
 
         match ev {
-            SimEvent::NodeResume { node_id, gap_ns } => {
+            SimEvent::NodeResume { node_id, .. } => {
                 let Some(node) = self.nodes.get_mut(node_id as usize) else {
                     return;
                 };
                 if !node.online {
+                    node.suspended_since_ns = 0;
                     node.suspended_until_ns = 0;
                     return;
                 }
+                // Ignore superseded earlier resume events if an overlapping `suspend_node`
+                // extended the suspension interval.
+                if at_ns < node.suspended_until_ns || node.suspended_until_ns == 0 {
+                    return;
+                }
+                let total_gap_ns = at_ns.saturating_sub(node.suspended_since_ns);
+                node.suspended_since_ns = 0;
                 node.suspended_until_ns = 0;
-                node.clock.apply_suspension(Instant::from_nanos(at_ns));
+                node.clock
+                    .apply_suspension(Instant::from_nanos(at_ns), total_gap_ns);
 
-                let gap = Duration::from_nanos(gap_ns);
+                let gap = Duration::from_nanos(total_gap_ns);
                 let k_shards = self.cfg.shards_per_node;
                 for s in 0..k_shards {
                     if let Some(s_idx) = self.shard_index(node_id, s)
@@ -2146,14 +2164,14 @@ impl<'a> SimEngine<'a> {
         let global_target = match self.cfg.timer_precision {
             TimerPrecision::Precise => base_global_target,
             TimerPrecision::Coalesced { leeway } => {
-                let leeway_ns = leeway.as_nanos();
-                let slack = if leeway_ns == 0 {
-                    0
-                } else {
-                    self.timer_rng
-                        .range_u64(leeway_ns.saturating_add(1))
-                        .unwrap_or(0)
-                };
+                // Model XNU's unbounded multi-ms coalescing window even when `leeway` is small
+                // so tests catch callers treating `Coalesced` as an upper bound (E14/E28).
+                const MIN_COALESCE_WINDOW_NS: u64 = 4_000_000;
+                let window_ns = leeway.as_nanos().max(MIN_COALESCE_WINDOW_NS);
+                let slack = self
+                    .timer_rng
+                    .range_u64(window_ns.saturating_add(1))
+                    .unwrap_or(0);
                 base_global_target.saturating_add(slack)
             }
         };

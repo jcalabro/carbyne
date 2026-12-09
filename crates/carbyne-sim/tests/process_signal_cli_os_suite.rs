@@ -58,8 +58,7 @@ mod os_tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[allow(clippy::large_types_passed_by_value)]
-    fn restore_signals(saved: carbyne_runtime::signal::SavedDispositions) {
+    const fn restore_signals(saved: carbyne_runtime::signal::SavedDispositions) {
         let _ = saved.restore();
     }
 

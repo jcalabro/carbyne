@@ -510,16 +510,15 @@ def _verify_isa_section(tools: MachoTools, binary: Path) -> None:
             raise ScriptError(f"{binary}: `x18` referenced in __TEXT,__carbyne_isa: {raw.strip()}")
 
 
-def _verify_disassembly(tools: MachoTools, binary: Path, *, is_ios: bool) -> None:
-    out = run_cmd(
-        [str(tools.objdump), "--macho", "-d", "--section=__TEXT,__text", str(binary)]
-    ).stdout
-
+def _scan_text_disassembly(out: str, *, is_ios: bool) -> tuple[list[str], list[str], list[str]]:
     bad_svc: list[str] = []
     bad_x18: list[str] = []
     bad_isa: list[str] = []
 
     for raw in out.splitlines():
+        if "<unknown>" in raw:
+            bad_isa.append(raw.strip())
+            continue
         m = INSN_LINE_RE.match(raw)
         if m is None:
             continue
@@ -530,6 +529,28 @@ def _verify_disassembly(tools: MachoTools, binary: Path, *, is_ios: bool) -> Non
             bad_x18.append(raw.strip())
         if FORBIDDEN_ABOVE_M1_RE.search(insn) or (is_ios and FORBIDDEN_ABOVE_A12_RE.search(insn)):
             bad_isa.append(raw.strip())
+    return bad_svc, bad_x18, bad_isa
+
+
+def _verify_disassembly(tools: MachoTools, binary: Path, *, is_ios: bool) -> None:
+    baseline_cpu = "apple-a12" if is_ios else "apple-m1"
+    res = run_cmd(
+        [
+            str(tools.objdump),
+            "--macho",
+            "-d",
+            f"--mcpu={baseline_cpu}",
+            "--section=__TEXT,__text",
+            str(binary),
+        ]
+    )
+    if "invalid instruction encoding" in res.stderr:
+        raise ScriptError(
+            f"{binary}: instruction above {baseline_cpu} baseline found in __TEXT,__text "
+            f"(llvm-objdump --mcpu={baseline_cpu} reported invalid instruction encoding)"
+        )
+
+    bad_svc, bad_x18, bad_isa = _scan_text_disassembly(res.stdout, is_ios=is_ios)
 
     if bad_svc:
         raise ScriptError(

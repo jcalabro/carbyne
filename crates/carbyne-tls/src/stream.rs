@@ -342,7 +342,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                         }
 
                         if stream.tls.needs_system_trust_verify() {
-                            let res = match Self::prepare_system_trust_dispatch(
+                            let res = match stream.prepare_system_trust_dispatch(
                                 &hs,
                                 io_pool,
                                 cfg,
@@ -529,7 +529,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
                 }
 
                 if stream.tls.needs_system_trust_verify() {
-                    let res = match Self::prepare_system_trust_dispatch(
+                    let res = match stream.prepare_system_trust_dispatch(
                         hs,
                         io_pool,
                         cfg,
@@ -725,12 +725,19 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
 
     #[inline(never)]
     fn prepare_system_trust_dispatch<'rt>(
+        &self,
         hs: &TlsHandshakeScratchWith<C>,
         io_pool: &'rt IoPool<'rt>,
         cfg: &ClientConfig<'_>,
         server_name: &ServerName,
         now: UnixTimestamp,
     ) -> Result<crate::platform::SystemTrustDispatch<'rt>, TlsStreamError> {
+        if matches!(
+            self.conn.raw_handle(),
+            carbyne_io::RawIoHandle::Virtual { .. }
+        ) {
+            return Err(TlsStreamError::Tls(TlsError::UnsupportedSystemTrust));
+        }
         let mut chain = [&[][..]; crate::x509::MAX_CHAIN_DEPTH];
         let count = hs.pending_system_cert_slices(&mut chain);
         crate::platform::prepare_system_trust::<C>(

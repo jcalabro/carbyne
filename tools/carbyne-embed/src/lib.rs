@@ -40,7 +40,7 @@ const NOW_S: i64 = 1_750_000_000;
 #[panic_handler]
 fn embed_panic(_info: &PanicInfo<'_>) -> ! {
     let _ = carbyne::write_stderr_all(b"carbyne-embed panic\n");
-    carbyne::exit(101);
+    os::start::abort()
 }
 
 /// Referenced by prebuilt `libcore`/`libcompiler_builtins` `.eh_frame` CIE descriptors;
@@ -48,7 +48,7 @@ fn embed_panic(_info: &PanicInfo<'_>) -> ! {
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "C" fn rust_eh_personality() -> ! {
-    carbyne::exit(101)
+    os::start::abort()
 }
 
 #[derive(Clone, Copy)]

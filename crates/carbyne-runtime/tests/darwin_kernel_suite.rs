@@ -804,6 +804,66 @@ mod darwin_probes {
         if kq.resume_epoch() != 0 || kq.take_lifecycle_event().is_some() {
             fail(138, b"M4.5 fresh KqueueReactor has unexpected resume event");
         }
+
+        // H4: Darwin pipes set `F_SETNOSIGPIPE` so writing to a closed pipe returns `BrokenPipe`
+        // instead of terminating the process with `SIGPIPE`.
+        let (pr, pw) = carbyne_sys::os::fs::pipe_cloexec()
+            .unwrap_or_else(|_| fail(139, b"H4 pipe_cloexec failed"));
+        let _ = close(pr);
+        match carbyne_sys::os::fs::write(pw, b"x") {
+            Err(e) if e.kind() == ErrorKind::BrokenPipe => {}
+            _ => {
+                let _ = close(pw);
+                fail(140, b"H4 broken pipe write did not return BrokenPipe");
+            }
+        }
+        let _ = close(pw);
+
+        // H5 & M1: refcounted `SignalCap` dispositions + zero dropped signals when batch fills.
+        #[cfg(target_os = "macos")]
+        {
+            use carbyne_runtime::signal::{
+                Signal, SignalCap, SignalInfo, SignalSet, send_signal_to_calling_thread,
+            };
+
+            let mask = SignalSet::empty()
+                .with(Signal::SIGUSR1)
+                .and_then(|s| s.with(Signal::SIGUSR2))
+                .unwrap_or_else(|_| fail(141, b"H5 SignalSet build failed"));
+            let (cap1, _) =
+                SignalCap::open_masked(mask).unwrap_or_else(|_| fail(142, b"M1 open cap1 failed"));
+            let (cap2, _) =
+                SignalCap::open_masked(mask).unwrap_or_else(|_| fail(143, b"M1 open cap2 failed"));
+            drop(cap1);
+
+            let _ = send_signal_to_calling_thread(Signal::SIGUSR1);
+            let _ = send_signal_to_calling_thread(Signal::SIGUSR1);
+            let _ = send_signal_to_calling_thread(Signal::SIGUSR2);
+
+            let mut usr1 = 0u32;
+            let mut usr2 = 0u32;
+            let mut one = [SignalInfo::new(Signal::SIGINT); 1];
+            for _ in 0..3 {
+                let n = cap2
+                    .try_recv_batch(&mut one)
+                    .unwrap_or_else(|_| fail(144, b"H5 try_recv_batch failed"));
+                if n != 1 {
+                    fail(145, b"H5 expected 1 buffered signal record per drain");
+                }
+                if one[0].signal == Signal::SIGUSR1 {
+                    usr1 += 1;
+                } else if one[0].signal == Signal::SIGUSR2 {
+                    usr2 += 1;
+                }
+            }
+            if usr1 != 2 || usr2 != 1 {
+                fail(
+                    146,
+                    b"H5 signal dropped when batch filled (expected 2x USR1 + 1x USR2)",
+                );
+            }
+            drop(cap2);
+        }
     }
 
     pub(crate) fn run(args: &ProcessArgs) -> i32 {

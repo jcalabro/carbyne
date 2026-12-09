@@ -196,6 +196,10 @@ pub(crate) fn cache_dir(_buf: &mut [u8]) -> Result<usize, OsError> {
     Err(OsError::unsupported())
 }
 
+pub(crate) fn os_abort() -> ! {
+    os_exit(101)
+}
+
 pub(crate) fn os_exit(_code: i32) -> ! {
     #[cfg(target_arch = "wasm32")]
     {
