@@ -200,6 +200,14 @@ impl<'a, V> SlotMap<'a, V> {
         cur_gen == key.generation.get()
     }
 
+    /// Starts loading the slot `key` names into the cache, ahead of a lookup.
+    #[inline]
+    pub fn prefetch(&self, key: SlotKey) {
+        let idx = key.index as usize;
+        carbyne_sys::cpu::prefetch_read(self.gens.as_slice().as_ptr().wrapping_add(idx));
+        carbyne_sys::cpu::prefetch_read(self.values.as_ptr().wrapping_add(idx));
+    }
+
     /// Inserts `value`, returning its ABA-safe [`SlotKey`], or `FullError(value)` if full.
     #[inline]
     pub fn try_insert(&mut self, value: V) -> Result<SlotKey, FullError<V>> {

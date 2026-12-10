@@ -74,16 +74,18 @@ pub(crate) type ErasedDropFn = unsafe fn(*mut ());
 pub(crate) struct TaskVtable {
     pub(crate) poll_fn: ErasedPollFn,
     pub(crate) drop_fn: Option<ErasedDropFn>,
+    /// Size of `F`, so a frame can be prefetched before it is polled.
+    pub(crate) frame_bytes: usize,
 }
 
-/// 24-byte ready-queue entry bundling `raw_key` with `frame_ptr` and `poll_fn` so fast-burst
-/// dispatch never chases `SlotMap<TaskMeta>` cache lines during `peek` or `poll`.
+/// 24-byte ready-queue entry bundling `raw_key` with `frame_ptr` and the task's vtable so
+/// fast-burst dispatch never chases `SlotMap<TaskMeta>` cache lines during `peek` or `poll`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct ReadyItem {
     pub(crate) raw_key: u64,
     pub(crate) frame_ptr: *mut (),
-    pub(crate) poll_fn: ErasedPollFn,
+    pub(crate) vtable: &'static TaskVtable,
 }
 
 #[allow(unsafe_code)]
@@ -91,12 +93,34 @@ const unsafe fn noop_poll(_frame_ptr: *mut (), _cx: &mut Context<'_>) -> Poll<()
     Poll::Ready(())
 }
 
+static NOOP_VTABLE: TaskVtable = TaskVtable {
+    poll_fn: noop_poll,
+    drop_fn: None,
+    frame_bytes: 0,
+};
+
 impl ReadyItem {
+    /// Most of a frame that is prefetched ahead of its poll: one 1 KiB slab slot.
+    const PREFETCH_MAX_BYTES: usize = 1024;
+
     pub(crate) const EMPTY: Self = Self {
         raw_key: 0,
         frame_ptr: ptr::null_mut(),
-        poll_fn: noop_poll,
+        vtable: &NOOP_VTABLE,
     };
+
+    /// Starts loading the task's frame into the cache. A resumed future reads state from all
+    /// over its frame, and with many tasks none of it is still cached.
+    #[inline]
+    pub(crate) fn prefetch_frame(&self) {
+        let base = self.frame_ptr.cast::<u8>().cast_const();
+        let bytes = self.vtable.frame_bytes.min(Self::PREFETCH_MAX_BYTES);
+        let mut off = 0usize;
+        while off < bytes {
+            carbyne_sys::cpu::prefetch_read(base.wrapping_add(off));
+            off += 64;
+        }
+    }
 }
 
 impl fmt::Debug for ReadyItem {
@@ -122,6 +146,7 @@ impl<F: Future<Output = ()>> VtableHolder<F> {
     const VTABLE: TaskVtable = TaskVtable {
         poll_fn: poll_erased::<F>,
         drop_fn: erased_drop_for::<F>(),
+        frame_bytes: size_of::<F>(),
     };
 }
 

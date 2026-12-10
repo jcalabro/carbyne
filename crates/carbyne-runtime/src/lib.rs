@@ -366,6 +366,9 @@ const FAST_OUT_YIELD: u8 = 1;
 const FAST_OUT_WAIT: u8 = 2;
 const FAST_OUT_DONE: u8 = 3;
 
+/// How many jobs ahead of the one being polled a fast burst prefetches.
+const FAST_BURST_PREFETCH_AHEAD: usize = 4;
+
 struct FastBurstState {
     items: [ReadyItem; 64],
     raw_ring_consumed: [u8; 64],
@@ -1002,7 +1005,7 @@ impl<'a> ShardCtx<'a> {
                                     *slot = ReadyItem {
                                         raw_key: raw,
                                         frame_ptr: f_ptr,
-                                        poll_fn: poll_erased::<F>,
+                                        vtable,
                                     };
                                 }
 
@@ -1079,7 +1082,7 @@ impl<'a> ShardCtx<'a> {
                                     ReadyItem {
                                         raw_key: raw,
                                         frame_ptr: f_ptr,
-                                        poll_fn: poll_erased::<F>,
+                                        vtable,
                                     },
                                 );
 
@@ -1232,7 +1235,7 @@ impl<'a> ShardCtx<'a> {
                                 *slot = ReadyItem {
                                     raw_key: raw,
                                     frame_ptr: f_ptr,
-                                    poll_fn: poll_erased::<F>,
+                                    vtable,
                                 };
                             }
 
@@ -1309,7 +1312,7 @@ impl<'a> ShardCtx<'a> {
                                 ReadyItem {
                                     raw_key: raw,
                                     frame_ptr: f_ptr,
-                                    poll_fn: poll_erased::<F>,
+                                    vtable,
                                 },
                             );
 
@@ -1439,7 +1442,7 @@ impl<'a> ShardCtx<'a> {
                 self.state.debug_header,
                 task_key,
                 frame_ptr,
-                poll_erased::<F>,
+                vtable,
                 group,
                 origin,
                 spawn_pc,
@@ -1516,7 +1519,7 @@ impl<'a> ShardCtx<'a> {
                 self.state.debug_header,
                 task_key,
                 frame_ptr,
-                poll_erased::<F>,
+                vtable,
                 group,
                 SlabOrigin::TypedPool,
                 spawn_pc,
@@ -1569,7 +1572,7 @@ impl<'a> ShardCtx<'a> {
         waker_page: &WakerPage<'a>,
         task_key: SlotKey,
         frame_ptr: *mut (),
-        poll_fn: ErasedPollFn,
+        vtable: &'static TaskVtable,
         group: SchedGroupId,
         origin: SlabOrigin,
         spawn_pc: usize,
@@ -1588,7 +1591,7 @@ impl<'a> ShardCtx<'a> {
             ReadyItem {
                 raw_key,
                 frame_ptr,
-                poll_fn,
+                vtable,
             },
         );
     }
@@ -1601,7 +1604,7 @@ impl<'a> ShardCtx<'a> {
         dbg: &ShardDebugHeader,
         task_key: SlotKey,
         frame_ptr: *mut (),
-        poll_fn: ErasedPollFn,
+        vtable: &'static TaskVtable,
         group: SchedGroupId,
         origin: SlabOrigin,
         spawn_pc: usize,
@@ -1609,7 +1612,7 @@ impl<'a> ShardCtx<'a> {
         scope_key: Option<ScopeKey>,
     ) {
         Self::register_fast_unscoped(
-            ex, waker_page, task_key, frame_ptr, poll_fn, group, origin, spawn_pc, span_id,
+            ex, waker_page, task_key, frame_ptr, vtable, group, origin, spawn_pc, span_id,
         );
 
         if let Some(sk) = scope_key {
@@ -1672,7 +1675,7 @@ impl<'a> ShardCtx<'a> {
                 ReadyItem {
                     raw_key: task_key.to_u64(),
                     frame_ptr: meta.frame_ptr,
-                    poll_fn: meta.vtable.poll_fn,
+                    vtable: meta.vtable,
                 },
             )
         };
@@ -3770,6 +3773,12 @@ impl<'a> ShardExecutor<'a> {
             let mut wake_len = 0usize;
             let mut ext_len = 0usize;
             self.state.with_io(|table| {
+                // With many operations in flight their slots are not cached. Asking for the
+                // whole chunk first lets the misses overlap.
+                for &cqe in chunk {
+                    table.prefetch_completion(cqe);
+                }
+
                 for &cqe in chunk {
                     if commit_kernel_dma {
                         // SAFETY: Only set by `unsafe fn reap_kernel_completions`, whose caller
@@ -3809,6 +3818,15 @@ impl<'a> ShardExecutor<'a> {
 
             if wake_len > 0 {
                 self.state.with_exec(|ex| {
+                    // With many tasks a woken one's table entry and header are not cached.
+                    // Asking for the whole batch first lets the misses overlap.
+                    for tk in wake_keys.iter().take(wake_len).flatten() {
+                        ex.tasks.prefetch(*tk);
+                        carbyne_sys::cpu::prefetch_read(
+                            ex.headers.as_ptr().wrapping_add(tk.index() as usize),
+                        );
+                    }
+
                     for &tk_opt in wake_keys.iter().take(wake_len) {
                         if let Some(tk) = tk_opt {
                             let _ = ShardCtx::wake_in_exec(ex, tk);
@@ -4165,6 +4183,13 @@ impl<'a> ShardExecutor<'a> {
                     break;
                 };
 
+                let ahead_idx = idx.wrapping_add(FAST_BURST_PREFETCH_AHEAD);
+                if ahead_idx < job_count
+                    && let Some(ahead) = fb_ref.items.get(ahead_idx)
+                {
+                    ahead.prefetch_frame();
+                }
+
                 let raw = item.raw_key;
 
                 state.current_task_raw.set(raw);
@@ -4179,7 +4204,7 @@ impl<'a> ShardExecutor<'a> {
                 // SAFETY: Exclusive during this single-threaded poll of `slot_idx`.
                 let cx_mut = unsafe { &mut *ctx_cell.get() };
                 // SAFETY: `frame_ptr` is pinned in its `UnsafeCell` slot; `ExecCore` is NOT borrowed!
-                let res = unsafe { (item.poll_fn)(item.frame_ptr, cx_mut) };
+                let res = unsafe { (item.vtable.poll_fn)(item.frame_ptr, cx_mut) };
 
                 let self_yield = state.self_yielded.get();
                 polled = polled.wrapping_add(1);
@@ -4657,7 +4682,7 @@ impl<'a> ShardExecutor<'a> {
                 return Some(NextJob {
                     key: cand_key,
                     frame_ptr: cand_item.frame_ptr,
-                    poll_fn: cand_item.poll_fn,
+                    poll_fn: cand_item.vtable.poll_fn,
                     waker,
                 });
             }
@@ -4706,7 +4731,7 @@ impl<'a> ShardExecutor<'a> {
                         ReadyItem {
                             raw_key: task_key.to_u64(),
                             frame_ptr: meta.frame_ptr,
-                            poll_fn: meta.vtable.poll_fn,
+                            vtable: meta.vtable,
                         },
                     ));
                 }

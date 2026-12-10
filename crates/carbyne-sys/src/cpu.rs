@@ -223,6 +223,32 @@ fn detect_and_cache(hwcap: usize, hwcap2: usize) -> CpuFeatures {
     detected
 }
 
+/// Hints that the cache line at `ptr` is about to be read. Never faults, whatever `ptr` is.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub fn prefetch_read<T>(ptr: *const T) {
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
+    // SAFETY: SSE is part of the `x86_64` baseline, and a prefetch reads no memory.
+    #[allow(unsafe_code)]
+    unsafe {
+        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(ptr.cast());
+    }
+
+    // SAFETY: `prfm` is a hint: it reads no memory and never faults.
+    #[cfg(all(not(miri), target_arch = "aarch64"))]
+    #[allow(unsafe_code)]
+    unsafe {
+        core::arch::asm!(
+            "prfm pldl1keep, [{p}]",
+            p = in(reg) ptr,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+
+    #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    let _ = ptr;
+}
+
 #[cfg(miri)]
 fn detect_impl(_hwcap: usize, _hwcap2: usize) -> CpuFeatures {
     #[cfg(target_arch = "x86_64")]

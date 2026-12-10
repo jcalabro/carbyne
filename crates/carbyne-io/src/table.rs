@@ -2009,6 +2009,14 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         self.complete_cqe_slow(key, cqe)
     }
 
+    /// Starts loading the slot `cqe` completes into the cache, ahead of completing it.
+    #[inline]
+    pub fn prefetch_completion(&self, cqe: Completion) {
+        if let Some(key) = cqe.slot_key() {
+            self.slots.prefetch(key);
+        }
+    }
+
     /// Processes a single [`Completion`] from the kernel or simulator (`16`-byte hot-slot update!).
     #[inline]
     pub fn complete_cqe(&mut self, cqe: Completion) -> CompletionDisposition {
