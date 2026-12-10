@@ -1516,6 +1516,9 @@ pub struct LinuxUring<'a> {
     tier3_pending_direct: &'a mut [u32],
     active_tier3_direct: u32,
     sidecars: &'a mut [OpSidecar],
+    /// Slots whose completion is rewritten from their sidecar: a `statx` to decode or an
+    /// `openat2` under `BENEATH`. Reaping reads a sidecar only when its bit is set.
+    fixups: BitSet<'a>,
     rearms: &'a mut [RearmKind],
     active_rearms: u32,
     pending_rearms: RingBuf<'a, SlotKey>,
@@ -1598,6 +1601,7 @@ impl<'a> LinuxUring<'a> {
             let timeout_ts = arena.alloc_val(KernelTimespec::default())?;
             let tier3_pending_direct = arena.alloc_with(max_ops, |_| u32::MAX)?;
             let sidecars = arena.alloc_with(max_ops, |_| OpSidecar::zeroed())?;
+            let fixups = BitSet::new_in(arena, max_ops)?;
             let rearms = arena.alloc_with(max_ops, |_| RearmKind::None)?;
             let pending_rearms = RingBuf::new_in(arena, ring_cap)?;
             let synthetic_cqes = RingBuf::new_in(arena, ring_cap.max(64))?;
@@ -1795,6 +1799,7 @@ impl<'a> LinuxUring<'a> {
                     tier3_pending_direct,
                     active_tier3_direct: 0,
                     sidecars,
+                    fixups,
                     rearms,
                     active_rearms: 0,
                     pending_rearms,
@@ -2556,6 +2561,10 @@ impl<'a> LinuxUring<'a> {
                 sc.open_how = linux_how;
                 sc.open_beneath = how.resolve_flags().contains(ResolveFlags::BENEATH);
                 sc.stat_buf_ptr = ptr::null_mut();
+                if sc.open_beneath {
+                    let _ = self.fixups.set(slot_idx);
+                }
+
                 sqe.opcode = IORING_OP_OPENAT2;
                 sqe.fd = dfd.as_raw_fd();
                 sqe.addr = dma_ptr.addr() as u64;
@@ -2592,6 +2601,7 @@ impl<'a> LinuxUring<'a> {
                 if let Some(sc) = self.sidecars.get_mut(slot_idx) {
                     sc.stat_buf_ptr = dma_ptr;
                     sc.open_beneath = false;
+                    let _ = self.fixups.set(slot_idx);
                 }
 
                 sqe.opcode = IORING_OP_STATX;
@@ -2609,6 +2619,7 @@ impl<'a> LinuxUring<'a> {
                 if let Some(sc) = self.sidecars.get_mut(slot_idx) {
                     sc.stat_buf_ptr = dma_ptr;
                     sc.open_beneath = false;
+                    let _ = self.fixups.set(slot_idx);
                 }
 
                 sqe.opcode = IORING_OP_STATX;
@@ -3139,6 +3150,7 @@ impl<'a> LinuxUring<'a> {
                     Completion::from_raw_linux_cqe(raw_cqe.user_data, raw_cqe.res, raw_cqe.flags);
 
                 if let Some(key) = comp.slot_key()
+                    && self.fixups.clear_bit(key.index() as usize)
                     && let Some(sc) = self.sidecars.get_mut(key.index() as usize)
                 {
                     let stat_ptr = sc.stat_buf_ptr;
