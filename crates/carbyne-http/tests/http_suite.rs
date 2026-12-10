@@ -4690,8 +4690,8 @@ fn run_buffer_economy(
 fn test_buffer_economy_dst(args: &ProcessArgs) -> Result<(), i32> {
     // Always park: twelve idle connections on sixteen buffers hold none of them.
     run_buffer_economy(args, 101, 12, 0)?;
-    // Always hold: each idle connection keeps its read and write buffer.
-    run_buffer_economy(args, 0, 4, 8)
+    // Always hold: each idle connection keeps its read buffer and gives back its write buffer.
+    run_buffer_economy(args, 0, 4, 4)
 }
 
 fn run(args: &ProcessArgs) -> Result<(), i32> {

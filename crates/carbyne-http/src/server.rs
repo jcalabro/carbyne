@@ -2324,7 +2324,15 @@ impl<'a> HttpServer<'a> {
         tls: bool,
         deadline: Option<Deadline>,
     ) -> ReadBuf {
-        if may_park && stream.is_empty() && self.io_pool.available_local() < self.idle_reserve {
+        let idle = may_park && stream.is_empty();
+
+        // Between requests a cleartext connection keeps only its read buffer. Its write buffer
+        // goes back, so the next response on the shard reuses one that is still cached.
+        if idle && !tls {
+            tx.release();
+        }
+
+        if idle && self.io_pool.available_local() < self.idle_reserve {
             tx.release();
             drop(stream.take_buf());
 
