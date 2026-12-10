@@ -164,7 +164,10 @@ impl KqueueRemoteWake {
 
     #[inline]
     fn clear_pending(&self) {
-        self.pending.store(false, Ordering::SeqCst);
+        // A swap, not a store: reading the waker's `swap(true)` is what orders its queue
+        // write before the `Acquire` check the reactor makes next. A plain store may leave
+        // that check stale, and the reactor would sleep with work queued.
+        let _ = self.pending.swap(false, Ordering::SeqCst);
     }
 
     #[inline]
