@@ -12,12 +12,12 @@
 //!    [`ThreadStack`], and [`scope`] tracks an intrusive stack list so even `core::mem::forget`
 //!    on a [`ScopeJoinHandle`] joins every child thread before `'scope` borrows end.
 
+use carbyne_sys::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering, fence};
 use core::cell::UnsafeCell;
 use core::fmt;
 use core::marker::PhantomData;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use carbyne_alloc::{
     Align, GuardPolicy, HugePagePolicy, MapConfig, MapError, MemoryMap, PrefaultPolicy,
@@ -164,6 +164,15 @@ impl ThreadStack {
     pub fn into_memory_map(self) -> MemoryMap {
         self.map
     }
+
+    /// Returns the `[lo, hi)` virtual address range of the stack's usable region.
+    #[must_use]
+    #[inline]
+    pub fn usable_address_range(&mut self) -> (usize, usize) {
+        let (base, len) = self.map.raw_usable_region();
+        let lo = base.as_ptr().addr();
+        (lo, lo.saturating_add(len))
+    }
 }
 
 #[repr(C, align(64))]
@@ -275,7 +284,7 @@ where
             .common
             .state
             .store(STATE_AFFINITY_ERR, Ordering::Release);
-        core::sync::atomic::fence(Ordering::SeqCst);
+        fence(Ordering::SeqCst);
         return 1;
     }
 
@@ -289,7 +298,7 @@ where
         .common
         .state
         .store(STATE_FINISHED_OK, Ordering::Release);
-    core::sync::atomic::fence(Ordering::SeqCst);
+    fence(Ordering::SeqCst);
     0
 }
 
@@ -300,7 +309,7 @@ unsafe fn join_os_thread(common_ptr: *mut StackCommon) {
 
     if common.join_started.swap(true, Ordering::AcqRel) {
         while common.join_done.load(Ordering::Acquire) == 0 {
-            let _ = carbyne_sys::os::wait::wait_on_u32(&common.join_done, 0, None);
+            let _ = carbyne_sys::os::wait::wait_on_u32(common.join_done.as_raw(), 0, None);
         }
     } else {
         // SAFETY: Single winner takes `os_handle` written before `spawn_into_stack_raw` returned.
@@ -310,10 +319,10 @@ unsafe fn join_os_thread(common_ptr: *mut StackCommon) {
         }
 
         common.join_done.store(1, Ordering::Release);
-        let _ = carbyne_sys::os::wait::wake_all(&common.join_done);
+        let _ = carbyne_sys::os::wait::wake_all(common.join_done.as_raw());
     }
 
-    core::sync::atomic::fence(Ordering::SeqCst);
+    fence(Ordering::SeqCst);
     let _ = common.state.load(Ordering::Acquire);
 }
 
@@ -441,7 +450,7 @@ where
         carbyne_sys::os::thread::spawn_on_stack(
             usable_base.as_ptr(),
             stack_len,
-            &ctrl.frame.common.tid_slot,
+            ctrl.frame.common.tid_slot.as_raw(),
             &raw const ctrl.frame.common.start,
         )
     };

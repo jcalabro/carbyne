@@ -35,6 +35,8 @@ workloads = [
 ]
 # Memory ledger snapshots; see `carbyne-alloc`.
 mem-ledger = ["carbyne-alloc/mem-ledger"]
+# Deterministic concurrency exploration engine and hooks.
+explore = ["carbyne-sys/explore", "carbyne-io/explore", "carbyne-runtime/explore"]
 
 [dependencies]
 carbyne-sys = { workspace = true }
@@ -102,6 +104,11 @@ harness = false
 [[test]]
 name = "golden_digests"
 harness = false
+
+[[test]]
+name = "explore_suite"
+harness = false
+required-features = ["explore"]
 
 [[bench]]
 name = "rt_bench"

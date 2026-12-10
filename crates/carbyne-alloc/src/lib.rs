@@ -309,6 +309,18 @@ unsafe impl<T> Zeroable for *mut T {}
 #[allow(unsafe_code)]
 unsafe impl<T> Zeroable for AtomicPtr<T> {}
 
+impl_zeroable_primitives!(
+    carbyne_sys::sync::atomic::AtomicBool,
+    carbyne_sys::sync::atomic::AtomicI32,
+    carbyne_sys::sync::atomic::AtomicU32,
+    carbyne_sys::sync::atomic::AtomicU64,
+    carbyne_sys::sync::atomic::AtomicUsize,
+);
+
+// SAFETY: `carbyne_sys::sync::atomic::AtomicPtr<T>` is `#[repr(transparent)]` over `core::sync::atomic::AtomicPtr<T>`.
+#[allow(unsafe_code)]
+unsafe impl<T> Zeroable for carbyne_sys::sync::atomic::AtomicPtr<T> {}
+
 /// Marker trait for types whose [`Option`] niche uses the all-zero bit pattern for `None`,
 /// enabling `Option<Self>: Zeroable` across downstream crates under Rust's orphan rules.
 ///

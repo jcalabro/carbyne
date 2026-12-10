@@ -1,3 +1,4 @@
+use carbyne_sys::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::cell::{Cell, UnsafeCell};
 use core::fmt;
 use core::marker::PhantomData;
@@ -5,7 +6,6 @@ use core::mem::{self, ManuallyDrop, MaybeUninit};
 use core::ops::{Bound, Deref, DerefMut, RangeBounds};
 use core::ptr::{self, NonNull};
 use core::slice;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use carbyne_alloc::{Align, AllocError, Arena, Gauge};
 use carbyne_collections::CapError;

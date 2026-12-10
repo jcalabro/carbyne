@@ -22,6 +22,8 @@ default = []
 hosted = ["carbyne-sys/hosted"]
 # Memory ledger snapshots; see `carbyne-alloc`.
 mem-ledger = ["carbyne-alloc/mem-ledger"]
+# Deterministic concurrency exploration hooks.
+explore = ["carbyne-sys/explore", "carbyne-io/explore"]
 
 [dependencies]
 carbyne-sys = { workspace = true }

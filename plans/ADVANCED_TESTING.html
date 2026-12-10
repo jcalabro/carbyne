@@ -663,6 +663,16 @@
         regression coverage, the hand-written Dekker models in <code>smp_suite.rs</code> are deleted,
         and <code>just explore</code> is wired into <code>just ci</code>.
       </p>
+      <h3>Progress</h3>
+      <p>
+        <strong>Done.</strong> Built the full SC + RC11 concurrency exploration system:
+      </p>
+      <ul>
+        <li><strong>Layout-preserving seam (<code>feature = "explore"</code>):</strong> Added <code>carbyne_sys::sync::atomic</code> (<code>#[repr(transparent)]</code> wrappers over <code>core::sync::atomic::*</code> plus <code>fence</code> and <code>spin_loop</code>), <code>carbyne_sys::sync::explore</code> (<code>ExploreHandler</code>, <code>ExploreLock</code>, <code>with_explore_handler</code>), and <code>os::wait</code> hooks. Migrated <code>SmpMesh</code>, <code>WakerTable</code>/<code>WakerPage</code>, <code>IoPool</code>, <code>WaitBarrier</code>, and <code>thread/mod.rs</code> with zero overhead in default builds and all <code>SmpMesh</code> 128 B <code>const</code> layout assertions preserved.</li>
+        <li><strong>SC + RC11 explorer in <code>carbyne-sim</code> (<code>#![forbid(unsafe_code)]</code>):</strong> Added <code>ConcurrencyExplorer</code> (Source-DPOR, Preemption-Bounded DFS, PCT, Replay, RC11 per-address store-history / vector-clock / <code>SeqCst</code>-fence checking, automatic preemption shrinking, and <code>#[track_caller]</code> line-by-line failure transcripts) and bumped <code>ScheduleExplorer</code> depth to 256.</li>
+        <li><strong>Real concurrency bug caught &amp; fixed:</strong> On its very first run, <code>waker_partial_drain_sc</code> caught a real lost-wakeup / permanent slot-wedge bug in <code>WakerPage::drain_woken_batch</code> (<code>crates/carbyne-runtime/src/waker.rs</code>) on schedule #4 (1 preemption, &lt;1 ms): the partial-word drain branch cleared <code>SLOT_WOKEN_BIT</code> before clearing the corresponding bit in <code>remote_words</code>, allowing a concurrent <code>waker_wake_by_ref</code> to re-set <code>SLOT_WOKEN_BIT</code> and have its word bit wiped out. Fixed by clearing <code>remote_words</code> via <code>fetch_and</code> before calling <code>take_valid_woken</code>, and verified exhaustively under both SC and RC11.</li>
+        <li><strong>Suite &amp; CI:</strong> Added <code>crates/carbyne-sim/tests/explore_suite.rs</code> covering self-tests (SC race refutation + replay, RC11 broken-Dekker refutation vs <code>SeqCst</code> Dekker pass), <code>SmpMesh</code> 3-thread Dekker + multi-message fast-path, capacity-2 SPSC wrap-around, <code>WakerTable</code> partial/full/ABA/unregister races, <code>SmpMesh</code> shutdown vs <code>park_on_futex</code>, <code>IoPool</code> foreign drops, <code>WaitBarrier</code> 2-generation reuse &amp; <code>arrive_aborted</code>, and 4-shard PCT under RC11. Deleted the hand-written Dekker models from <code>smp_suite.rs</code> and wired <code>just explore</code> into <code>just ci</code>.</li>
+      </ul>
     </section>
 
     <section id="saw">

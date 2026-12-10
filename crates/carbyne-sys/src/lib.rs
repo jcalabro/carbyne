@@ -22,6 +22,7 @@ pub mod mem;
 pub mod os;
 pub mod process;
 pub mod signal;
+pub mod sync;
 pub(crate) mod sys;
 pub mod topology;
 

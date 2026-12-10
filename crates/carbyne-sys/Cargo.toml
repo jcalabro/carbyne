@@ -22,6 +22,8 @@ default = []
 # Opt-in for hosted `std` + `libc` binaries (e.g. external C crypto providers) so `carbyne-sys`
 # does not define a duplicate `#[panic_handler]` or freestanding `memcpy`/`getauxval` symbols.
 hosted = []
+# Deterministic concurrency exploration hooks on `carbyne_sys::sync::atomic` and `os::wait`.
+explore = []
 
 [dev-dependencies]
 carbyne-prop = { workspace = true }

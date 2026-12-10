@@ -219,6 +219,11 @@ mutants-diff base="HEAD" *args="":
         -C --target -C {{host_target}} \
         --build-timeout 30 --minimum-test-timeout 3 --timeout-multiplier 4 {{args}}
 
+# Run exhaustive SC Source-DPOR + RC11 weak-memory concurrency exploration suite
+explore *args="":
+    bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo clippy -p carbyne-sys -p carbyne-io -p carbyne-runtime -p carbyne-sim --features explore --target {{host_target}} --lib --test explore_suite -- -D warnings
+    bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo test --profile fast-opt -p carbyne-sim --features explore --test explore_suite --target {{host_target}} -- --nocapture {{args}}
+
 # Run property test suites continuously with fresh seeds for a chosen duration (e.g. `just soak 30s` or `just soak 5m carbyne-collections`)
 soak duration="60s" *args="":
     bash ./scripts/with-nix-env.sh default {{linker_probe}} uv run --no-project --script ./scripts/soak.py --target {{host_target}} {{duration}} {{args}}
@@ -280,8 +285,8 @@ check-lld:
     bash ./scripts/with-nix-env.sh default ld.lld cargo test --config 'target.{{host_target}}.linker="ld.lld"' --target-dir target/lld -p carbyne-sys -p carbyne --target {{host_target}} --tests
     bash ./scripts/with-nix-env.sh default ld.lld cargo test --config .cargo/no-pie.toml --config 'target.{{host_target}}.linker="ld.lld"' --target-dir target/lld-no-pie -p carbyne-sys -p carbyne --target {{host_target}} --tests
 
-# Run full local CI suite (checks, non-PIE checks, lld link checks, 5-gate crypto audit, 5-gate TLS audit, multi-tool interop, Miri, and QEMU matrix)
-ci: check check-no-pie check-lld verify-crypto verify-tls verify-interop miri test-qemu
+# Run full local CI suite (checks, explore, non-PIE checks, lld link checks, 5-gate crypto audit, 5-gate TLS audit, multi-tool interop, Miri, and QEMU matrix)
+ci: check explore check-no-pie check-lld verify-crypto verify-tls verify-interop miri test-qemu
 
 # Dry-run packaging and publishing every workspace crate to crates.io in dependency order
 publish-dry-run:

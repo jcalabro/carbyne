@@ -23,6 +23,8 @@
 pub mod cli;
 pub mod clock;
 pub mod cluster;
+#[cfg(feature = "explore")]
+pub mod concur;
 pub mod explore;
 pub mod fault;
 #[cfg(feature = "workloads")]
@@ -46,6 +48,12 @@ pub use cli::{
 };
 pub use clock::{SimClockConfig, SimNodeClock};
 pub use cluster::{DeadlockReport, RunOutcome, SimConfig, SimEngine, SimEvent, WaitCycleEdge};
+#[cfg(feature = "explore")]
+pub use concur::{
+    ConcurConfig, ConcurFailure, ConcurScope, ConcurSpawner, ConcurSummary, ConcurrencyExplorer,
+    ExploreStrategy, FailureKind, MAX_CONCUR_DECISIONS, MAX_CONCUR_THREADS, MAX_CONCUR_TRACE,
+    MemoryModel, TraceEvent,
+};
 pub use explore::{ExploreCursor, ExploreSummary, MAX_EXPLORE_DEPTH, ScheduleExplorer};
 pub use fault::{
     FAULT_KIND_COUNT, FaultController, FaultFilter, FaultKind, RecordedFault, SwarmProfile,

@@ -1,6 +1,8 @@
+use carbyne_sys::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering, spin_loop,
+};
 use core::cell::UnsafeCell;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, RawWaker, RawWakerVTable, Waker};
 
 use carbyne_alloc::{AllocError, Arena};
@@ -118,7 +120,7 @@ impl WakerRegistry {
 
         // Wait for any in-flight `waker_wake_by_ref` / `waker_clone` readers to exit before freeing `'a`.
         while (slot.readers_alive.load(Ordering::Acquire) & !ALIVE_BIT) != 0 {
-            core::hint::spin_loop();
+            spin_loop();
         }
 
         slot.page.store(ptr::null_mut(), Ordering::Release);
@@ -417,24 +419,34 @@ impl WakerPage<'_> {
             } else {
                 let mut mask_to_clear = 0u64;
                 let mut scan = cur;
-                while scan != 0 && count < cap {
+                let mut selected = 0usize;
+                while scan != 0 && selected < rem_cap {
                     let tz = scan.trailing_zeros();
                     let bit = 1u64 << tz;
                     scan &= !bit;
                     mask_to_clear |= bit;
-                    let slot_idx = base | tz;
+                    selected = selected.wrapping_add(1);
+                }
 
+                // Clear the selected bits in `remote_words` BEFORE clearing `SLOT_WOKEN_BIT` so a
+                // concurrent `waker_wake_by_ref` cannot re-set `SLOT_WOKEN_BIT` and have its word
+                // bit wiped out by a trailing `fetch_and`.
+                let prev = word.fetch_and(!mask_to_clear, Ordering::Acquire);
+                if (prev & !mask_to_clear) != 0 {
+                    more_remain = true;
+                }
+
+                let mut taken = prev & mask_to_clear;
+                while taken != 0 && count < cap {
+                    let tz = taken.trailing_zeros();
+                    taken &= taken - 1;
+                    let slot_idx = base | tz;
                     if self.take_valid_woken(slot_idx)
                         && let Some(dst) = out.get_mut(count)
                     {
                         *dst = slot_idx;
                         count = count.wrapping_add(1);
                     }
-                }
-
-                let prev = word.fetch_and(!mask_to_clear, Ordering::Acquire);
-                if (prev & !mask_to_clear) != 0 {
-                    more_remain = true;
                 }
             }
         }
@@ -583,5 +595,68 @@ impl<'a> WakerTable<'a> {
 impl Drop for WakerTable<'_> {
     fn drop(&mut self) {
         self.unregister();
+    }
+}
+
+/// Exploration-only access to [`WakerTable`] for exhaustive interleaving tests.
+#[cfg(feature = "explore")]
+#[derive(Debug)]
+pub struct ExploreWakerTable<'a>(WakerTable<'a>);
+
+// SAFETY: `ExploreWakerTable` never exposes `WakerTable::contexts`; all exposed operations
+// act solely on `WakerPage`'s atomic fields and `WAKER_REGISTRY`.
+#[cfg(feature = "explore")]
+#[allow(unsafe_code, clippy::non_send_fields_in_send_ty)]
+unsafe impl Send for ExploreWakerTable<'_> {}
+// SAFETY: See above.
+#[cfg(feature = "explore")]
+#[allow(unsafe_code)]
+unsafe impl Sync for ExploreWakerTable<'_> {}
+
+#[cfg(feature = "explore")]
+impl core::fmt::Debug for WakerTable<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WakerTable")
+            .field("reg_idx", &self.reg_idx)
+            .field("registered", &self.registered)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "explore")]
+impl<'a> ExploreWakerTable<'a> {
+    pub fn new_in(
+        arena: &mut Arena<'a>,
+        max_tasks: u32,
+        notify: Option<&'a dyn RemoteWakeNotify>,
+    ) -> Result<Self, AllocError> {
+        Ok(Self(WakerTable::new_in(arena, max_tasks, notify)?))
+    }
+
+    pub fn bind_task_slot(&self, slot_idx: u32, generation: u32) {
+        self.0.page().bind_task_slot(slot_idx, generation);
+    }
+
+    pub fn clear_task_slot(&self, slot_idx: u32) {
+        self.0.page().clear_task_slot(slot_idx);
+    }
+
+    #[must_use]
+    pub fn clone_waker(&self, slot_idx: usize) -> Option<Waker> {
+        self.0.waker_slice().get(slot_idx).cloned()
+    }
+
+    #[must_use]
+    pub fn drain_woken_batch(&self, out: &mut [u32]) -> usize {
+        self.0.page().drain_woken_batch(out)
+    }
+
+    #[must_use]
+    pub fn has_pending(&self) -> bool {
+        self.0.has_pending()
+    }
+
+    pub fn unregister(&mut self) {
+        self.0.unregister();
     }
 }

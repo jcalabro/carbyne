@@ -1,6 +1,9 @@
 //! Hardware `N × N` lock-free batched SPSC [`SmpMesh`] with `128 B` cache-line-pair isolation
 //! and `SeqCst` Dekker `AWAKE` / `SLEEPING` cross-shard wakeups (`IORING_OP_MSG_RING` / `eventfd` / `futex`).
 
+use carbyne_sys::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering, fence,
+};
 use core::cell::{Cell, RefCell, UnsafeCell};
 use core::fmt;
 use core::future::Future;
@@ -8,7 +11,6 @@ use core::marker::PhantomData;
 use core::mem::{MaybeUninit, needs_drop};
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll};
 
 use crate::{ShardCtx, TimerClass, WaitReason};
@@ -766,7 +768,7 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
             }
         }
 
-        let _ = carbyne_sys::os::wait::wake_one(&node.sleep_state);
+        let _ = carbyne_sys::os::wait::wake_one(node.sleep_state.as_raw());
     }
 }
 
@@ -883,7 +885,7 @@ impl<'mesh, 'a, M: Send + 'a> SmpEndpoint<'mesh, 'a, M> {
 
         if let Some(node) = self.mesh.shards.get(self.shard.as_usize()) {
             let _ = carbyne_sys::os::wait::wait_on_u32(
-                &node.sleep_state,
+                node.sleep_state.as_raw(),
                 STATE_SLEEPING,
                 timeout.map(Duration::as_nanos),
             );
@@ -1254,7 +1256,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
                 .pending_senders_mask
                 .fetch_or(my_bit, Ordering::SeqCst);
         } else {
-            core::sync::atomic::fence(Ordering::SeqCst);
+            fence(Ordering::SeqCst);
             if (dst_node.pending_senders_mask.load(Ordering::SeqCst) & my_bit) == 0 {
                 let _ = dst_node
                     .pending_senders_mask
@@ -1358,7 +1360,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         let new_head = head.wrapping_add(to_read as u32);
         cons.local_head.set(new_head);
         cons.head_published.store(new_head, Ordering::Release);
-        core::sync::atomic::fence(Ordering::SeqCst);
+        fence(Ordering::SeqCst);
 
         if cons.sender_waiting.load(Ordering::SeqCst)
             && cons.sender_waiting.swap(false, Ordering::SeqCst)
@@ -1427,7 +1429,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         let new_head = head.wrapping_add(to_read as u32);
         cons.local_head.set(new_head);
         cons.head_published.store(new_head, Ordering::Release);
-        core::sync::atomic::fence(Ordering::SeqCst);
+        fence(Ordering::SeqCst);
 
         if cons.sender_waiting.load(Ordering::SeqCst)
             && cons.sender_waiting.swap(false, Ordering::SeqCst)
@@ -1498,7 +1500,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         // Store `head_published` with `Release` (buffered `mov` rather than shared-line `xchg`!)
         // followed by a thread-local `SeqCst` fence (`lock or [rsp], 0`) before checking `sender_waiting`.
         cons.head_published.store(new_head, Ordering::Release);
-        core::sync::atomic::fence(Ordering::SeqCst);
+        fence(Ordering::SeqCst);
 
         if cons.sender_waiting.load(Ordering::SeqCst)
             && cons.sender_waiting.swap(false, Ordering::SeqCst)
@@ -1555,7 +1557,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
         let mut senders = my_node.pending_senders_mask.swap(0, Ordering::SeqCst);
         if senders != 0 {
             // Pair with sender's `fence(SeqCst)` when `my_bit` was already set under C++20 memory model.
-            core::sync::atomic::fence(Ordering::SeqCst);
+            fence(Ordering::SeqCst);
             woken = woken.wrapping_add(wake_all_in_cell(&my_node.any_recv_waiters, &mut wpool));
 
             while senders != 0 {
@@ -1571,7 +1573,7 @@ impl<'ep, 'mesh, 'a, M: Send + 'a> SmpLocal<'ep, 'mesh, 'a, M> {
 
         let mut freed = my_node.space_freed_mask.swap(0, Ordering::SeqCst);
         if freed != 0 {
-            core::sync::atomic::fence(Ordering::SeqCst);
+            fence(Ordering::SeqCst);
             while freed != 0 {
                 let dst_idx = freed.trailing_zeros() as usize;
                 freed &= freed - 1;

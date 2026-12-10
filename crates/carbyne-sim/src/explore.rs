@@ -2,7 +2,7 @@
 
 use carbyne_alloc::{Arena, Scratch};
 
-pub const MAX_EXPLORE_DEPTH: usize = 32;
+pub const MAX_EXPLORE_DEPTH: usize = 256;
 
 #[derive(Debug, Clone, Copy)]
 struct ChoiceFrame {

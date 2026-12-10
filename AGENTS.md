@@ -55,5 +55,6 @@ Run `just --list` inside the dev shell for every recipe.
 - Memory ledger (`mem-ledger` feature, off by default): `just check-mem-ledger` gates it; `carbyne_http_server --mem-ledger PATH` and `carbyne_sim --flagship --mem-ledger` write JSON Lines snapshots of every arena, scratch, and pool; `just mem-ledger-report <file>` summarizes one.
 - Mutation testing: `just mutants <crate> [-f <file>]` (per-crate or per-file), `just mutants-diff` (fast diff-only).
 - Property tests: shared `carbyne-prop` harness, replay from the printed seed; `just soak [duration] [crates...]`.
+- Schedule exploration: `just explore` (SC Source-DPOR + RC11 weak-memory + PCT on real lock-free code; supports `CARBYNE_EXPLORE_REPLAY=...` and `CARBYNE_EXPLORE_FILTER=...`).
 
 See [plans/ADVANCED_TESTING.html](plans/ADVANCED_TESTING.html) for what each one is for.

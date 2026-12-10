@@ -71,6 +71,8 @@ pub use task::{
     InlineSlabConfig, MAX_INLINE_TASK_BYTES, MEDIUM_TASK_BYTES, SMALL_TASK_BYTES, TASK_SLAB_ALIGN,
     TaskId, TaskPool,
 };
+#[cfg(feature = "explore")]
+pub use waker::ExploreWakerTable;
 pub use waker::RemoteWakeNotify;
 
 /// Active `IoPool` buffer registration mode reported by [`OsReactor::register_io_pool`].
