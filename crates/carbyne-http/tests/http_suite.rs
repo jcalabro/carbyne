@@ -4329,6 +4329,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
 }
 
 /// `ServerPools` capacities are used as given, and `arena_bytes` bounds what the server carves.
+#[cfg(not(miri))]
 fn test_server_pools_sizing(args: &ProcessArgs) -> Result<(), i32> {
     let plain = ServerPools::for_connections(9, false);
     check(plain.h2_sessions == 9 && plain.tls_sessions == 0, 1200)?;
@@ -4694,6 +4695,7 @@ fn test_buffer_economy_dst(args: &ProcessArgs) -> Result<(), i32> {
 }
 
 fn run(args: &ProcessArgs) -> Result<(), i32> {
+    #[cfg(not(miri))]
     test_server_pools_sizing(args)?;
     test_h1_invariants()?;
     test_hpack_and_h2_invariants()?;
