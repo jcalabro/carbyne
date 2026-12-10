@@ -15,7 +15,8 @@ const fn check(cond: bool, code: i32) -> Result<(), i32> {
 
 fn small_map(bytes: usize) -> Result<MemoryMap, i32> {
     let cfg = MapConfig {
-        page_size: 4096,
+        // Apple Silicon has 16 KiB pages and refuses a 4 KiB map.
+        page_size: carbyne_sys::os::mem::page_size(),
         min_align: Align::PAGE_4K,
         guard: GuardPolicy::None,
         huge_pages: HugePagePolicy::None,
