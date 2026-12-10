@@ -30,59 +30,6 @@
             toolchain.minimal.override {
               extensions = [ "miri" "rust-src" ];
             });
-          # Kani is not in nixpkgs, so we package the upstream release archive. Its compiler
-          # links against one exact nightly, named in the archive's `rust-toolchain-version`.
-          # Bump the version, the three hashes and the nightly date together, then re-check
-          # the `--ignore-global-asm` flag in the justfile and the `not(kani)` gate on the
-          # panic handler in carbyne-sys.
-          kaniVersion = "0.68.0";
-          kaniNightly = "2026-08-21";
-          kaniArchives = {
-            x86_64-linux = {
-              triple = "x86_64-unknown-linux-gnu";
-              hash = "sha256-MuK0hNc+3gu/ZKLPCHnEJZQiSX2K7E7mfUSN6a54Q9M=";
-            };
-            aarch64-linux = {
-              triple = "aarch64-unknown-linux-gnu";
-              hash = "sha256-AELSaIvxVQJw3vSnnJaq7qE4YxgYy0q1SAEg8tUalCw=";
-            };
-            aarch64-darwin = {
-              triple = "aarch64-apple-darwin";
-              hash = "sha256-pdOaXV50glOlU6pi8pXGw5coeSeijl4yaR1/8u2gw5g=";
-            };
-          };
-          kaniToolchain = pkgs.rust-bin.nightly.${kaniNightly}.minimal.override {
-            extensions = [ "rust-src" "rustc-dev" "llvm-tools" ];
-          };
-          kani = pkgs.stdenv.mkDerivation {
-            pname = "kani";
-            version = kaniVersion;
-            src = pkgs.fetchurl {
-              url = "https://github.com/model-checking/kani/releases/download/kani-${kaniVersion}/kani-${kaniVersion}-${kaniArchives.${system}.triple}.tar.gz";
-              hash = kaniArchives.${system}.hash;
-            };
-            nativeBuildInputs = pkgs.lib.optionals isLinux [ pkgs.autoPatchelfHook ];
-            # `kaniToolchain` is here so autoPatchelf can resolve `librustc_driver`.
-            buildInputs = pkgs.lib.optionals isLinux [ pkgs.stdenv.cc.cc.lib kaniToolchain ];
-            dontConfigure = true;
-            dontBuild = true;
-            dontStrip = true;
-            # kani-driver finds its files relative to its own path, expects the nightly at
-            # `toolchain/`, and picks cargo-plugin mode from the name it is invoked as.
-            installPhase = ''
-              mkdir -p $out/bin $out/libexec
-              cp -r . $out/libexec/kani
-              ln -s ${kaniToolchain} $out/libexec/kani/toolchain
-              for name in kani cargo-kani; do
-                cat > $out/bin/$name <<EOF
-              #!${pkgs.runtimeShell}
-              export PATH="$out/libexec/kani/bin:${kaniToolchain}/bin:\$PATH"
-              exec -a $name "$out/libexec/kani/bin/kani-driver" "\$@"
-              EOF
-                chmod +x $out/bin/$name
-              done
-            '';
-          };
           python = pkgs.python314;
           pythonEnv = {
             PYTHONDONTWRITEBYTECODE = "1";
@@ -156,18 +103,6 @@
               pkgs.mold-unwrapped
             ];
             buildInputs = darwinBuildInputs;
-          } // pythonEnv);
-
-          kani = pkgs.mkShellNoCC ({
-            packages = [
-              kani
-              kaniToolchain
-              pkgs.just
-              # For `just kani-mutants`.
-              python
-              pkgs.uv
-              pkgs.cargo-mutants
-            ];
           } // pythonEnv);
 
           crypto = pkgs.mkShell ({

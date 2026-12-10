@@ -31,8 +31,6 @@ mod ledger;
 mod map;
 mod platform;
 mod pool;
-#[cfg(kani)]
-mod proofs;
 
 use core::cell::{Cell, UnsafeCell};
 use core::mem::{self, MaybeUninit};

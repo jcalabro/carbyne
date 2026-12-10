@@ -120,7 +120,6 @@ just --list             # view all commands
 just check              # fmt, lint, feature matrix, build, tests, ELF/Mach-O audits
 just fast carbyne-http  # quick inner loop for one crate
 just miri               # strict-provenance Miri (Stacked & Tree Borrows)
-just kani               # Kani model checker over the unsafe core data structures
 ```
 
 ## A Note on Crypto Libraries

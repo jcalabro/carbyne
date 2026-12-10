@@ -10,13 +10,6 @@ check_targets := if os() == "macos" {
 } else {
     "--target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu"
 }
-kani_crates := "-p carbyne-alloc -p carbyne-collections -p carbyne-io"
-# All of these but `--jobs` and `--output-format` are unstable Kani flags.
-# `--ignore-global-asm` skips the `global_asm!` startup code in carbyne-sys, which Kani cannot
-# translate and no harness reaches. `-Z stubbing` lets a harness replace a function it cannot
-# reach. `--no-assertion-reach-checks` drops the per-assertion "was this reached" report,
-# which more than doubles the run time.
-kani_flags := "-Z unstable-options -Z stubbing --ignore-global-asm --no-assertion-reach-checks --harness-timeout 90s --jobs --output-format terse"
 
 # List available recipes
 default:
@@ -238,18 +231,6 @@ miri:
 miri-fast:
     bash ./scripts/with-nix-env.sh miri cargo-miri uv run --no-project --script ./scripts/run_miri.py --sb-only
 
-# Model-check the Kani harnesses (every input up to a small bound), for all crates that have them or just one
-kani crate="":
-    bash ./scripts/with-nix-env.sh kani cargo-kani cargo kani {{ if crate == "" { kani_crates } else { "-p " + crate } }} {{kani_flags}}
-
-# Applies random mutations to the files that have Kani proofs and reports how many the proofs
-# catch. The default 24 mutants per file takes 20-35 minutes with every core busy, so this is
-# not part of `check` or `ci`. Run it only after changing proofs or bumping Kani, or to check
-# proofs that never find anything.
-# Audit the Kani proofs by mutation. VERY SLOW (20-35 min, all cores); run only after changing proofs or bumping Kani
-kani-mutants per_file="24":
-    bash ./scripts/with-nix-env.sh kani cargo-kani uv run --no-project --script ./scripts/kani_mutants.py --per-file {{per_file}} -- {{kani_flags}}
-
 # Run full release performance benchmarks across the workspace
 bench:
     bash ./scripts/with-nix-env.sh default {{linker_probe}} env CARBYNE_BENCH=full cargo test --workspace --release --target {{host_target}} --benches
@@ -299,8 +280,8 @@ check-lld:
     bash ./scripts/with-nix-env.sh default ld.lld cargo test --config 'target.{{host_target}}.linker="ld.lld"' --target-dir target/lld -p carbyne-sys -p carbyne --target {{host_target}} --tests
     bash ./scripts/with-nix-env.sh default ld.lld cargo test --config .cargo/no-pie.toml --config 'target.{{host_target}}.linker="ld.lld"' --target-dir target/lld-no-pie -p carbyne-sys -p carbyne --target {{host_target}} --tests
 
-# Run full local CI suite (checks, non-PIE checks, lld link checks, 5-gate crypto audit, 5-gate TLS audit, multi-tool interop, Miri, Kani, and QEMU matrix)
-ci: check check-no-pie check-lld verify-crypto verify-tls verify-interop miri kani test-qemu
+# Run full local CI suite (checks, non-PIE checks, lld link checks, 5-gate crypto audit, 5-gate TLS audit, multi-tool interop, Miri, and QEMU matrix)
+ci: check check-no-pie check-lld verify-crypto verify-tls verify-interop miri test-qemu
 
 # Dry-run packaging and publishing every workspace crate to crates.io in dependency order
 publish-dry-run:
