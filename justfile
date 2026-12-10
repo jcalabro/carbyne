@@ -47,11 +47,10 @@ check-features:
     bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo check -p carbyne-http --no-default-features --target {{host_target}}
     bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo check -p carbyne-sim --no-default-features --target {{host_target}}
 
-# Lint, test, and Miri the `mem-ledger` feature, which the default recipes build switched off
+# Lint and test the `mem-ledger` feature, which the default recipes build switched off (`just miri` covers it under Miri)
 check-mem-ledger:
     bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo clippy --workspace --features carbyne-alloc/mem-ledger --target {{host_target}} --lib --bins --tests --benches --examples -- -D warnings
     bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo test -p carbyne-alloc -p carbyne-io -p carbyne-runtime -p carbyne-http -p carbyne-sim --features carbyne-alloc/mem-ledger --target {{host_target}} --tests
-    bash ./scripts/with-nix-env.sh miri cargo-miri uv run --no-project --script ./scripts/run_miri.py --package carbyne-alloc --features mem-ledger
 
 # Summarize a mem-ledger JSON Lines file (from `carbyne_http_server --mem-ledger PATH` or `carbyne_sim --flagship --mem-ledger`)
 mem-ledger-report file:
@@ -234,6 +233,7 @@ soak duration="60s" *args="":
 # Run Miri with strict provenance (Stacked & Tree Borrows) in parallel across workspace test suites
 miri:
     bash ./scripts/with-nix-env.sh miri cargo-miri just miri-inner
+    bash ./scripts/with-nix-env.sh miri cargo-miri just miri-inner --package carbyne-alloc --features mem-ledger
 
 # Fast workspace Miri pass (Stacked Borrows only across all crates, ~15-25s)
 miri-fast:

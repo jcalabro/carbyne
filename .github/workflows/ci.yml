@@ -20,7 +20,7 @@ jobs:
   check:
     name: Check (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: read
     strategy:
@@ -133,6 +133,10 @@ jobs:
 
       - name: Run Miri
         run: nix develop --no-write-lock-file .#miri --command just miri-inner --shard ${{ matrix.shard }}/3
+
+      - name: Run Miri on the mem-ledger feature
+        if: matrix.shard == 1
+        run: nix develop --no-write-lock-file .#miri --command just miri-inner --package carbyne-alloc --features mem-ledger
 
   qemu:
     name: QEMU (${{ matrix.label }})
