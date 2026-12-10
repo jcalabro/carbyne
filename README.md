@@ -131,7 +131,7 @@ If you need audited or FIPS cryptography, disable the `native` / `crypto-native`
 
 ## Security Disclosures
 
-If you discover or suspect any security issues, please send an email to security@microscope.dev. We will respond promptly. See SECURITY.md for more info.
+If you discover or suspect any security issues, please send an email to security@microscope.dev. We will respond promptly. See [SECURITY.md](SECURITY.md) for more info.
 
 ## License
 
