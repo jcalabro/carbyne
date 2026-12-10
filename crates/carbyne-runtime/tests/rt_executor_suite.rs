@@ -1762,6 +1762,138 @@ fn test_timer_budgets(map: &mut MemoryMap) -> Result<(), i32> {
     check(ctx.active_tasks() == 0, 315)
 }
 
+/// A task's I/O deadlines share one alarm, and each still expires on time.
+fn test_task_alarm(map: &mut MemoryMap) -> Result<(), i32> {
+    const fn ms(n: u64) -> Instant {
+        Instant::from_nanos(n * 1_000_000)
+    }
+
+    let stage = Cell::new(0u32);
+    let mut arena = map.arena();
+    let mut cfg = ShardConfig::new(ShardId::new(1), Seed::from_u64(0x7134));
+    cfg.max_tasks = 4;
+    cfg.max_scopes = 1;
+    cfg.max_timers = 1;
+    cfg.max_inflight_io = 4;
+    cfg.inline_slabs = InlineSlabConfig::new(4, 2, 2);
+    let mut exec = arena.carve_shard_executor(cfg).map_err(|_| 400)?;
+    let ctx = exec.ctx();
+
+    let wait = move |id: u32, until_ms: u64| {
+        let handle = RawIoHandle::Virtual { id, generation: 1 };
+        ctx.poll_ready(handle, Interest::READABLE, Some(Deadline::at(ms(until_ms))))
+    };
+    let timed_out =
+        |res: Result<u32, OsError>| matches!(res, Err(e) if e.kind() == ErrorKind::TimedOut);
+
+    let st = &stage;
+    ctx.spawn(async move {
+        // Completes, leaving the alarm armed for 50 ms.
+        if wait(60, 50).await.is_ok() {
+            st.set(1);
+        }
+
+        // A deadline before the alarm moves it earlier.
+        if timed_out(wait(61, 10).await) {
+            st.set(2);
+        }
+
+        // Completes, leaving the alarm armed for 80 ms.
+        if wait(62, 80).await.is_ok() {
+            st.set(3);
+        }
+
+        // A deadline after the alarm: the alarm fires first, then is armed again.
+        if timed_out(wait(63, 200).await) {
+            st.set(4);
+        }
+
+        // Completes; the task ends with its alarm armed for 500 ms.
+        if wait(64, 500).await.is_ok() {
+            st.set(5);
+        }
+    })
+    .map_err(|_| 401)?
+    .detach();
+
+    let complete_staged = |exec: &mut ShardExecutor<'_>| -> Result<(), i32> {
+        let mut key = None;
+        let _ = exec.flush_staged_io(8, |v| key = Some(v.key));
+        let cqe = Completion::for_key(key.ok_or(402)?, Ok(1), CompletionFlags::NONE);
+        let _ = exec.reap_completions(&[cqe]);
+        let _ = exec.poll_ready_tasks(8);
+        Ok(())
+    };
+
+    let _ = exec.poll_ready_tasks(8);
+    complete_staged(&mut exec)?;
+    check(stage.get() == 1, 403)?;
+
+    check(exec.advance_time(ms(9)) == 0, 404)?;
+    let _ = exec.poll_ready_tasks(8);
+    check(stage.get() == 1, 405)?;
+    check(exec.advance_time(ms(10)) == 1, 406)?;
+    let _ = exec.poll_ready_tasks(8);
+    check(stage.get() == 2, 407)?;
+
+    complete_staged(&mut exec)?;
+    check(stage.get() == 3, 408)?;
+
+    check(exec.advance_time(ms(80)) == 1, 409)?;
+    let _ = exec.poll_ready_tasks(8);
+    check(stage.get() == 3, 410)?;
+    check(exec.advance_time(ms(199)) == 0, 411)?;
+    let _ = exec.poll_ready_tasks(8);
+    check(stage.get() == 3, 412)?;
+    check(exec.advance_time(ms(200)) == 1, 413)?;
+    let _ = exec.poll_ready_tasks(8);
+    check(stage.get() == 4, 414)?;
+
+    complete_staged(&mut exec)?;
+    check(stage.get() == 5 && ctx.active_tasks() == 0, 415)?;
+
+    // The next task takes the same slot. The alarm left there is not its own, so it arms
+    // one for its deadline, whether that is earlier or later.
+    ctx.spawn(async move {
+        if timed_out(wait(65, 300).await) {
+            st.set(6);
+        }
+    })
+    .map_err(|_| 416)?
+    .detach();
+    let _ = exec.poll_ready_tasks(8);
+    check(exec.advance_time(ms(300)) == 1, 417)?;
+    let _ = exec.poll_ready_tasks(8);
+    check(stage.get() == 6 && ctx.active_tasks() == 0, 418)?;
+    check(exec.advance_time(ms(500)) == 0, 419)?;
+
+    ctx.spawn(async move {
+        if wait(66, 600).await.is_ok() {
+            st.set(7);
+        }
+    })
+    .map_err(|_| 420)?
+    .detach();
+    let _ = exec.poll_ready_tasks(8);
+    complete_staged(&mut exec)?;
+    check(stage.get() == 7 && ctx.active_tasks() == 0, 421)?;
+
+    ctx.spawn(async move {
+        if timed_out(wait(67, 900).await) {
+            st.set(8);
+        }
+    })
+    .map_err(|_| 422)?
+    .detach();
+    let _ = exec.poll_ready_tasks(8);
+    check(exec.advance_time(ms(600)) == 0, 423)?;
+    let _ = exec.poll_ready_tasks(8);
+    check(stage.get() == 7, 424)?;
+    check(exec.advance_time(ms(900)) == 1, 425)?;
+    let _ = exec.poll_ready_tasks(8);
+    check(stage.get() == 8 && ctx.active_tasks() == 0, 426)
+}
+
 #[cfg(not(miri))]
 #[inline(never)]
 #[allow(clippy::large_stack_arrays)]
@@ -1831,6 +1963,7 @@ fn run_all(args: ProcessArgs) -> Result<(), i32> {
             let mut m = MemoryMap::with_config(256 * 1024, cfg).map_err(|_| 1)?;
             test_sync_primitives_and_fuzz(&mut m, &runner)?;
             run_fresh(128 * 1024, test_timer_budgets)?;
+            run_fresh(128 * 1024, test_task_alarm)?;
         }
 
         if part == 0 || part == 5 {
@@ -1860,6 +1993,7 @@ fn run_all(args: ProcessArgs) -> Result<(), i32> {
             test_qos_anti_starvation(map)?;
             test_sync_primitives_and_fuzz(map, &runner)?;
             test_timer_budgets(map)?;
+            test_task_alarm(map)?;
             test_wakers_debug_root_and_hard_crash(map)?;
             test_nursery_and_stationary_fifo_invariants(map)?;
             test_adversarial_sp1_gauntlet(map)?;

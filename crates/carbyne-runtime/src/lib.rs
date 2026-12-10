@@ -214,8 +214,8 @@ pub struct ShardConfig {
     pub max_tasks: u32,
     pub max_scopes: u32,
     pub inline_slabs: InlineSlabConfig,
-    /// Concurrent sleeps and `sync` deadlines. Deadlines on I/O do not count: each in-flight
-    /// operation has its own timer slot.
+    /// Concurrent sleeps and `sync` deadlines. Deadlines on I/O do not count: each task and
+    /// each in-flight operation has its own timer slot.
     pub max_timers: u32,
     pub timer_tick: Duration,
     pub max_inflight_io: u32,
@@ -342,20 +342,38 @@ struct TimerWaiterSlot {
 
 /// Which budget a timer is charged to.
 ///
-/// The wheel holds `max_timers + max_inflight_io` slots. An in-flight I/O operation has at most
-/// one deadline timer, so `Io` timers always fit and only `Task` timers can run out.
+/// The wheel holds `max_timers + max_inflight_io + max_tasks` slots. An in-flight I/O operation
+/// has at most one deadline timer and a task slot at most one alarm, so `Io` and `Alarm` timers
+/// always fit and only `Task` timers can run out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TimerClass {
     /// Sleeps and deadlines on `sync` primitives; bounded by `ShardConfig::max_timers`.
     Task,
-    /// The deadline of one in-flight I/O operation.
+    /// The deadline of one in-flight I/O operation awaited outside a task.
     Io,
+    /// The alarm one task shares between its I/O deadlines.
+    Alarm,
+}
+
+/// The one timer a task keeps armed for the I/O deadlines it is waiting on.
+///
+/// A connection starts an operation with a deadline for every request and response. Arming
+/// and cancelling a timer for each costs more than the operation's own bookkeeping, and the
+/// deadlines almost never expire. The alarm stays armed across operations instead: it is
+/// re-armed only when it fires or when a deadline falls before it.
+#[derive(Clone, Copy)]
+struct TaskAlarm {
+    owner: Option<SlotKey>,
+    token: Option<TimerToken>,
+    at: Instant,
 }
 
 struct TimerCore<'a> {
     wheel: TimerWheel<'a>,
     slots: &'a mut [TimerWaiterSlot],
     ext_wakers: &'a mut [Option<Waker>],
+    /// Indexed by task slot.
+    alarms: &'a mut [TaskAlarm],
     task_timers: u32,
     task_cap: u32,
     gauge: Gauge<'a>,
@@ -2141,6 +2159,54 @@ impl<'a> ShardCtx<'a> {
         tok
     }
 
+    /// Makes sure `task` is woken at `deadline` or before, through its shared alarm.
+    ///
+    /// Whoever calls this re-checks its own deadline when the task is next polled, so an alarm
+    /// that fires early for another deadline costs one poll and is armed again here.
+    #[inline]
+    pub(crate) fn ensure_task_alarm(self, task: SlotKey, deadline: Instant, waker: &Waker) {
+        let idx = task.index() as usize;
+        let stale = self.state.with_timers(|tm| {
+            let alarm = tm.alarms.get(idx)?;
+            if alarm.owner == Some(task) && alarm.token.is_some() && alarm.at <= deadline {
+                return None;
+            }
+
+            Some(alarm.token)
+        });
+
+        let Some(stale_token) = stale else {
+            return;
+        };
+
+        self.rearm_task_alarm(task, deadline, stale_token, waker);
+    }
+
+    #[inline(never)]
+    fn rearm_task_alarm(
+        self,
+        task: SlotKey,
+        deadline: Instant,
+        stale_token: Option<TimerToken>,
+        waker: &Waker,
+    ) {
+        // Left by an earlier task in this slot, or set for a later deadline.
+        if let Some(tok) = stale_token {
+            self.cancel_timer(tok);
+        }
+
+        let token = self.arm_deadline(deadline, Some(task), waker, TimerClass::Alarm);
+        self.state.with_timers(|tm| {
+            if let Some(alarm) = tm.alarms.get_mut(task.index() as usize) {
+                *alarm = TaskAlarm {
+                    owner: Some(task),
+                    token,
+                    at: deadline,
+                };
+            }
+        });
+    }
+
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn update_timer_waiter(
@@ -3388,8 +3454,9 @@ impl<'a> ShardExecutor<'a> {
         let wakers = WakerTable::new_in(arena, max_tasks, remote_notify)?;
 
         arena.section("runtime.timers");
-        // One slot per in-flight I/O operation is added so an I/O deadline can always be armed.
-        let timer_slots_total = max_timers.saturating_add(max_io);
+        // One slot per in-flight I/O operation and one per task are added so an I/O deadline
+        // can always be armed.
+        let timer_slots_total = max_timers.saturating_add(max_io).saturating_add(max_tasks);
         let timer_gauge = arena.gauge("timers", size_of::<TimerWaiterSlot>(), max_timers);
         let wheel = TimerWheel::new_in(arena, timer_slots_total, cfg.timer_tick, cfg.initial_now)?;
         let timer_slots = arena.alloc_with(timer_slots_total as usize, |_| TimerWaiterSlot {
@@ -3400,6 +3467,11 @@ impl<'a> ShardExecutor<'a> {
         })?;
 
         let timer_ext_wakers = arena.alloc_with(timer_slots_total as usize, |_| None)?;
+        let alarms = arena.alloc_with(max_tasks as usize, |_| TaskAlarm {
+            owner: None,
+            token: None,
+            at: cfg.initial_now,
+        })?;
 
         arena.section("runtime.io_table");
         let io_table = InFlightTable::new_in(arena, max_io)?;
@@ -3478,6 +3550,7 @@ impl<'a> ShardExecutor<'a> {
                 wheel,
                 slots: timer_slots,
                 ext_wakers: timer_ext_wakers,
+                alarms,
                 task_timers: 0,
                 task_cap: max_timers,
                 gauge: timer_gauge,
@@ -3686,6 +3759,14 @@ impl<'a> ShardExecutor<'a> {
 
                         let lw = slot.waiter_task.take();
                         let ew = tm.ext_wakers.get_mut(idx).and_then(Option::take);
+                        if slot.class == TimerClass::Alarm
+                            && let Some(alarm) =
+                                lw.and_then(|tk| tm.alarms.get_mut(tk.index() as usize))
+                            && alarm.token == Some(tok)
+                        {
+                            alarm.token = None;
+                        }
+
                         (lw, ew)
                     } else {
                         (None, None)

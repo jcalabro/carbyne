@@ -394,16 +394,15 @@ impl<'a> Future for IoFuture<'a> {
                         self.cancel_requested_on_timeout = true;
                     }
                 }
-            } else if self.timer_token.is_none() {
-                self.timer_token = self.ctx.arm_deadline(
-                    dl.instant(),
-                    self.ctx.current_task_key(),
-                    cx.waker(),
-                    TimerClass::Io,
-                );
             } else if let Some(tok) = self.timer_token {
                 self.ctx
                     .update_timer_waiter(tok, self.ctx.current_task_key(), cx.waker());
+            } else if let Some(task) = self.ctx.current_task_key() {
+                self.ctx.ensure_task_alarm(task, dl.instant(), cx.waker());
+            } else {
+                self.timer_token =
+                    self.ctx
+                        .arm_deadline(dl.instant(), None, cx.waker(), TimerClass::Io);
             }
         }
 

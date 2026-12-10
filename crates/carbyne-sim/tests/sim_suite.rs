@@ -211,8 +211,8 @@ fn test_inductive_event_wheel_oracle() {
 /// 2. Triple Determinism Proof (Repeatability + Dual-Arena ASLR Canary + Cross-ISA Equivalence).
 #[cfg(not(miri))]
 fn test_triple_determinism_and_aslr_canary() {
-    const EXPECTED_CROSS_ISA_DIGEST: u64 = 0x8bba_7cf6_4f0c_9ddd;
-    const EXPECTED_CROSS_ISA_TRACE_DIGEST: u64 = 0xed1f_ee17_236f_04ad;
+    const EXPECTED_CROSS_ISA_DIGEST: u64 = 0x18f9_4839_7e38_4403;
+    const EXPECTED_CROSS_ISA_TRACE_DIGEST: u64 = 0xad34_a044_379d_cae8;
 
     let canonical_seed = Seed::from_u64(0x51A0_0000_2026_0503);
     let mut prof_rng = Rng::from_seed(canonical_seed.derive(b"sim.swarm_profile", 0));
