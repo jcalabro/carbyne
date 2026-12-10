@@ -678,6 +678,30 @@ fn test_slot_map(args: &ProcessArgs) -> Result<(), i32> {
         )?;
     }
 
+    // A slot whose generation would wrap is retired by every removal path, so its first key
+    // can never resolve again.
+    {
+        let mut wsm = arena.carve_slot_map::<u64>(4).map_err(|_| 449)?;
+        for path in 0u32..4 {
+            let first = wsm.try_insert(7).map_err(|_| 450)?;
+            let last = wsm.__age_to_last_generation(first).ok_or(451)?;
+            check(wsm.get(first).is_none() && wsm.get(last) == Some(&7), 452)?;
+
+            let removed = match path {
+                0 => usize::from(wsm.remove(last).is_some()),
+                1 => wsm.remove_batch(&[last]),
+                2 => wsm.remove_batch_if(&[last], |_| true, |_, _, _| {}),
+                _ => wsm.remove_by_raw_with(&[last.to_u64()], |raw| *raw, |_| {}),
+            };
+
+            check(removed == 1 && wsm.is_empty(), 453)?;
+            check(wsm.remaining() == 3 - path, 454)?;
+            check(wsm.get(first).is_none() && wsm.get(last).is_none(), 455)?;
+        }
+
+        check(wsm.try_insert(8) == Err(FullError(8)), 456)?;
+    }
+
     Ok(())
 }
 

@@ -462,9 +462,9 @@ impl<'a, V> SlotMap<'a, V> {
     }
 
     /// Moves the live entry behind `key` to the last generation before wrap-around and
-    /// returns its new key. Getting there for real takes 2^31 reuses of one slot.
-    #[cfg(kani)]
-    pub(crate) fn age_for_kani(&mut self, key: SlotKey) -> Option<SlotKey> {
+    /// returns its new key (for wraparound testing).
+    #[doc(hidden)]
+    pub fn __age_to_last_generation(&mut self, key: SlotKey) -> Option<SlotKey> {
         let cur_gen = self.gens.as_mut_slice().get_mut(key.index as usize)?;
         if *cur_gen != key.generation.get() {
             return None;
