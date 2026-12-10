@@ -53,7 +53,7 @@ Run `just --list` inside the dev shell for every recipe.
 - Crypto: `just verify-crypto`; TLS: `just verify-tls`, `just fuzz-tls`.
 - Other kernels and ABIs: `just test-qemu`, `just verify-elf`, `just verify-macho`.
 - Mutation testing: `just mutants <crate> [-f <file>]` (per-crate or per-file), `just mutants-diff` (fast diff-only).
-- Kani: `just kani [crate]` (all inputs up to a small bound, unsafe code; about a minute). Harnesses live in each crate's `src/proofs.rs` behind `cfg(kani)`. `just kani-mutants` audits them by mutation (20-35 minutes; only after changing proofs or bumping Kani, see README).
+- Kani: `just kani [crate]` (all inputs up to a small bound, unsafe code; about a minute). Harnesses live in each crate's `src/proofs.rs` behind `cfg(kani)`. `just kani-mutants [per_file]` audits them: it applies random mutations to the proved files and reports how many the proofs catch. It takes 20-35 minutes with every core busy and is not part of `just check` or `just ci`; run it only after changing proofs or bumping Kani.
 - Property tests: shared `carbyne-prop` harness, replay from the printed seed; `just soak [duration] [crates...]`.
 
 See [plans/ADVANCED_TESTING.html](plans/ADVANCED_TESTING.html) for what each one is for.

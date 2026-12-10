@@ -232,9 +232,13 @@ miri-fast:
 kani crate="":
     bash ./scripts/with-nix-env.sh kani cargo-kani cargo kani {{ if crate == "" { kani_crates } else { "-p " + crate } }} {{kani_flags}}
 
-# Mutation-test the Kani proofs: how many random mutations to the proved files do they catch? Very slow (20-35 min, all cores); see README
-kani-mutants *args="":
-    bash ./scripts/with-nix-env.sh kani cargo-kani uv run --no-project --script ./scripts/kani_mutants.py {{args}} -- {{kani_flags}}
+# Applies random mutations to the files that have Kani proofs and reports how many the proofs
+# catch. The default 24 mutants per file takes 20-35 minutes with every core busy, so this is
+# not part of `check` or `ci`. Run it only after changing proofs or bumping Kani, or to check
+# proofs that never find anything.
+# Audit the Kani proofs by mutation. VERY SLOW (20-35 min, all cores); run only after changing proofs or bumping Kani
+kani-mutants per_file="24":
+    bash ./scripts/with-nix-env.sh kani cargo-kani uv run --no-project --script ./scripts/kani_mutants.py --per-file {{per_file}} -- {{kani_flags}}
 
 # Run full release performance benchmarks across the workspace
 bench:

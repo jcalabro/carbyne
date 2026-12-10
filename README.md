@@ -123,30 +123,6 @@ just miri               # strict-provenance Miri (Stacked & Tree Borrows)
 just kani               # Kani model checker over the unsafe core data structures
 ```
 
-### Auditing the Kani proofs
-
-Kani only proves what a harness asserts, and a harness that asserts too little passes
-silently. `just kani-mutants` measures that: it applies a random sample of `cargo-mutants`
-mutations to each file that has proofs and reports how many the proofs catch.
-
-```sh
-just kani-mutants                 # 24 mutants per file, 120 in total
-just kani-mutants --per-file 4    # a quick look
-```
-
-It is extremely slow: 20 to 35 minutes for the default sample, with every core busy. It is not
-part of `just check` or `just ci`, and should not be. Run it only when:
-
-- you have added or substantially changed the proofs in a `src/proofs.rs`, or
-- you have bumped the Kani version in `flake.nix`, or
-- the proofs have gone a long time without finding anything and you want to know whether
-  that is good news.
-
-The last audit and how to read the result are in
-[`plans/ADVANCED_TESTING.html`](plans/ADVANCED_TESTING.html), under step 3. The proofs caught
-62% of the mutants that compiled. Most survivors are in code Kani cannot reach at its loop
-bound, so a survivor is a prompt to look, not a failure.
-
 ## A Note on Crypto Libraries
 
 [`carbyne-crypto`](https://docs.rs/carbyne-crypto) and [`carbyne-tls`](https://docs.rs/carbyne-tls) go through heavy in-house testing ([Wycheproof](https://github.com/C2SP/wycheproof), differential tests against [OpenSSL](https://www.openssl.org/)/[Go](https://pkg.go.dev/crypto)/[Python](https://docs.python.org/3/library/crypto.html), [Valgrind](https://valgrind.org/) [`ctgrind`](https://github.com/agl/ctgrind), [Dudect](https://github.com/oreparaz/dudect), fuzzing, and live interop), but they haven't had an independent third-party audit yet. Use them at your own risk. Their primary intended use-case at this time is for fast feedback loops during local development as well as fitting in to DST nicely.
