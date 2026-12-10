@@ -14,8 +14,8 @@ use core::task::{Context, Poll};
 use carbyne_alloc::{Align, GuardPolicy, HugePagePolicy, MapConfig, MemoryMap, PrefaultPolicy};
 use carbyne_io::ArenaIoExt;
 use carbyne_io::{
-    Completion, CompletionFlags, FileCap, Interest, IoPoolConfig, RawIoHandle, ShardId, Submission,
-    TcpConn, TcpListenerCap,
+    Completion, CompletionFlags, FileCap, Interest, IoPoolConfig, IoRole, RawIoHandle, ShardId,
+    Submission, TcpConn, TcpListenerCap,
 };
 use carbyne_rand::Seed;
 use carbyne_runtime::ArenaRuntimeExt;
@@ -1762,6 +1762,314 @@ fn test_timer_budgets(map: &mut MemoryMap) -> Result<(), i32> {
     check(ctx.active_tasks() == 0, 315)
 }
 
+/// Admissions wait their turn behind earlier ones; completions for work in progress do not.
+#[allow(clippy::too_many_lines)]
+fn test_admission(map: &mut MemoryMap) -> Result<(), i32> {
+    const fn ms(n: u64) -> Instant {
+        Instant::from_nanos(n * 1_000_000)
+    }
+
+    struct Log {
+        items: [Cell<u32>; 32],
+        len: Cell<usize>,
+    }
+
+    impl Log {
+        fn push(&self, v: u32) {
+            if let Some(slot) = self.items.get(self.len.get()) {
+                slot.set(v);
+                self.len.set(self.len.get() + 1);
+            }
+        }
+
+        fn at(&self, i: usize) -> Option<u32> {
+            self.items
+                .get(i)
+                .filter(|_| i < self.len.get())
+                .map(Cell::get)
+        }
+
+        /// Entries `from..` are exactly `want`, in any order.
+        fn tail_is(&self, from: usize, want: &[u32]) -> bool {
+            self.len.get() == from + want.len()
+                && want
+                    .iter()
+                    .all(|w| (from..self.len.get()).any(|i| self.at(i) == Some(*w)))
+        }
+    }
+
+    let log = Log {
+        items: [const { Cell::new(0) }; 32],
+        len: Cell::new(0),
+    };
+    let log = &log;
+
+    let mut arena = map.arena();
+    let mut cfg = ShardConfig::new(ShardId::new(1), Seed::from_u64(0xad31));
+    cfg.max_tasks = 16;
+    cfg.max_scopes = 1;
+    cfg.max_timers = 1;
+    cfg.max_inflight_io = 16;
+    cfg.admit_per_tick = 4;
+    cfg.inline_slabs = InlineSlabConfig::new(16, 2, 2);
+    let mut exec = arena.carve_shard_executor(cfg).map_err(|_| 600)?;
+    let ctx = exec.ctx();
+
+    // Spawns a task that waits in `role`, then logs `id` (plus 100 unless the wait succeeded).
+    // Returns the key of the operation it staged.
+    let waiter = |exec: &mut ShardExecutor<'_>,
+                  id: u32,
+                  role: IoRole,
+                  deadline: Option<Deadline>|
+     -> Result<carbyne_collections::SlotKey, i32> {
+        ctx.spawn(async move {
+            let handle = RawIoHandle::Virtual { id, generation: 1 };
+            let res = ctx
+                .poll_ready_as(handle, Interest::READABLE, role, deadline)
+                .await;
+            log.push(if res == Ok(7) { id } else { id + 100 });
+        })
+        .map_err(|_| 601)?
+        .detach();
+        let _ = exec.poll_ready_tasks(16);
+        let mut key = None;
+        let _ = exec.flush_staged_io(16, |v| key = Some(v.key));
+        key.ok_or(602)
+    };
+    let done = |key| Completion::for_key(key, Ok(7), CompletionFlags::NONE);
+
+    // 1. A tick handles admissions in arrival order up to its budget and queues the rest.
+    let mut cqes = [Completion::new(0, Ok(0), CompletionFlags::NONE); 8];
+    for (id, cqe) in (0u32..).zip(cqes.iter_mut()) {
+        *cqe = done(waiter(&mut exec, id, IoRole::Admit, None)?);
+    }
+
+    check(exec.reap_completions(&cqes) == 8, 603)?;
+    check(exec.deferred_completions() == 4, 604)?;
+    check(ctx.admission_backlog() == 4, 605)?;
+    let _ = exec.poll_ready_tasks(16);
+    check(log.tail_is(0, &[0, 1, 2, 3]), 606)?;
+
+    // The budget is spent, so this tick lets in only the floor: one admission, the oldest.
+    check(exec.admit_completions() == 1, 607)?;
+    let _ = exec.poll_ready_tasks(16);
+    check(log.tail_is(4, &[4]), 608)?;
+
+    // 2. With admissions waiting, a new one queues behind them even though this tick has
+    // budget left. A completion for work in progress is handled at once and spends budget.
+    let late = done(waiter(&mut exec, 8, IoRole::Admit, None)?);
+    let busy = done(waiter(&mut exec, 9, IoRole::Continue, None)?);
+    check(exec.reap_completions(&[late, busy]) == 2, 609)?;
+    check(exec.deferred_completions() == 4, 610)?;
+    let _ = exec.poll_ready_tasks(16);
+    check(log.tail_is(5, &[9]), 611)?;
+
+    check(exec.admit_completions() == 3, 612)?;
+    let _ = exec.poll_ready_tasks(16);
+    check(log.tail_is(6, &[5, 6, 7]), 613)?;
+    check(exec.admit_completions() == 1, 614)?;
+    let _ = exec.poll_ready_tasks(16);
+    check(log.tail_is(9, &[8]), 615)?;
+    check(
+        exec.admit_completions() == 0 && exec.deferred_completions() == 0,
+        616,
+    )?;
+
+    // A held tick queues an admission it would otherwise have handled in order.
+    exec.hold_admissions();
+    let held = done(waiter(&mut exec, 40, IoRole::Admit, None)?);
+    check(exec.reap_completions(&[held]) == 1, 650)?;
+    check(exec.deferred_completions() == 1, 651)?;
+    check(ctx.admissions_waited() == 6, 655)?;
+    let _ = exec.poll_ready_tasks(16);
+    check(log.tail_is(10, &[]), 652)?;
+    check(exec.admit_completions() == 1, 653)?;
+    let _ = exec.poll_ready_tasks(16);
+    check(log.tail_is(10, &[40]), 654)?;
+
+    // 3. A deadline that passes while the completion waits does not lose its result.
+    let mut cqes = [Completion::new(0, Ok(0), CompletionFlags::NONE); 5];
+    for (id, cqe) in (10u32..).zip(cqes.iter_mut()) {
+        let deadline = (id == 14).then(|| Deadline::at(ms(10)));
+        *cqe = done(waiter(&mut exec, id, IoRole::Admit, deadline)?);
+    }
+
+    check(exec.reap_completions(&cqes) == 5, 617)?;
+    let _ = exec.poll_ready_tasks(16);
+    check(log.tail_is(11, &[10, 11, 12, 13]), 618)?;
+    check(exec.advance_time(ms(10)) == 1, 619)?;
+    let _ = exec.poll_ready_tasks(16);
+    check(log.tail_is(11, &[10, 11, 12, 13]), 620)?;
+    check(exec.admit_completions() == 1, 621)?;
+    let _ = exec.poll_ready_tasks(16);
+    check(log.tail_is(15, &[14]), 622)?;
+    while exec.pop_cancel_request().is_some() {}
+
+    // 4. A completion whose task is gone still frees its operation once it is let in.
+    let _ = exec.admit_completions();
+    let mut cqes = [Completion::new(0, Ok(0), CompletionFlags::NONE); 5];
+    for (id, cqe) in (15u32..).zip(cqes.iter_mut()) {
+        *cqe = done(waiter(&mut exec, id, IoRole::Admit, None)?);
+    }
+
+    check(exec.reap_completions(&cqes) == 5, 623)?;
+    check(exec.deferred_completions() == 1, 624)?;
+    exec.cancel_all_tasks_for_shutdown();
+    check(exec.inflight_or_zombie_io() == 1, 625)?;
+    check(exec.admit_all_completions() == 1, 626)?;
+    check(exec.inflight_or_zombie_io() == 0, 627)?;
+    check(log.len.get() == 16, 628)?;
+    drop(exec);
+
+    // 5. A full queue hands its oldest admission over early, so order is kept.
+    let mut cfg = ShardConfig::new(ShardId::new(1), Seed::from_u64(0xad32));
+    cfg.max_tasks = 4;
+    cfg.max_scopes = 1;
+    cfg.max_timers = 1;
+    cfg.max_inflight_io = 4;
+    cfg.admit_per_tick = 1;
+    cfg.inline_slabs = InlineSlabConfig::new(4, 2, 2);
+    let mut exec = arena.carve_shard_executor(cfg).map_err(|_| 630)?;
+    let ctx = exec.ctx();
+    let listener = TcpListenerCap::from_raw(RawIoHandle::Virtual {
+        id: 90,
+        generation: 1,
+    });
+    let from = log.len.get();
+    ctx.spawn(async move {
+        let mut incoming = ctx.accept_stream(&listener);
+        for _ in 0..7 {
+            if let Ok(conn) = incoming.next(None).await
+                && let RawIoHandle::Virtual { id, .. } = conn.raw_handle()
+            {
+                log.push(id);
+            }
+        }
+    })
+    .map_err(|_| 631)?
+    .detach();
+    let _ = exec.poll_ready_tasks(4);
+    let mut key = None;
+    let _ = exec.flush_staged_io(4, |v| key = Some(v.key));
+    let key = key.ok_or(632)?;
+
+    let mut cqes = [Completion::new(0, Ok(0), CompletionFlags::NONE); 7];
+    for (id, cqe) in (20u16..).zip(cqes.iter_mut()) {
+        let packed = RawIoHandle::pack_virtual_u32(id, 1);
+        *cqe = Completion::for_key(key, Ok(packed), CompletionFlags::MORE);
+    }
+
+    // One is handled in order, four fit the queue, and the last two each push one out.
+    check(exec.reap_completions(&cqes) == 7, 633)?;
+    check(exec.deferred_completions() == 4, 634)?;
+    let _ = exec.poll_ready_tasks(4);
+    check(
+        log.len.get() == from + 3
+            && log.at(from) == Some(20)
+            && log.at(from + 1) == Some(21)
+            && log.at(from + 2) == Some(22),
+        635,
+    )?;
+    check(exec.admit_all_completions() == 4, 636)?;
+    let _ = exec.poll_ready_tasks(4);
+    check(
+        log.len.get() == from + 7
+            && log.at(from + 3) == Some(23)
+            && log.at(from + 4) == Some(24)
+            && log.at(from + 5) == Some(25)
+            && log.at(from + 6) == Some(26),
+        637,
+    )?;
+    exec.cancel_all_tasks_for_shutdown();
+    drop(exec);
+
+    // 6. A budget of zero turns admission control off.
+    let mut cfg = ShardConfig::new(ShardId::new(1), Seed::from_u64(0xad33));
+    cfg.max_tasks = 4;
+    cfg.max_scopes = 1;
+    cfg.max_timers = 1;
+    cfg.max_inflight_io = 4;
+    cfg.admit_per_tick = 0;
+    cfg.inline_slabs = InlineSlabConfig::new(4, 2, 2);
+    let mut exec = arena.carve_shard_executor(cfg).map_err(|_| 640)?;
+    let ctx = exec.ctx();
+    let from = log.len.get();
+    let mut cqes = [Completion::new(0, Ok(0), CompletionFlags::NONE); 3];
+    for (id, cqe) in (30u32..).zip(cqes.iter_mut()) {
+        ctx.spawn(async move {
+            let handle = RawIoHandle::Virtual { id, generation: 1 };
+            let res = ctx
+                .poll_ready_as(handle, Interest::READABLE, IoRole::Admit, None)
+                .await;
+            log.push(if res == Ok(7) { id } else { id + 100 });
+        })
+        .map_err(|_| 641)?
+        .detach();
+        let _ = exec.poll_ready_tasks(4);
+        let mut key = None;
+        let _ = exec.flush_staged_io(4, |v| key = Some(v.key));
+        *cqe = done(key.ok_or(642)?);
+    }
+
+    check(exec.reap_completions(&cqes) == 3, 643)?;
+    check(exec.deferred_completions() == 0, 644)?;
+    check(exec.admit_completions() == 0, 645)?;
+    let _ = exec.poll_ready_tasks(4);
+    check(log.tail_is(from, &[30, 31, 32]), 646)?;
+    drop(exec);
+
+    // 7. A waiting completion keeps where it came from: the kernel's has its read length
+    // committed when it is let in, and one from anywhere else does not.
+    let mut cfg = ShardConfig::new(ShardId::new(1), Seed::from_u64(0xad34));
+    cfg.max_tasks = 4;
+    cfg.max_scopes = 1;
+    cfg.max_timers = 1;
+    cfg.max_inflight_io = 4;
+    cfg.admit_per_tick = 4;
+    cfg.inline_slabs = InlineSlabConfig::new(4, 2, 2);
+    let mut exec = arena.carve_shard_executor(cfg).map_err(|_| 660)?;
+    let ctx = exec.ctx();
+    let pool_val = arena
+        .carve_io_pool(IoPoolConfig::page_4k(2, 4096))
+        .map_err(|_| 661)?;
+    let pool: &carbyne_io::IoPool<'_> = arena.alloc_val(pool_val).map_err(|_| 661)?;
+    let from = log.len.get();
+    let mut keys = [None; 2];
+    for (id, key) in (50u32..).zip(keys.iter_mut()) {
+        // The bytes a completion will report are written here, as the kernel would.
+        let mut buf = pool.acquire_one().ok_or(662)?;
+        buf.put_slice(&[7; 5]).map_err(|_| 662)?;
+        ctx.spawn(async move {
+            let conn = TcpConn::from_raw(RawIoHandle::Virtual { id, generation: 1 });
+            let (res, buf) = ctx.recv_up_to_as(&conn, buf, 5, IoRole::Admit, None).await;
+            // An uncommitted read is refused, since its bytes cannot be trusted.
+            let len = u32::try_from(buf.len()).unwrap_or(8);
+            log.push(id * 10 + if res == Ok(5) { len } else { 9 });
+        })
+        .map_err(|_| 663)?
+        .detach();
+        let _ = exec.poll_ready_tasks(4);
+        let _ = exec.flush_staged_io(4, |v| *key = Some(v.key));
+    }
+
+    let from_kernel = Completion::for_key(keys[0].ok_or(664)?, Ok(5), CompletionFlags::NONE);
+    let from_driver = Completion::for_key(keys[1].ok_or(664)?, Ok(5), CompletionFlags::NONE);
+    exec.hold_admissions();
+    // SAFETY: the five bytes this completion reports were written into its buffer above.
+    #[allow(unsafe_code)]
+    let reaped = unsafe { exec.reap_kernel_completions(&[from_kernel]) };
+    check(
+        reaped == 1 && exec.reap_completions(&[from_driver]) == 1,
+        665,
+    )?;
+    check(exec.deferred_completions() == 2, 666)?;
+    check(exec.admit_all_completions() == 2, 667)?;
+    let _ = exec.poll_ready_tasks(4);
+    check(log.tail_is(from, &[505, 519]), 668)?;
+
+    Ok(())
+}
+
 /// A task's I/O deadlines share one alarm, and each still expires on time.
 fn test_task_alarm(map: &mut MemoryMap) -> Result<(), i32> {
     const fn ms(n: u64) -> Instant {
@@ -1964,6 +2272,7 @@ fn run_all(args: ProcessArgs) -> Result<(), i32> {
             test_sync_primitives_and_fuzz(&mut m, &runner)?;
             run_fresh(128 * 1024, test_timer_budgets)?;
             run_fresh(128 * 1024, test_task_alarm)?;
+            run_fresh(256 * 1024, test_admission)?;
         }
 
         if part == 0 || part == 5 {
@@ -1994,6 +2303,7 @@ fn run_all(args: ProcessArgs) -> Result<(), i32> {
             test_sync_primitives_and_fuzz(map, &runner)?;
             test_timer_budgets(map)?;
             test_task_alarm(map)?;
+            test_admission(map)?;
             test_wakers_debug_root_and_hard_crash(map)?;
             test_nursery_and_stationary_fifo_invariants(map)?;
             test_adversarial_sp1_gauntlet(map)?;

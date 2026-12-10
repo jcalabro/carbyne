@@ -92,6 +92,8 @@ mod os_server {
     const FLAG_IDLE_HOLD_PCT: u16 = 25;
     const FLAG_MAX_TIMERS: u16 = 26;
     const FLAG_BUF_WAIT_MS: u16 = 27;
+    const FLAG_ADMIT_PER_TICK: u16 = 28;
+    const FLAG_IDLE_HOLD_BACKLOG: u16 = 29;
 
     /// Per-shard allowance for what this binary carves besides `ServerPools`.
     const APP_MISC_BYTES: usize = 1024 * 1024;
@@ -223,6 +225,20 @@ mod os_server {
             "buf-wait-ms",
             "MS",
             "How long a request waits for I/O buffers before its connection is dropped (default 1000)",
+        ),
+        FlagSpec::option(
+            FLAG_ADMIT_PER_TICK,
+            None,
+            "admit-per-tick",
+            "N",
+            "New requests and connections a shard lets in per tick; 0 lets all in at once (default 64)",
+        ),
+        FlagSpec::option(
+            FLAG_IDLE_HOLD_BACKLOG,
+            None,
+            "idle-hold-backlog",
+            "N",
+            "Idle connections keep buffers while at most this many admissions wait (default 384)",
         ),
         FlagSpec::option(
             FLAG_MAX_TASKS,
@@ -433,6 +449,8 @@ mod os_server {
         max_inflight_io: Option<u32>,
         max_timers: Option<u32>,
         buf_wait_ms: Option<u32>,
+        admit_per_tick: Option<u32>,
+        idle_hold_backlog: Option<u32>,
         tasks_256b: Option<u32>,
         tasks_1k: Option<u32>,
         tasks_4k: Option<u32>,
@@ -447,7 +465,9 @@ mod os_server {
         pools: ServerPools,
         io_pool: IoPoolConfig,
         idle_hold_pct: u8,
+        idle_hold_backlog: u32,
         buf_wait: Duration,
+        admit_per_tick: u32,
         max_tasks: u32,
         max_inflight_io: u32,
         max_timers: u32,
@@ -468,7 +488,12 @@ mod os_server {
             if n == 0
                 && !matches!(
                     flag,
-                    FLAG_H2_SESSIONS | FLAG_LARGE_BUFS | FLAG_IDLE_HOLD_PCT | FLAG_BUF_WAIT_MS
+                    FLAG_H2_SESSIONS
+                        | FLAG_LARGE_BUFS
+                        | FLAG_IDLE_HOLD_PCT
+                        | FLAG_BUF_WAIT_MS
+                        | FLAG_ADMIT_PER_TICK
+                        | FLAG_IDLE_HOLD_BACKLOG
                 )
             {
                 return false;
@@ -488,6 +513,8 @@ mod os_server {
                 FLAG_MAX_INFLIGHT_IO => &mut self.max_inflight_io,
                 FLAG_MAX_TIMERS => &mut self.max_timers,
                 FLAG_BUF_WAIT_MS => &mut self.buf_wait_ms,
+                FLAG_ADMIT_PER_TICK => &mut self.admit_per_tick,
+                FLAG_IDLE_HOLD_BACKLOG => &mut self.idle_hold_backlog,
                 FLAG_TASKS_256B => &mut self.tasks_256b,
                 FLAG_TASKS_1K => &mut self.tasks_1k,
                 FLAG_TASKS_4K => &mut self.tasks_4k,
@@ -565,9 +592,15 @@ mod os_server {
                 pools,
                 io_pool,
                 idle_hold_pct: u8::try_from(self.idle_hold_pct.unwrap_or(50)).unwrap_or(u8::MAX),
+                idle_hold_backlog: self
+                    .idle_hold_backlog
+                    .unwrap_or(ServerConfig::STANDARD.idle_hold_max_backlog),
                 buf_wait: Duration::from_millis_saturating(u64::from(
                     self.buf_wait_ms.unwrap_or(1000),
                 )),
+                admit_per_tick: self
+                    .admit_per_tick
+                    .unwrap_or(carbyne_runtime::ShardConfig::DEFAULT_ADMIT_PER_TICK),
                 max_tasks,
                 max_inflight_io,
                 // A connection queued for a TLS handshake slot holds one timer for its deadline.
@@ -581,6 +614,7 @@ mod os_server {
         const fn server_config(&self) -> ServerConfig {
             let mut cfg = ServerConfig::STANDARD;
             cfg.idle_hold_min_free_pct = self.idle_hold_pct;
+            cfg.idle_hold_max_backlog = self.idle_hold_backlog;
             cfg.buf_wait_timeout = self.buf_wait;
             cfg
         }
@@ -655,7 +689,7 @@ mod os_server {
                     }
                     FLAG_CA_OUT => opts.ca_out = value,
                     FLAG_MEM_LEDGER => opts.mem_ledger = value,
-                    FLAG_MAX_CONNS..=FLAG_BUF_WAIT_MS => {
+                    FLAG_MAX_CONNS..=FLAG_IDLE_HOLD_BACKLOG => {
                         let parsed = value.and_then(parse_u32);
                         if !parsed.is_some_and(|n| opts.sizing.apply(id, n)) {
                             let _ = carbyne_sys::write_stderr_all(b"invalid sizing flag value\n");
@@ -1105,6 +1139,7 @@ mod os_server {
             .reactor
             .with_capacity(plan.max_tasks, plan.max_inflight_io);
         cfg.reactor.shard.max_timers = plan.max_timers;
+        cfg.reactor.shard.admit_per_tick = plan.admit_per_tick;
         cfg.reactor.shard.inline_slabs = plan.task_slabs;
 
         cfg.shard_arena_bytes = if let Some(mib) = opts.sizing.shard_mib {

@@ -28,9 +28,11 @@ pub enum FaultKind {
     CqePermute = 18,
     Buggify = 19,
     NetBitFlip = 20,
+    /// A tick too busy to let any admission in.
+    AdmitHold = 21,
 }
 
-pub const FAULT_KIND_COUNT: usize = 21;
+pub const FAULT_KIND_COUNT: usize = 22;
 
 impl FaultKind {
     pub const ALL: [Self; FAULT_KIND_COUNT] = [
@@ -55,6 +57,7 @@ impl FaultKind {
         Self::CqePermute,
         Self::Buggify,
         Self::NetBitFlip,
+        Self::AdmitHold,
     ];
 
     #[must_use]
@@ -82,6 +85,7 @@ impl FaultKind {
             Self::CqePermute => "cqe_permute",
             Self::Buggify => "buggify",
             Self::NetBitFlip => "net_bitflip",
+            Self::AdmitHold => "admit_hold",
         }
     }
 }
@@ -118,6 +122,8 @@ pub struct SwarmProfile {
     pub smp_spike_ns: u64,
     pub clock_max_skew_ppm: i32,
     pub cqe_permute_ppm: u32,
+    /// Share of ticks on which a shard holds every admission back, as it does under load.
+    pub admit_hold_ppm: u32,
     pub buggify_ppm: u32,
     pub partition_ppm: u32,
     pub crash_ppm: u32,
@@ -162,6 +168,7 @@ impl SwarmProfile {
             smp_spike_ns: 250_000,
             clock_max_skew_ppm: 250, // ±250 ppm crystal drift
             cqe_permute_ppm: 250_000,
+            admit_hold_ppm: 0,
             buggify_ppm: 0,
             partition_ppm: 0,
             crash_ppm: 0,
@@ -230,6 +237,7 @@ impl SwarmProfile {
             smp_spike_ns: 200_000 + rng.range_u64(50_000).unwrap_or(0),
             clock_max_skew_ppm: skew_mag,
             cqe_permute_ppm: 300_000,
+            admit_hold_ppm: 200_000,
             buggify_ppm: pick_tier(rng, &weights).max(25_000),
             partition_ppm: pick_tier(rng, &weights),
             crash_ppm: pick_tier(rng, &weights),

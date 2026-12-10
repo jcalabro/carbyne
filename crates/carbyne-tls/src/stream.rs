@@ -15,7 +15,7 @@ use carbyne_alloc::{Lease, Pool};
 #[cfg(feature = "native-crypto")]
 use carbyne_crypto::NativeCrypto;
 use carbyne_crypto::provider::CryptoProvider;
-use carbyne_io::{IoBuf, IoPool, StreamBuf, TcpConn};
+use carbyne_io::{IoBuf, IoPool, IoRole, StreamBuf, TcpConn};
 use carbyne_rand::Rng;
 use carbyne_runtime::ShardCtx;
 use carbyne_sys::OsError;
@@ -1583,11 +1583,24 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
     ///
     /// Returns `Ok(0)` only on authenticated peer `close_notify`; raw TCP EOF without
     /// `close_notify` returns [`TlsStreamError::UnexpectedEof`] (RFC 8446 §6.1 truncation defense).
-    pub async fn read_into_stream<'rt>(
+    pub fn read_into_stream<'rt>(
         &mut self,
         ctx: ShardCtx<'rt>,
         io_pool: &'rt IoPool<'rt>,
         out: &mut StreamBuf<'_>,
+        deadline: Option<Deadline>,
+    ) -> impl Future<Output = Result<usize, TlsStreamError>> {
+        self.read_into_stream_as(ctx, io_pool, out, IoRole::Continue, deadline)
+    }
+
+    /// [`Self::read_into_stream`] whose first receive from the socket has the given `role`.
+    /// Any further receive continues the read that one began.
+    pub async fn read_into_stream_as<'rt>(
+        &mut self,
+        ctx: ShardCtx<'rt>,
+        io_pool: &'rt IoPool<'rt>,
+        out: &mut StreamBuf<'_>,
+        mut role: IoRole,
         deadline: Option<Deadline>,
     ) -> Result<usize, TlsStreamError> {
         out.compact();
@@ -1636,7 +1649,10 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
 
             wait_until(ctx, deadline, || io_pool.available() > 0).await;
             let (buf, max_rx, into_scratch) = self.prepare_connected_rx_buf(io_pool)?;
-            let (res, buf) = ctx.recv_up_to(&self.conn, buf, max_rx, deadline).await;
+            let (res, buf) = ctx
+                .recv_up_to_as(&self.conn, buf, max_rx, role, deadline)
+                .await;
+            role = IoRole::Continue;
             if let Ok(n) = res
                 && may_need_scratch(buf.as_slice().get(..n).unwrap_or(&[]), out.spare_tail())
             {

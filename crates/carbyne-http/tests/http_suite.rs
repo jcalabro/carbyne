@@ -4685,6 +4685,116 @@ fn run_buffer_economy(
     check(pool0.in_use() == 0, 1309)
 }
 
+/// Six keep-alive clients on two nodes (a simulated shard runs seven connections) send
+/// eight requests each at once to a shard that lets in
+/// `admit_per_tick` admissions a tick. Returns how many admissions had to wait and the fewest
+/// I/O buffers in use while a request from the middle of the run was handled.
+#[cfg(not(miri))]
+fn run_admission(args: &ProcessArgs, admit_per_tick: u32) -> Result<(u64, usize), i32> {
+    const CLIENTS: u32 = 6;
+    const ROUNDS: u32 = 8;
+
+    let mut map = MemoryMap::new(32 * 1024 * 1024, args).map_err(|_| 1330)?;
+    let mut arena = map.arena();
+    let mut sim_cfg = SimConfig::new(Seed::from_u64(0x4144_4d54), 3, 1);
+    sim_cfg.io_bufs_per_shard = 64;
+    sim_cfg.io_buf_size = 4_096;
+    sim_cfg.node_partition_bytes = 2 * 1024 * 1024;
+    sim_cfg.net.max_sockets = 64;
+    sim_cfg.net.packet_pool_cap = 512;
+    sim_cfg.admit_per_tick = admit_per_tick;
+    // Three ticks in four start a busy spell, during which nothing is let in.
+    sim_cfg.profile.admit_hold_ppm = 750_000;
+    let mut sim = SimEngine::new_in(&mut arena, sim_cfg).map_err(|_| 1331)?;
+    let (ln, addr) = sim.bind_tcp_listener(0, 8080).map_err(|_| 1332)?;
+
+    let clock: &_ = arena
+        .alloc_val(ManualClock::new(
+            carbyne_time::Instant::EPOCH,
+            UnixTimestamp::from_secs(1_764_960_000),
+        ))
+        .map_err(|_| 1333)?;
+    let served: &_ = arena.alloc_val(Cell::new(0u32)).map_err(|_| 1333)?;
+    let min_bufs: &_ = arena.alloc_val(Cell::new(usize::MAX)).map_err(|_| 1333)?;
+
+    let (ctx0, pool0) = sim.shard_handles(0, ShardId::ZERO).ok_or(1334)?;
+
+    // Idle connections keep their buffers unless the shard is backlogged at all.
+    let mut cfg = ServerConfig::STANDARD;
+    cfg.idle_hold_min_free_pct = 0;
+    cfg.idle_hold_max_backlog = 0;
+    let srv_val = HttpServer::new_with_pools_in(&mut arena, pool0, cfg, ServerPools::cleartext(0))
+        .map_err(|_| 1335)?;
+    let srv: &_ = arena.alloc_val(srv_val).map_err(|_| 1335)?;
+
+    let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+        srv.serve_listener(
+            ctx0,
+            &ln,
+            clock,
+            None,
+            Some(u64::from(CLIENTS)),
+            |_req, res| {
+                // In this window every connection has had a request, and so a read buffer,
+                // and none has had its last.
+                if (CLIENTS * 2..CLIENTS * (ROUNDS - 2)).contains(&served.get()) {
+                    min_bufs.set(min_bufs.get().min(pool0.in_use()));
+                }
+
+                res.set_status(StatusCode::OK);
+                let _ = res.write_body(b"hi");
+            },
+        )
+        .await;
+        let _ = ctx0.close_raw(ln.into_raw(), None).await;
+    });
+
+    for node in (1..=2u16).cycle().take(CLIENTS as usize) {
+        let (ctx1, pool1) = sim.shard_handles(node, ShardId::ZERO).ok_or(1334)?;
+        let conn = sim.open_tcp_socket(node).map_err(|_| 1336)?;
+        let backing = arena.alloc_uninit::<u8>(1024).map_err(|_| 1336)?;
+        let spawned = sim.spawn_on(node, ShardId::ZERO, async move {
+            const GET: &[u8] = b"GET /a HTTP/1.1\r\nhost: x\r\n\r\n";
+            let dl = ctx1.deadline_in(Duration::from_secs_saturating(5));
+            let mut out = ByteBuf::from_uninit_slice(backing);
+            if ctx1.connect(&conn, addr, Some(dl)).await.is_err() {
+                return;
+            }
+
+            for _ in 0..ROUNDS {
+                match raw_exchange(ctx1, &conn, pool1, &[GET], &mut out, dl).await {
+                    Some((200, at)) if out.as_bytes().get(at..) == Some(b"hi") => {
+                        served.set(served.get() + 1);
+                    }
+                    _ => return,
+                }
+            }
+
+            let _ = ctx1.close_raw(conn.into_raw(), None).await;
+        });
+        check(spawned.is_ok(), 1336)?;
+    }
+
+    let _ = sim.run_until(carbyne_time::Instant::from_nanos(6_000_000_000), 2_000_000);
+    check(served.get() == CLIENTS * ROUNDS, 1337)?;
+    check(pool0.in_use() == 0, 1338)?;
+    check(ctx0.admission_backlog() == 0, 1339)?;
+    Ok((ctx0.admissions_waited(), min_bufs.get()))
+}
+
+/// Every request is served though most ticks let no admission in. Connections wait their
+/// turn, and one that goes idle while others wait gives its buffer back.
+#[cfg(not(miri))]
+fn test_admission_dst(args: &ProcessArgs) -> Result<(), i32> {
+    // Nothing waits, so every connection keeps its read buffer between requests.
+    let (waited, bufs) = run_admission(args, 0)?;
+    check(waited == 0 && bufs == 6, 1340)?;
+
+    let (waited, bufs) = run_admission(args, 1)?;
+    check(waited >= 40, 1341)?;
+    check(bufs < 6, 1342)
+}
+
 /// Idle connections give their buffers back under pressure and keep them otherwise.
 #[cfg(not(miri))]
 fn test_buffer_economy_dst(args: &ProcessArgs) -> Result<(), i32> {
@@ -4732,6 +4842,8 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_m6_audit_async_ws_h2_and_server_dst(args)?;
     #[cfg(not(miri))]
     test_buffer_economy_dst(args)?;
+    #[cfg(not(miri))]
+    test_admission_dst(args)?;
     #[cfg(not(miri))]
     test_tls_sni_vhosts_and_421_misdirected_dst()?;
     let _ = args;

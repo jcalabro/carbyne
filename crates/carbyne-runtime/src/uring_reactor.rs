@@ -339,6 +339,9 @@ impl<'a> UringReactor<'a> {
         // Stage 2: Reap kernel & synthetic CQEs (bounded by `ms_nodes` headroom) + close orphaned fds.
         let reaped_cqes = self.reap_stage()?;
 
+        // Stage 2b: Let in this tick's share of the admissions reaped so far.
+        let _ = self.executor.admit_completions();
+
         // Stage 3: Poll runnable tasks ordered by `SchedGroup` `vruntime` + 64-op `Coop` budget.
         self.sync_sched_group_shares();
         let (polled_tasks, completed_tasks) =
@@ -394,6 +397,7 @@ impl<'a> UringReactor<'a> {
             }
 
             let _ = self.reap_stage_inner(true);
+            let _ = self.executor.admit_all_completions();
 
             let done = self.executor.inflight_or_zombie_io() == 0
                 && self.executor.peek_cancel_request().is_none()
@@ -502,11 +506,13 @@ impl<'a> UringReactor<'a> {
         let ms_headroom = self.executor.available_multishot_nodes();
         let budget = self.max_reap_per_tick.min(ms_headroom.max(1));
         let mut total_reaped = 0usize;
+        let mut handled = 0usize;
 
-        while total_reaped < budget {
-            let rem = budget
-                .wrapping_sub(total_reaped)
-                .min(self.cqe_scratch.len());
+        // The budget bounds the completions handled now. An admission is only moved to the
+        // executor's queue, so the kernel's queue is read to its end and a completion for
+        // work in progress is never stuck behind admissions.
+        while handled < budget {
+            let rem = budget.wrapping_sub(handled).min(self.cqe_scratch.len());
             let Some(buf_window) = self.cqe_scratch.get_mut(..rem) else {
                 break;
             };
@@ -545,11 +551,15 @@ impl<'a> UringReactor<'a> {
                     }
                 }
 
+                let waiting = self.executor.deferred_completions();
                 if let Some(exec_slice) = got.get(..out_idx)
                     && !exec_slice.is_empty()
                 {
                     let _ = self.ring.reap_into_executor(&mut self.executor, exec_slice);
                 }
+
+                let deferred = self.executor.deferred_completions().saturating_sub(waiting);
+                handled = handled.wrapping_add(n.saturating_sub(deferred));
             }
 
             total_reaped = total_reaped.wrapping_add(n);
@@ -694,6 +704,7 @@ impl<'a> UringReactor<'a> {
 
     fn enter_stage(&mut self, allow_block: bool, park_on_smp: bool) -> Result<(), OsError> {
         let has_local_work = self.executor.ctx().runnable_tasks() > 0
+            || self.executor.deferred_completions() > 0
             || self.executor.has_pending_external_wakers()
             || self.ring.has_pending_cqes_or_overflow()
             || self

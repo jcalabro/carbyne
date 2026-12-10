@@ -406,18 +406,45 @@ impl OpDescriptor {
     }
 }
 
-/// Validated submission request pairing an [`OpDescriptor`] with optional `QoS` scheduling metadata.
+/// What an operation's completion means to the shard that reaps it.
+///
+/// A busy shard finishes the work it has begun before it takes on more. A completion that
+/// continues such work is handled as soon as it is reaped. One that lets new work in waits
+/// its turn behind earlier admissions, so a shard with many connections keeps few requests
+/// in progress at a time, and their state stays cached until they are done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IoRole {
+    /// Continues work its task has begun: a response being sent, the rest of a request.
+    #[default]
+    Continue,
+    /// Lets new work in: an accepted connection, or the wait for a request to arrive.
+    Admit,
+}
+
+/// Validated submission request pairing an [`OpDescriptor`] with scheduling metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Submission {
     pub op: OpDescriptor,
     pub sched_group: u8,
+    pub role: IoRole,
 }
 
 impl Submission {
     #[must_use]
     #[inline]
     pub const fn new(op: OpDescriptor) -> Self {
-        Self { op, sched_group: 0 }
+        Self {
+            op,
+            sched_group: 0,
+            role: IoRole::Continue,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn with_role(mut self, role: IoRole) -> Self {
+        self.role = role;
+        self
     }
 
     #[must_use]

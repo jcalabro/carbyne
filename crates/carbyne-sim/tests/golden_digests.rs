@@ -245,7 +245,7 @@ fn main(args: ProcessArgs) -> i32 {
 
     // Core E4 cross-host digests (verified natively on every OS/arch and under Miri).
     if miri_part == 0 || miri_part == 1 {
-        check_cluster("cluster -n 2", 2, 3, 2, 50, 0x7175_0e76_98a8_e86a);
+        check_cluster("cluster -n 2", 2, 3, 2, 50, 0xefea_30ed_3ebb_1eb4);
         check_suspend_node("suspend_node 5s", 0xcaa7_a889_b1af_54c9);
     }
 
@@ -256,12 +256,12 @@ fn main(args: ProcessArgs) -> i32 {
             4,
             3,
             50,
-            0xb9e6_55e3_180b_509a,
+            0x9a1b_5956_671a_b5e7,
         );
     }
 
     if miri_part == 0 || miri_part == 3 {
-        check_storage("storage -n 1", 1, 0x5840_8d37_eb85_f4c8);
+        check_storage("storage -n 1", 1, 0x3558_2b40_dd6d_595f);
     }
 
     if miri_part == 0 || miri_part == 4 {
@@ -269,23 +269,23 @@ fn main(args: ProcessArgs) -> i32 {
     }
 
     if miri_part == 0 || miri_part == 5 {
-        check_flagship("flagship -n 1", 1, 3, 2, 50, 0x316f_214f_f608_0782);
+        check_flagship("flagship -n 1", 1, 3, 2, 50, 0x0209_59f8_fc60_5f96);
     }
 
     // Extended multi-seed native campaigns (E4).
     #[cfg(not(miri))]
     if miri_part == 0 && !quick_vm {
-        check_cluster("cluster -n 200", 200, 3, 2, 50, 0x7667_f08a_7200_0c00);
-        check_flagship("flagship -n 50", 50, 3, 2, 50, 0x1c59_d5a8_ab1c_6b89);
+        check_cluster("cluster -n 200", 200, 3, 2, 50, 0x6a7d_94f6_2da5_3cdc);
+        check_flagship("flagship -n 50", 50, 3, 2, 50, 0x07ad_aa85_e2fb_844c);
         check_net("net -n 50", 50, 0x609e_87c8_4087_b7b9);
-        check_storage("storage -n 50", 50, 0x418a_20d2_d940_0480);
+        check_storage("storage -n 50", 50, 0x9997_8a07_a686_f529);
         check_cluster(
             "cluster -n 20 --nodes 5 --shards 4 --chaos-ms 200",
             20,
             5,
             4,
             200,
-            0x02ad_23db_d1b6_18d8,
+            0xec98_adca_9645_ca68,
         );
     }
 

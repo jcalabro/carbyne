@@ -1933,6 +1933,9 @@ impl<'a> KqueueReactor<'a> {
         // Stage 2: Reap disk worker, kqueue, and synthetic CQEs + close orphaned fds.
         let reaped_cqes = self.reap_stage()?;
 
+        // Stage 2b: Let in this tick's share of the admissions reaped so far.
+        let _ = self.executor.admit_completions();
+
         // Stage 3: Poll runnable tasks ordered by `SchedGroup` `vruntime` + `Coop` budget.
         self.sync_sched_group_shares();
         let (polled_tasks, completed_tasks) =
@@ -2023,6 +2026,7 @@ impl<'a> KqueueReactor<'a> {
             let _ = self.drain_cancel_requests();
             self.drain_orphaned_opens();
             let _ = self.reap_stage();
+            let _ = self.executor.admit_all_completions();
 
             let done = self.executor.inflight_or_zombie_io() == 0
                 && self.executor.peek_cancel_request().is_none()
@@ -4222,6 +4226,7 @@ impl<'a> KqueueReactor<'a> {
 
     fn enter_stage(&mut self, allow_block: bool, park_on_smp: bool) -> Result<(), OsError> {
         let has_local_work = self.executor.ctx().runnable_tasks() > 0
+            || self.executor.deferred_completions() > 0
             || self.executor.has_pending_external_wakers()
             || !self.synthetic_cqes.is_empty()
             || self.disk_pool.has_pending_completions()

@@ -15,8 +15,8 @@ use carbyne_alloc::{Align, AllocError, Arena, Lease, Pool};
 use carbyne_bytes::{ByteBuf, InlineStr};
 use carbyne_collections::{CapError, InlineVec};
 use carbyne_io::{
-    Interest, IoBuf, IoPool, IoPoolConfig, IoPoolError, RawIoHandle, ShutdownHow, StreamBuf,
-    TcpConn, TcpListenerCap, socket_peer_addr,
+    Interest, IoBuf, IoPool, IoPoolConfig, IoPoolError, IoRole, RawIoHandle, ShutdownHow,
+    StreamBuf, TcpConn, TcpListenerCap, socket_peer_addr,
 };
 use carbyne_net::{Authority, SocketAddr, Uri, normalize_path};
 use carbyne_rand::{Rng, Seed};
@@ -145,6 +145,13 @@ pub struct ServerConfig {
     /// `101` or more never keeps them (buffers scale with requests in progress).
     pub idle_hold_min_free_pct: u8,
 
+    /// Idle connections also give their buffers back while more than this many admissions
+    /// wait on their shard. A request arriving then waits its turn long enough for anything
+    /// the connection held to leave the cache, so holding buys nothing and costs a buffer.
+    ///
+    /// `u32::MAX` never gives them back for this reason.
+    pub idle_hold_max_backlog: u32,
+
     /// How long a request in progress waits for an I/O buffer when the pool is empty before
     /// its connection is dropped. Zero drops at once.
     pub buf_wait_timeout: Duration,
@@ -166,6 +173,7 @@ impl ServerConfig {
         emit_date_header: true,
         max_response_body_bytes: DEFAULT_RESP_SCRATCH_BYTES,
         idle_hold_min_free_pct: 50,
+        idle_hold_max_backlog: 384,
         buf_wait_timeout: Duration::from_nanos(1_000_000_000),
     };
 }
@@ -897,24 +905,25 @@ impl<'a> HttpServer<'a> {
                     }
                 }
 
-                match self
+                let role = match self
                     .ready_read_buf(
                         ctx,
                         conn.raw_handle(),
                         &mut stream,
                         &mut tx,
                         true,
+                        true,
                         false,
                         read_deadline,
                     )
                     .await
                 {
-                    ReadBuf::Ready => {}
+                    ReadBuf::Ready(role) => role,
                     ReadBuf::TimedOut | ReadBuf::Exhausted => break H1HeadAction::Close,
-                }
+                };
 
                 match ctx
-                    .recv_into_stream(&conn, &mut stream, read_deadline)
+                    .recv_into_stream_as(&conn, &mut stream, role, read_deadline)
                     .await
                 {
                     Ok(0) => break H1HeadAction::Close,
@@ -1426,7 +1435,7 @@ impl<'a> HttpServer<'a> {
                     }
                 }
 
-                match self
+                let role = match self
                     .ready_read_buf(
                         ctx,
                         tls.tcp().raw_handle(),
@@ -1434,17 +1443,18 @@ impl<'a> HttpServer<'a> {
                         tx,
                         !tls.has_buffered_input(),
                         true,
+                        true,
                         read_deadline,
                     )
                     .await
                 {
-                    ReadBuf::Ready => {}
+                    ReadBuf::Ready(role) => role,
                     ReadBuf::TimedOut | ReadBuf::Exhausted => break H1HeadAction::Close,
-                }
+                };
 
                 self.await_bufs(ctx, 1).await;
                 match tls
-                    .read_into_stream(ctx, self.io_pool, stream, read_deadline)
+                    .read_into_stream_as(ctx, self.io_pool, stream, role, read_deadline)
                     .await
                 {
                     Ok(0) => break H1HeadAction::Close,
@@ -1741,16 +1751,19 @@ impl<'a> HttpServer<'a> {
             let rdl = Deadline::after(ctx.now(), self.cfg.idle_keepalive_timeout);
             let may_park = !tls.has_buffered_input();
             let handle = tls.tcp().raw_handle();
-            if self
-                .ready_read_buf(ctx, handle, stream, tx, may_park, true, rdl)
+            let fresh = session.conn.open_stream_count() == 0;
+            let ReadBuf::Ready(role) = self
+                .ready_read_buf(ctx, handle, stream, tx, may_park, fresh, true, rdl)
                 .await
-                != ReadBuf::Ready
-            {
+            else {
                 return;
-            }
+            };
 
             self.await_bufs(ctx, 1).await;
-            match tls.read_into_stream(ctx, self.io_pool, stream, rdl).await {
+            match tls
+                .read_into_stream_as(ctx, self.io_pool, stream, role, rdl)
+                .await
+            {
                 Ok(0) | Err(_) => return,
                 Ok(_) => {}
             }
@@ -2307,12 +2320,16 @@ impl<'a> HttpServer<'a> {
     }
 
     /// Gets `stream` ready for the next receive: parks an idle connection, leases a buffer if
-    /// it has none, and makes room when the buffer is full.
+    /// it has none, and makes room when the buffer is full. Returns the role of that receive.
     ///
     /// A connection with nothing buffered gives both of its buffers back and waits for the
-    /// socket to become readable whenever fewer than `idle_reserve` buffers are free, so idle
-    /// connections cost no buffers once the pool is under pressure. With the pool above the
-    /// reserve it keeps them and skips the extra readiness wait.
+    /// socket to become readable when the pool is short (fewer than `idle_reserve` buffers
+    /// free) or the shard is backlogged (see `idle_hold_max_backlog`). Otherwise it keeps its
+    /// read buffer and skips the extra readiness wait.
+    ///
+    /// `fresh` says the connection has no request in progress, so whatever arrives next is
+    /// new work. The wait for it is then an admission: the readiness wait if the connection
+    /// parks, the receive itself if it does not.
     #[allow(clippy::too_many_arguments)]
     async fn ready_read_buf(
         &self,
@@ -2321,10 +2338,18 @@ impl<'a> HttpServer<'a> {
         stream: &mut StreamBuf<'a>,
         tx: &mut TxSlot<'a>,
         may_park: bool,
+        fresh: bool,
         tls: bool,
         deadline: Option<Deadline>,
     ) -> ReadBuf {
         let idle = may_park && stream.is_empty();
+        let mut role = if idle && fresh {
+            IoRole::Admit
+        } else {
+            IoRole::Continue
+        };
+        let backlogged = role == IoRole::Admit
+            && ctx.admission_backlog() > self.cfg.idle_hold_max_backlog as usize;
 
         // Between requests a cleartext connection keeps only its read buffer. Its write buffer
         // goes back, so the next response on the shard reuses one that is still cached.
@@ -2332,16 +2357,22 @@ impl<'a> HttpServer<'a> {
             tx.release();
         }
 
-        if idle && self.io_pool.available_local() < self.idle_reserve {
+        if idle && (backlogged || self.io_pool.available_local() < self.idle_reserve) {
             tx.release();
             drop(stream.take_buf());
 
             // Any other outcome is left for the receive that follows to report.
-            if let Err(e) = ctx.poll_ready(handle, Interest::READABLE, deadline).await
+            let waited = ctx
+                .poll_ready_as(handle, Interest::READABLE, role, deadline)
+                .await;
+            if let Err(e) = waited
                 && matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::Canceled)
             {
                 return ReadBuf::TimedOut;
             }
+
+            // The readiness wait was the admission; the receive continues it.
+            role = IoRole::Continue;
         }
 
         // A large buffer goes back as soon as what needed it has been consumed.
@@ -2396,7 +2427,7 @@ impl<'a> HttpServer<'a> {
             stream.restore_buf(buf);
         }
 
-        ReadBuf::Ready
+        ReadBuf::Ready(role)
     }
 
     async fn send_simple_error(
@@ -2500,15 +2531,15 @@ impl<'a> HttpServer<'a> {
             }
 
             let rdl = Deadline::after(ctx.now(), self.cfg.idle_keepalive_timeout);
-            if self
-                .ready_read_buf(ctx, conn.raw_handle(), stream, tx, true, false, rdl)
+            let fresh = session.conn.open_stream_count() == 0;
+            let ReadBuf::Ready(role) = self
+                .ready_read_buf(ctx, conn.raw_handle(), stream, tx, true, fresh, false, rdl)
                 .await
-                != ReadBuf::Ready
-            {
+            else {
                 return;
-            }
+            };
 
-            match ctx.recv_into_stream(conn, stream, rdl).await {
+            match ctx.recv_into_stream_as(conn, stream, role, rdl).await {
                 Ok(0) | Err(_) => return,
                 Ok(_) => {}
             }
@@ -3035,7 +3066,8 @@ fn check_h2_tls_authority(
 /// Outcome of [`HttpServer::ready_read_buf`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReadBuf {
-    Ready,
+    /// The buffer is ready for a receive in this role.
+    Ready(IoRole),
     /// The idle wait reached its deadline.
     TimedOut,
     /// The I/O pool had no buffer for an active connection.

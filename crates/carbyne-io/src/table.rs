@@ -8,7 +8,9 @@ use carbyne_collections::{CapError, RingBuf, SlotKey, SlotMap};
 use carbyne_sys::{ErrorKind, OsError};
 
 use super::buf::{ForeignIoBuf, IoBuf, IoSlice, IoSliceMut, RawIoLease};
-use super::op::{Completion, CompletionFlags, OpCode, OpDescriptor, STAT_PATH_OFFSET, Submission};
+use super::op::{
+    Completion, CompletionFlags, IoRole, OpCode, OpDescriptor, STAT_PATH_OFFSET, Submission,
+};
 
 const STATE_MASK: u8 = 0b0000_0111;
 const STATE_STAGED: u8 = 1;
@@ -705,7 +707,8 @@ struct HotSlot {
     state_flags: u8,
     dma_tag: u8,
     aux_flags: u8,
-    _pad: u8,
+    /// Nonzero for an [`IoRole::Admit`] operation.
+    admit: u8,
 }
 
 const _: () = assert!(size_of::<HotSlot>() == 16);
@@ -765,7 +768,11 @@ impl HotSlot {
             state_flags: flags,
             dma_tag,
             aux_flags: aux,
-            _pad: 0,
+            admit: if matches!(sub.role, IoRole::Admit) {
+                1
+            } else {
+                0
+            },
         }
     }
 
@@ -2007,6 +2014,18 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
         }
 
         self.complete_cqe_slow(key, cqe)
+    }
+
+    /// Whether `cqe` completes an [`IoRole::Admit`] operation.
+    ///
+    /// This depends on the role alone, so every completion of one operation gets the same
+    /// answer and a multishot operation's completions stay in order.
+    #[must_use]
+    #[inline]
+    pub fn admits(&self, cqe: Completion) -> bool {
+        cqe.slot_key()
+            .and_then(|key| self.slots.get(key))
+            .is_some_and(|slot| slot.admit != 0)
     }
 
     /// Starts loading the slot `cqe` completes into the cache, ahead of completing it.

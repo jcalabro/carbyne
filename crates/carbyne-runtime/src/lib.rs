@@ -36,10 +36,10 @@ use core::sync::atomic::Ordering;
 use core::task::{Context, Poll, Waker};
 
 use carbyne_alloc::{Align, AllocError, Arena, Gauge};
-use carbyne_collections::{CapError, FullError, InlineVec, SlotKey, SlotMap};
+use carbyne_collections::{CapError, FullError, InlineVec, RingBuf, SlotKey, SlotMap};
 use carbyne_io::{
     CancelAction, Completion, CompletionDisposition, CompletionFlags, DirCap, DmaResource, FileCap,
-    FileStat, InFlightSlotState, InFlightTable, Interest, IoBuf, RawIoHandle, SendAllError,
+    FileStat, InFlightSlotState, InFlightTable, Interest, IoBuf, IoRole, RawIoHandle, SendAllError,
     ShardId, ShutdownHow, StageError, StageErrorKind, StagedOpView, Submission, TcpConn,
     TcpListenerCap, UdpSock,
 };
@@ -228,9 +228,19 @@ pub struct ShardConfig {
     pub cpu_clock_fn: Option<fn() -> u64>,
     /// Minimum `Boot - Monotonic` divergence required to emit [`LifecycleEvent::Resumed`].
     pub resume_gap_threshold: Duration,
+    /// How many [`IoRole::Admit`] completions a tick lets in.
+    ///
+    /// Completions the tick has already handled for work in progress count against it, down
+    /// to a floor of one eighth, so admissions always advance. Zero turns admission control
+    /// off: every completion is handled as it is reaped.
+    pub admit_per_tick: u32,
 }
 
 impl ShardConfig {
+    /// Small enough that the requests a tick lets in are finished while their state is still
+    /// cached, large enough that a tick still batches its system call.
+    pub const DEFAULT_ADMIT_PER_TICK: u32 = 64;
+
     /// Standard shard configuration with sensible bounded capacities and deterministic `seed`.
     #[must_use]
     pub const fn new(shard_id: ShardId, seed: Seed) -> Self {
@@ -251,6 +261,7 @@ impl ShardConfig {
             register_debug_root: true,
             cpu_clock_fn: None,
             resume_gap_threshold: Duration::from_secs_saturating(1),
+            admit_per_tick: Self::DEFAULT_ADMIT_PER_TICK,
         }
     }
 }
@@ -454,7 +465,40 @@ pub(crate) struct ShardState<'a> {
     fast_burst: UnsafeCell<FastBurstState>,
     timers: RefCell<TimerCore<'a>>,
     io: RefCell<InFlightTable<'a, 'a>>,
+    admission: RefCell<Admission<'a>>,
     rng: RefCell<Rng>,
+}
+
+/// One reaped [`IoRole::Admit`] completion waiting to be let in.
+#[derive(Clone, Copy)]
+struct Deferred {
+    cqe: Completion,
+    /// Reaped from the kernel, which wrote the bytes its result reports.
+    kernel: bool,
+}
+
+/// Admissions the shard has reaped but not yet let in, oldest first.
+///
+/// Letting every admission in as it arrives spreads a busy shard over all its connections at
+/// once: each request waits behind every other between its steps, and by the time a step
+/// runs, the request's buffers, task frame and socket have left the cache. Holding
+/// admissions back keeps the work in progress small enough to finish while it is cached.
+struct Admission<'a> {
+    queue: RingBuf<'a, Deferred>,
+    per_tick: u32,
+    /// Completions handled as they were reaped since the last admission pass.
+    handled: u32,
+    /// Admissions that have had to wait, over the shard's life.
+    waited: u64,
+    gauge: Gauge<'a>,
+}
+
+impl Admission<'_> {
+    /// How many admissions the next pass lets in.
+    fn quota(&self) -> usize {
+        let floor = self.per_tick.div_ceil(8);
+        self.per_tick.saturating_sub(self.handled).max(floor) as usize
+    }
 }
 
 #[cold]
@@ -629,6 +673,15 @@ impl<'a> ShardState<'a> {
     }
 
     #[inline]
+    fn with_admission<R, F: FnOnce(&mut Admission<'a>) -> R>(&self, f: F) -> R {
+        let Ok(mut guard) = self.admission.try_borrow_mut() else {
+            borrow_violation_abort();
+        };
+
+        f(&mut guard)
+    }
+
+    #[inline]
     fn with_rng<R, F: FnOnce(&mut Rng) -> R>(&self, f: F) -> R {
         let Ok(mut guard) = self.rng.try_borrow_mut() else {
             borrow_violation_abort();
@@ -755,6 +808,21 @@ impl<'a> ShardCtx<'a> {
     #[inline]
     pub fn runnable_tasks(self) -> u32 {
         self.state.with_exec(|ex| ex.sched.runnable_count())
+    }
+
+    /// Admissions reaped on this shard that have not been let in yet. While there are any,
+    /// new work is already waiting behind the work in progress.
+    #[must_use]
+    #[inline]
+    pub fn admission_backlog(self) -> usize {
+        self.state.with_admission(|adm| adm.queue.len())
+    }
+
+    /// How many admissions have had to wait their turn on this shard since it started.
+    #[must_use]
+    #[inline]
+    pub fn admissions_waited(self) -> u64 {
+        self.state.with_admission(|adm| adm.waited)
     }
 
     #[must_use]
@@ -2872,11 +2940,23 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Receives `0..=max_len.min(buf.capacity())` bytes on `conn`, setting `buf.len()` to bytes read on `Ok(n)`.
-    pub async fn recv_up_to(
+    pub fn recv_up_to(
+        self,
+        conn: &TcpConn,
+        buf: IoBuf<'a>,
+        max_len: usize,
+        deadline: Option<Deadline>,
+    ) -> impl Future<Output = (Result<usize, OsError>, IoBuf<'a>)> {
+        self.recv_up_to_as(conn, buf, max_len, IoRole::Continue, deadline)
+    }
+
+    /// [`Self::recv_up_to`] for a receive in the given `role`.
+    pub async fn recv_up_to_as(
         self,
         conn: &TcpConn,
         mut buf: IoBuf<'a>,
         max_len: usize,
+        role: IoRole,
         deadline: Option<Deadline>,
     ) -> (Result<usize, OsError>, IoBuf<'a>) {
         buf.clear();
@@ -2886,16 +2966,27 @@ impl<'a> ShardCtx<'a> {
         }
 
         #[allow(clippy::cast_possible_truncation)]
-        let sub = Submission::recv(conn, req as u32, 0, false);
+        let sub = Submission::recv(conn, req as u32, 0, false).with_role(role);
         self.submit_read_buf(sub, buf, deadline).await
     }
 
     /// Receives bytes from `conn` directly into the writable tail of `stream` via zero-copy DMA.
     /// Returns `Err(OsError::out_of_memory())` if `stream` has no remaining capacity even after compaction.
-    pub async fn recv_into_stream(
+    pub fn recv_into_stream(
         self,
         conn: &TcpConn,
         stream: &mut carbyne_io::StreamBuf<'a>,
+        deadline: Option<Deadline>,
+    ) -> impl Future<Output = Result<usize, OsError>> {
+        self.recv_into_stream_as(conn, stream, IoRole::Continue, deadline)
+    }
+
+    /// [`Self::recv_into_stream`] for a receive in the given `role`.
+    pub async fn recv_into_stream_as(
+        self,
+        conn: &TcpConn,
+        stream: &mut carbyne_io::StreamBuf<'a>,
+        role: IoRole,
         deadline: Option<Deadline>,
     ) -> Result<usize, OsError> {
         let Some(tail) = stream.take_recv_tail() else {
@@ -2908,7 +2999,7 @@ impl<'a> ShardCtx<'a> {
             return Err(OsError::invalid_input());
         };
 
-        let sub = Submission::recv(conn, tail_u32, 0, false);
+        let sub = Submission::recv(conn, tail_u32, 0, false).with_role(role);
         let (res, dma) = self
             .submit_io(sub, DmaResource::ReadSlice(tail), deadline)
             .await;
@@ -2950,15 +3041,26 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Awaits poll readiness (`Interest`) on `handle`, returning the triggered event bits.
-    pub async fn poll_ready(
+    pub fn poll_ready(
         self,
         handle: RawIoHandle,
         interest: Interest,
         deadline: Option<Deadline>,
+    ) -> impl Future<Output = Result<u32, OsError>> {
+        self.poll_ready_as(handle, interest, IoRole::Continue, deadline)
+    }
+
+    /// [`Self::poll_ready`] for a wait in the given `role`.
+    pub async fn poll_ready_as(
+        self,
+        handle: RawIoHandle,
+        interest: Interest,
+        role: IoRole,
+        deadline: Option<Deadline>,
     ) -> Result<u32, OsError> {
         let (res, _) = self
             .submit_io(
-                Submission::poll_add(handle, interest),
+                Submission::poll_add(handle, interest).with_role(role),
                 DmaResource::None,
                 deadline,
             )
@@ -3148,7 +3250,8 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Starts accepting on `listener` with one standing operation, so every connection that is
-    /// already waiting is handed over in the same reactor turn instead of one per turn.
+    /// already waiting is reaped in the same reactor turn instead of one per turn. Each
+    /// connection is an admission ([`IoRole::Admit`]).
     pub const fn accept_stream<'l>(self, listener: &'l TcpListenerCap) -> TcpAccept<'a, 'l> {
         TcpAccept {
             ctx: self,
@@ -3475,6 +3578,11 @@ impl<'a> ShardExecutor<'a> {
 
         arena.section("runtime.io_table");
         let io_table = InFlightTable::new_in(arena, max_io)?;
+
+        arena.section("runtime.admission");
+        let admit_cap = if cfg.admit_per_tick == 0 { 1 } else { max_io };
+        let admit_gauge = arena.gauge("admissions", size_of::<Deferred>(), admit_cap);
+        let admit_queue = RingBuf::new_in(arena, admit_cap as usize)?;
         let tasks_ptr = headers.as_ptr();
         let io_meta_slice = io_table.debug_metadata();
         let io_meta_ptr = io_meta_slice.as_ptr();
@@ -3556,6 +3664,13 @@ impl<'a> ShardExecutor<'a> {
                 gauge: timer_gauge,
             }),
             io: RefCell::new(io_table),
+            admission: RefCell::new(Admission {
+                queue: admit_queue,
+                per_tick: cfg.admit_per_tick,
+                handled: 0,
+                waited: 0,
+                gauge: admit_gauge,
+            }),
             rng: RefCell::new(Rng::from_seed(cfg.seed)),
         })?;
 
@@ -3818,7 +3933,7 @@ impl<'a> ShardExecutor<'a> {
     /// `DriverDmaView::write_simulated_read` / `fill_simulated_read`).
     #[must_use]
     pub fn reap_completions(&mut self, cqes: &[Completion]) -> usize {
-        self.reap_completions_inner(cqes, false)
+        self.reap_completions_inner(cqes, false, true)
     }
 
     /// **Stage 2 (kernel DMA):** Commits kernel DMA read lengths for real OS `io_uring` CQEs and
@@ -3832,11 +3947,126 @@ impl<'a> ShardExecutor<'a> {
     #[must_use]
     #[allow(unsafe_code)]
     pub unsafe fn reap_kernel_completions(&mut self, cqes: &[Completion]) -> usize {
-        self.reap_completions_inner(cqes, true)
+        self.reap_completions_inner(cqes, true, true)
     }
 
+    /// **Stage 2b:** Lets in this tick's share of the admissions reaped so far, oldest first.
+    /// Returns how many it let in.
+    ///
+    /// Every reactor calls this once a tick, after reaping and before polling.
+    pub fn admit_completions(&mut self) -> usize {
+        let quota = self.state.with_admission(|adm| {
+            let quota = adm.quota();
+            adm.handled = 0;
+            quota
+        });
+
+        self.admit_up_to(quota)
+    }
+
+    /// Spends what is left of this tick's admission budget, as a tick full of work in progress
+    /// does: until the next [`Self::admit_completions`], every admission reaped is queued.
+    /// The simulator uses this to produce the backlog a loaded shard has.
+    pub fn hold_admissions(&mut self) {
+        self.state
+            .with_admission(|adm| adm.handled = adm.handled.max(adm.per_tick));
+    }
+
+    /// Lets in every waiting admission, for a shard that is shutting down.
+    pub fn admit_all_completions(&mut self) -> usize {
+        self.admit_up_to(usize::MAX)
+    }
+
+    /// Admissions reaped but not yet let in. While there are any the shard has work to do,
+    /// whatever its run queue says.
+    #[must_use]
+    #[inline]
+    pub fn deferred_completions(&self) -> usize {
+        self.state.with_admission(|adm| adm.queue.len())
+    }
+
+    /// Queues an admission behind the ones already waiting, and returns the admission to
+    /// handle now, if any. `handled` counts the completions this reap has handled so far.
+    ///
+    /// With none waiting and the tick's budget not yet spent, that is the arriving admission
+    /// itself: a shard that is keeping up handles completions in the order they arrive.
+    /// A full queue gives up its oldest admission to make room. Admissions are therefore let
+    /// in early under overflow, never reordered.
+    fn defer_admission(&self, cqe: Completion, kernel: bool, handled: u32) -> Option<Deferred> {
+        self.state.with_admission(|adm| {
+            if adm.queue.is_empty() && adm.handled.saturating_add(handled) < adm.per_tick {
+                return Some(Deferred { cqe, kernel });
+            }
+
+            let oldest = if adm.queue.is_full() {
+                adm.gauge.failed(1);
+                adm.queue.pop()
+            } else {
+                None
+            };
+
+            let _ = adm.queue.try_push(Deferred { cqe, kernel });
+            adm.waited = adm.waited.wrapping_add(1);
+            #[allow(clippy::cast_possible_truncation)]
+            adm.gauge.observe(adm.queue.len() as u32);
+            oldest
+        })
+    }
+
+    fn admit_up_to(&mut self, quota: usize) -> usize {
+        const EMPTY: Completion = Completion::new(0, Ok(0), CompletionFlags::NONE);
+        let mut batch = [EMPTY; 64];
+        let mut admitted = 0usize;
+
+        while admitted < quota {
+            // Each admission may be a multishot item, which needs a node to queue on.
+            let room = self.available_multishot_nodes().max(1);
+            let take = (quota - admitted).min(batch.len()).min(room);
+            let mut len = 0usize;
+            let mut kernel = false;
+            self.state.with_admission(|adm| {
+                while len < take {
+                    let Some(&next) = adm.queue.front() else {
+                        break;
+                    };
+
+                    // One batch is all from the kernel or all not: only the kernel's have
+                    // read lengths to commit.
+                    if len > 0 && next.kernel != kernel {
+                        break;
+                    }
+
+                    kernel = next.kernel;
+                    let _ = adm.queue.pop();
+                    if let Some(dst) = batch.get_mut(len) {
+                        *dst = next.cqe;
+                    }
+
+                    len += 1;
+                }
+            });
+
+            let Some(now) = batch.get(..len).filter(|b| !b.is_empty()) else {
+                break;
+            };
+
+            let _ = self.reap_completions_inner(now, kernel, false);
+            admitted += len;
+        }
+
+        admitted
+    }
+
+    /// `defer` holds [`IoRole::Admit`] completions back for [`Self::admit_completions`].
+    /// `commit_kernel_dma` is set only for completions `reap_kernel_completions` was given,
+    /// now or when they were deferred.
     #[allow(unsafe_code)]
-    fn reap_completions_inner(&mut self, cqes: &[Completion], commit_kernel_dma: bool) -> usize {
+    fn reap_completions_inner(
+        &mut self,
+        cqes: &[Completion],
+        commit_kernel_dma: bool,
+        defer: bool,
+    ) -> usize {
         let _ = self.drain_external_wakers();
         if cqes.is_empty() {
             return 0;
@@ -3849,6 +4079,7 @@ impl<'a> ShardExecutor<'a> {
         let mut wake_keys = [None; 64];
         let mut ext_wakers: [Option<Waker>; 64] = [const { None }; 64];
         let mut total = 0usize;
+        let defer = defer && self.state.with_admission(|adm| adm.per_tick != 0);
 
         for chunk in cqes.chunks(64) {
             let mut wake_len = 0usize;
@@ -3860,17 +4091,29 @@ impl<'a> ShardExecutor<'a> {
                     table.prefetch_completion(cqe);
                 }
 
-                for &cqe in chunk {
-                    if commit_kernel_dma {
-                        // SAFETY: Only set by `unsafe fn reap_kernel_completions`, whose caller
-                        // guarantees `cqe` came from the real kernel `io_uring` CQ.
+                let mut handled = 0u32;
+                for &arrived in chunk {
+                    total = total.wrapping_add(1);
+                    let (cqe, kernel) = if defer && table.admits(arrived) {
+                        match self.defer_admission(arrived, commit_kernel_dma, handled) {
+                            None => continue,
+                            Some(oldest) => (oldest.cqe, oldest.kernel),
+                        }
+                    } else {
+                        (arrived, commit_kernel_dma)
+                    };
+
+                    handled += 1;
+                    if kernel {
+                        // SAFETY: `kernel` is set only for a completion that the caller of
+                        // `unsafe fn reap_kernel_completions` guaranteed came from the real
+                        // kernel `io_uring` CQ, whether it arrived now or was deferred then.
                         unsafe {
                             table.commit_kernel_cqe_dma(cqe);
                         }
                     }
 
                     let (disp, ext_w) = table.complete_cqe_deferred_waker(cqe);
-                    total = total.wrapping_add(1);
                     match disp {
                         CompletionDisposition::CompletedWake {
                             waiter_task: Some(tk),
@@ -3894,6 +4137,11 @@ impl<'a> ShardExecutor<'a> {
                         *dst = Some(w);
                         ext_len = ext_len.wrapping_add(1);
                     }
+                }
+
+                if defer {
+                    self.state
+                        .with_admission(|adm| adm.handled = adm.handled.saturating_add(handled));
                 }
             });
 
@@ -5114,9 +5362,9 @@ impl TcpAccept<'_, '_> {
         loop {
             let ctx = self.ctx;
             let listener = self.listener;
-            let stream = self
-                .stream
-                .get_or_insert_with(|| ctx.submit_multishot(Submission::accept(listener, true)));
+            let stream = self.stream.get_or_insert_with(|| {
+                ctx.submit_multishot(Submission::accept(listener, true).with_role(IoRole::Admit))
+            });
             let Some((res, flags)) = stream.next(deadline).await else {
                 self.stream = None;
                 continue;

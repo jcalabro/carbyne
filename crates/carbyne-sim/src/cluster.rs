@@ -48,6 +48,8 @@ pub struct SimConfig {
     pub max_recorded_faults: usize,
     pub max_buggify_sites: usize,
     pub poll_budget_per_tick: usize,
+    /// [`ShardConfig::admit_per_tick`] for every shard.
+    pub admit_per_tick: u32,
     pub profile: SwarmProfile,
     pub timer_precision: TimerPrecision,
     pub storage: SimStorageConfig,
@@ -80,6 +82,7 @@ impl SimConfig {
             max_recorded_faults: 512,
             max_buggify_sites: 64,
             poll_budget_per_tick: 64,
+            admit_per_tick: ShardConfig::DEFAULT_ADMIT_PER_TICK,
             profile: SwarmProfile::healthy(),
             timer_precision: TimerPrecision::Precise,
             storage: SimStorageConfig {
@@ -302,6 +305,9 @@ impl BuggifyHook for FaultBridge<'_> {
     }
 }
 
+/// Longest busy spell an [`FaultKind::AdmitHold`] starts.
+const MAX_ADMIT_HOLD_NS: u64 = 200_000;
+
 struct ShardSimSlot<'a> {
     exec: Option<ShardExecutor<'a>>,
     io_pool: Option<&'a IoPool<'a>>,
@@ -309,6 +315,8 @@ struct ShardSimSlot<'a> {
     timer_token: Option<EventToken>,
     timer_local_ns: u64,
     timer_global_ns: u64,
+    /// The shard lets no admission in before this time ([`FaultKind::AdmitHold`]).
+    admit_hold_until_ns: u64,
 }
 
 struct NodePartition {
@@ -459,6 +467,7 @@ impl<'a> SimEngine<'a> {
             timer_token: None,
             timer_local_ns: u64::MAX,
             timer_global_ns: u64::MAX,
+            admit_hold_until_ns: 0,
         })?;
 
         let node_topology =
@@ -1183,6 +1192,7 @@ impl<'a> SimEngine<'a> {
             scfg.max_timers = self.cfg.max_timers_per_shard;
             scfg.timer_tick = Duration::from_nanos(1);
             scfg.max_inflight_io = self.cfg.max_io_per_shard;
+            scfg.admit_per_tick = self.cfg.admit_per_tick;
             scfg.initial_now = local_now;
             scfg.pure_virtual_vruntime = true;
             scfg.register_debug_root = false;
@@ -1208,6 +1218,7 @@ impl<'a> SimEngine<'a> {
                     timer_token: None,
                     timer_local_ns: u64::MAX,
                     timer_global_ns: u64::MAX,
+                    admit_hold_until_ns: 0,
                 };
             }
         }
@@ -1408,13 +1419,53 @@ impl<'a> SimEngine<'a> {
 
         let mut orphan_len = 0usize;
 
+        // A busy spell: the shard queues every admission it reaps and lets none in until the
+        // spell ends, as a shard does while it has more work in progress than a tick handles.
+        let hold_until = self
+            .shards
+            .get(s_idx)
+            .map_or(0, |sl| sl.admit_hold_until_ns);
+        let hold_ppm = self.fault_bridge.with(|fc| fc.profile().admit_hold_ppm);
+        let hold_until = if at_ns >= hold_until && hold_ppm > 0 && self.cfg.admit_per_tick > 0 {
+            self.fault_bridge.with(|fc| {
+                if fc.decide_ppm(
+                    FaultKind::AdmitHold,
+                    hold_ppm,
+                    at_ns,
+                    node_id,
+                    cqes.len() as u64,
+                ) {
+                    let spell = fc.rng_mut().range_u64(MAX_ADMIT_HOLD_NS).unwrap_or(0);
+                    at_ns.saturating_add(1).saturating_add(spell)
+                } else {
+                    hold_until
+                }
+            })
+        } else {
+            hold_until
+        };
+        let held = at_ns < hold_until;
+
         {
-            let Some(exec) = self.shards.get_mut(s_idx).and_then(|sl| sl.exec.as_mut()) else {
+            let Some(slot) = self.shards.get_mut(s_idx) else {
+                return;
+            };
+
+            slot.admit_hold_until_ns = hold_until;
+            let Some(exec) = slot.exec.as_mut() else {
                 return;
             };
 
             let _ = exec.advance_time(local_now);
+            if held {
+                exec.hold_admissions();
+            }
+
             let _ = exec.reap_completions(cqes);
+            if !held {
+                let _ = exec.admit_completions();
+            }
+
             let _ = exec.poll_ready_tasks(self.cfg.poll_budget_per_tick);
 
             while orphan_len < orphans.len() {
@@ -1499,16 +1550,24 @@ impl<'a> SimEngine<'a> {
             }
         }
 
-        let (still_runnable, next_local_timer) = {
+        let (still_runnable, waiting, next_local_timer) = {
             let Some(exec) = self.shards.get(s_idx).and_then(|sl| sl.exec.as_ref()) else {
                 return;
             };
 
-            (exec.ctx().runnable_tasks() > 0, exec.next_timer_expiry())
+            (
+                exec.ctx().runnable_tasks() > 0,
+                exec.deferred_completions() > 0,
+                exec.next_timer_expiry(),
+            )
         };
 
         if still_runnable {
             self.schedule_shard_poll(node_id, shard_id, at_ns.saturating_add(50));
+        } else if waiting {
+            // Admissions are let in on the next tick, or when the busy spell is over.
+            let next = hold_until.max(at_ns.saturating_add(50));
+            self.schedule_shard_poll(node_id, shard_id, next);
         }
 
         self.sync_shard_timer_wake(at_ns, node_id, shard_id, s_idx, next_local_timer);
