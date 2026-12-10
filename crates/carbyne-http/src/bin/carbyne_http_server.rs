@@ -1419,13 +1419,14 @@ mod os_server {
 
                     let _ = shard.spawn(async move {
                         let mut accept_idx = 0u64;
+                        let mut incoming = ctx.accept_stream(&listener);
                         loop {
                             if SHUTDOWN.load(Ordering::Relaxed) {
                                 break;
                             }
 
                             let accept_dl = ctx.deadline_in(Duration::from_millis_saturating(50));
-                            let Ok(conn) = ctx.accept(&listener, Some(accept_dl)).await else {
+                            let Ok(conn) = incoming.next(Some(accept_dl)).await else {
                                 continue;
                             };
 

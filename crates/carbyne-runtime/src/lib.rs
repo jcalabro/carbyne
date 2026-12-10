@@ -3076,6 +3076,16 @@ impl<'a> ShardCtx<'a> {
         Ok(TcpConn::from_raw(decode_returned_handle(is_virt, raw_val)))
     }
 
+    /// Starts accepting on `listener` with one standing operation, so every connection that is
+    /// already waiting is handed over in the same reactor turn instead of one per turn.
+    pub const fn accept_stream<'l>(self, listener: &'l TcpListenerCap) -> TcpAccept<'a, 'l> {
+        TcpAccept {
+            ctx: self,
+            listener,
+            stream: None,
+        }
+    }
+
     /// Accepts an inbound connection on `listener`, returning the raw accepted fd/slot result.
     pub async fn accept_raw(
         self,
@@ -4974,6 +4984,43 @@ impl<'a> ShardExecutor<'a> {
 impl Drop for ShardExecutor<'_> {
     fn drop(&mut self) {
         self.cleanup_all_tasks();
+    }
+}
+
+/// Stream of accepted connections from [`ShardCtx::accept_stream`].
+///
+/// Dropping it stops accepting; connections accepted but not yet taken are closed.
+#[derive(Debug)]
+#[must_use = "an accept stream does nothing until `next` is awaited"]
+pub struct TcpAccept<'a, 'l> {
+    ctx: ShardCtx<'a>,
+    listener: &'l TcpListenerCap,
+    stream: Option<IoMultishot<'a>>,
+}
+
+impl TcpAccept<'_, '_> {
+    /// Waits for the next connection. A `TimedOut` error leaves the stream accepting; after
+    /// any other error the next call starts accepting again.
+    pub async fn next(&mut self, deadline: Option<Deadline>) -> Result<TcpConn, OsError> {
+        let is_virt = matches!(self.listener.raw_handle(), RawIoHandle::Virtual { .. });
+        loop {
+            let ctx = self.ctx;
+            let listener = self.listener;
+            let stream = self
+                .stream
+                .get_or_insert_with(|| ctx.submit_multishot(Submission::accept(listener, true)));
+            let Some((res, flags)) = stream.next(deadline).await else {
+                self.stream = None;
+                continue;
+            };
+
+            let timed_out = matches!(&res, Err(e) if e.kind() == ErrorKind::TimedOut);
+            if !flags.has_more() && !timed_out {
+                self.stream = None;
+            }
+
+            return res.map(|raw| TcpConn::from_raw(decode_returned_handle(is_virt, raw)));
+        }
     }
 }
 

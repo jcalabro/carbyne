@@ -784,6 +784,7 @@ impl<'a> HttpServer<'a> {
         F: Fn(&Request<'_>, &mut ResponseBuilder<'_>) + Copy + 'a,
     {
         let mut accepted = 0u64;
+        let mut incoming = ctx.accept_stream(listener);
         loop {
             if shutdown.is_some_and(|s| s.load(Ordering::Acquire)) {
                 break;
@@ -795,7 +796,7 @@ impl<'a> HttpServer<'a> {
 
             let accept_dl =
                 shutdown.map(|_| Deadline::after(ctx.now(), Duration::from_nanos(50_000_000)));
-            match ctx.accept(listener, accept_dl.flatten()).await {
+            match incoming.next(accept_dl.flatten()).await {
                 Ok(conn) => {
                     accepted += 1;
                     let raw_handle = conn.raw_handle();
@@ -1200,6 +1201,7 @@ impl<'a> HttpServer<'a> {
         F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>) + Copy + 'a,
     {
         let mut accepted: u64 = 0;
+        let mut incoming = ctx.accept_stream(listener);
         loop {
             if let Some(flag) = shutdown
                 && flag.load(Ordering::Relaxed)
@@ -1215,7 +1217,7 @@ impl<'a> HttpServer<'a> {
 
             let accept_dl =
                 shutdown.and_then(|_| Deadline::after(ctx.now(), Duration::from_nanos(50_000_000)));
-            match ctx.accept(listener, accept_dl).await {
+            match incoming.next(accept_dl).await {
                 Ok(conn) => {
                     accepted = accepted.saturating_add(1);
                     let raw_handle = conn.raw_handle();

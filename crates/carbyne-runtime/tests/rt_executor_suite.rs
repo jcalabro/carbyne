@@ -1455,6 +1455,53 @@ fn test_adversarial_sp1_gauntlet(map: &mut MemoryMap) -> Result<(), i32> {
         213,
     )?;
 
+    // 6b. `accept_stream` hands over every waiting connection in one turn and starts accepting
+    // again once the standing operation ends.
+    let acc_listener: &_ = arena
+        .alloc_val(TcpListenerCap::from_raw(RawIoHandle::Virtual {
+            id: 89,
+            generation: 1,
+        }))
+        .map_err(|_| 400)?;
+    let acc_count: &_ = arena.alloc_val(Cell::new(0u32)).map_err(|_| 400)?;
+    ctx.spawn(async move {
+        let mut incoming = ctx.accept_stream(acc_listener);
+        while incoming.next(None).await.is_ok() {
+            acc_count.set(acc_count.get() + 1);
+        }
+    })
+    .map_err(|_| 401)?
+    .detach();
+    let _ = exec.poll_ready_tasks(4);
+    let mut acc_key = None;
+    let _ = exec.flush_staged_io(4, |v| acc_key = Some(v.key));
+    let first_key = acc_key.take().ok_or(402)?;
+    let _ = exec.reap_completions(&[
+        Completion::for_key(first_key, Ok(20), CompletionFlags::MORE),
+        Completion::for_key(first_key, Ok(21), CompletionFlags::MORE),
+        Completion::for_key(first_key, Ok(22), CompletionFlags::MORE),
+    ]);
+    let _ = exec.poll_ready_tasks(1);
+    check(acc_count.get() == 3, 403)?;
+
+    let _ = exec.reap_completions(&[Completion::for_key(
+        first_key,
+        Ok(23),
+        CompletionFlags::NONE,
+    )]);
+    let _ = exec.poll_ready_tasks(4);
+    let _ = exec.flush_staged_io(4, |v| acc_key = Some(v.key));
+    let second_key = acc_key.take().ok_or(404)?;
+    check(acc_count.get() == 4 && second_key != first_key, 405)?;
+
+    let _ = exec.reap_completions(&[Completion::for_key(
+        second_key,
+        Err(OsError::bad_handle()),
+        CompletionFlags::NONE,
+    )]);
+    let _ = exec.poll_ready_tasks(4);
+    check(acc_count.get() == 4, 406)?;
+
     // 7. M3 & M7: `SemaphorePermit::forget_permits` invalidates oversized waiter (`EINVAL`) + `LocalChannel` spurious-wake FIFO!
     let sem_f = arena.carve_semaphore(4, 8).map_err(|_| 214)?;
     let p_hold = sem_f.try_acquire(3).ok_or(215)?; // 1 available, 3 held (total = 4)
