@@ -558,45 +558,110 @@
 
     <section id="explore">
       <h2>8. Step 4: exhaustive interleaving for the runtime</h2>
-      <h3>Decision: write it ourselves</h3>
-      <p>We will not use Loom. The reasons:</p>
-      <ul>
-        <li>Loom is built on the standard library. carbyne does not use it.</li>
-        <li>Loom needs the code under test to use Loom's atomic types instead of the real ones. That means adding a seam around our atomics either way, and the seam is most of the work.</li>
-        <li>We already have the other pieces: <code>ScheduleExplorer</code> walks every branch of a set of choices, and <code>carbyne-runtime</code> has its own threads.</li>
-      </ul>
+      <h3>Why the concurrency surface is small (Seastar / share-nothing model)</h3>
       <p>
-        The cost of this choice is that Loom already models weak memory orderings
-        and prunes equivalent schedules, and we will have to build what we need of
-        that ourselves.
+        Carbyne's runtime is modeled after Seastar's thread-per-core, share-nothing
+        architecture: each shard runs an independent single-threaded event loop
+        (<code>!Send</code>, <code>!Sync</code>, <code>Cell</code>/<code>RefCell</code>)
+        with its own arena, <code>IoPool</code>, and <code>GroupScheduler</code>.
+        Macro-level shard scheduling and fault injection are already covered by
+        <code>carbyne-sim</code>'s <code>SimEngine</code>. Real cross-thread shared-memory
+        concurrency is concentrated in five narrow lock-free boundaries:
       </p>
-      <h3>Design</h3>
       <ul>
-        <li><strong>An atomics seam.</strong> A thin wrapper type around each <code>core::sync::atomic</code> type used by the lock-free code. In normal builds it compiles to the plain atomic with no overhead. Under a <code>cfg</code> flag, every load, store and compare-exchange first hands control to the explorer.</li>
-        <li><strong>One thread runs at a time.</strong> In explore mode the test threads are real threads, but only the one the explorer picks may run. At each atomic operation the explorer picks who goes next. This makes each run repeatable.</li>
-        <li><strong>Walk every schedule.</strong> <code>ScheduleExplorer</code> enumerates the choices. Its depth limit of 32 is too low for this and has to grow.</li>
-        <li><strong>Keep the search small.</strong> Limit the number of forced thread switches per run (two or three finds most bugs), and keep scenarios tiny: two or three threads, one or two messages.</li>
-        <li><strong>Failures replay.</strong> A failing schedule prints its list of choices, and that list reruns the same schedule.</li>
+        <li><code>carbyne-runtime/src/sync/smp.rs</code>: <code>SmpMesh</code> <code>N &times; N</code> 128 B-isolated batched SPSC rings, <code>pending_senders_mask</code> fast-path + <code>fence(SeqCst)</code>, <code>SeqCst</code> Dekker sleep/wake handshake, <code>sender_waiting</code> backpressure handshake, and <code>shutdown_flag</code> races.</li>
+        <li><code>carbyne-runtime/src/waker.rs</code>: <code>WakerRegistry</code> epoch pinning and <code>unregister</code> reader spin-drain, plus <code>waker_wake_by_ref</code> vs <code>drain_woken_batch</code>.</li>
+        <li><code>carbyne-io/src/buf.rs</code>: <code>IoPool</code> / <code>ForeignIoBuf</code> 64-way atomic return bitset (<code>return_from_foreign</code> vs <code>reap_foreign_slow</code>).</li>
+        <li><code>carbyne-sys/src/os/wait.rs</code> &amp; <code>carbyne-runtime/src/thread/mod.rs</code>: <code>WaitBarrier</code> and thread spawn/join/harvest handshakes.</li>
+        <li><code>carbyne-runtime/src/kqueue_reactor.rs</code>: Darwin worker wake ring.</li>
       </ul>
+
+      <h3>Decision: build our own (evaluation of Loom, Shuttle, and Miri+GenMC)</h3>
+      <p>We evaluated Loom, Shuttle, and Miri's experimental GenMC backend before building our own:</p>
+      <div class="table-wrap">
+        <table>
+          <tr><th>Criterion</th><th>Loom</th><th>Shuttle</th><th>Miri + GenMC</th><th>Custom explorer</th></tr>
+          <tr><td><code>no_std</code> / zero external deps</td><td>No (<code>std</code> + ~10 crates)</td><td>No (<code>std</code> + <code>generator</code>)</td><td>Yes (nightly tool)</td><td>Yes (in-repo <code>no_std</code>)</td></tr>
+          <tr><td>Works with <code>-C panic=abort</code></td><td>No (needs <code>catch_unwind</code>)</td><td>No (needs <code>catch_unwind</code>)</td><td>Yes</td><td>Yes (<code>Result</code> + pre-abort dump)</td></tr>
+          <tr><td>Preserves <code>SmpMesh</code> 128 B layouts</td><td>No (fat atomics break <code>const</code> asserts)</td><td>No (fat atomics)</td><td>Yes</td><td>Yes (<code>#[repr(transparent)]</code>)</td></tr>
+          <tr><td>Cross-platform + Miri replay</td><td>No (asm fibers, no Miri)</td><td>No (asm fibers, no Miri)</td><td>Experimental / Linux-first</td><td>Yes (<code>carbyne-runtime::thread</code> + <code>os::wait</code>)</td></tr>
+          <tr><td>Search strategy</td><td>CDSChecker DPOR (non-optimal, max 4 threads, slow)</td><td>PCT / plain DFS (no DPOR)</td><td>TruSt optimal DPOR</td><td>Source-DPOR + Preemption Bounding + PCT</td></tr>
+          <tr><td>Weak memory (RC11)</td><td>Partial C11 (weak <code>fence(SeqCst)</code> support)</td><td>SC only</td><td>Full RC11</td><td>SC + RC11 store-history / reads-from + <code>SeqCst</code> fences</td></tr>
+          <tr><td>Fits <code>carbyne-sim</code> DST / replay</td><td>Separate runtime</td><td>Separate runtime</td><td>Separate tool</td><td>Native (<code>Arena</code>/<code>Scratch</code>/replay/shrink)</td></tr>
+        </table>
+      </div>
+      <p>
+        Loom has six hard blockers against Carbyne: it pulls in <code>std</code> and external crates
+        into shipped libraries, fails under <code>-C panic=abort</code>, breaks <code>SmpMesh</code>'s
+        compile-time 128-byte cache-line assertions with non-transparent atomic structs, has weak
+        support for <code>fence(SeqCst)</code> + <code>Relaxed</code> combinations used by
+        <code>SmpMesh</code>, cannot run under Miri, and still requires building the exact same
+        atomics seam. Once the seam exists, our own explorer is small, fast, and tailored to our
+        runtime. We will continue tracking <code>-Zmiri-genmc</code> as a complementary audit gate
+        once it matures.
+      </p>
+
+      <h3>Design (SC + RC11 bundled, fast wall-clock time, rich diagnostics)</h3>
+      <ul>
+        <li><strong>Zero-overhead, layout-preserving seam (<code>feature = "explore"</code>).</strong>
+          <code>carbyne_sys::sync::atomic</code> provides <code>#[repr(transparent)]</code> wrappers
+          over <code>core::sync::atomic::*</code> plus <code>fence</code>, <code>spin_loop</code>,
+          and <code>os::wait</code> hooks. In default builds every method is an <code>#[inline(always)]</code>
+          pass-through with zero overhead. Under <code>feature = "explore"</code>, sizes and alignments
+          stay identical so all <code>SmpMesh</code> 128 B <code>const</code> layout assertions compile
+          unchanged, and per-address shadow metadata is stored in a side table keyed by pointer address.</li>
+        <li><strong>Fast wall-clock execution via reusable OS thread pool.</strong>
+          Instead of spawning OS threads per schedule (slow) or writing target-specific context-switch
+          assembly (unportable, breaks Miri), each exploration spawns <code>N</code> worker threads
+          <strong>once</strong> via <code>carbyne-runtime::thread</code> and passes a single active-thread
+          baton via <code>os::wait</code>. Staying on the same thread takes zero syscalls; switching
+          takes ~1&ndash;2 &mu;s, yielding tens to hundreds of thousands of schedules per second with
+          zero heap allocation (<code>Arena</code>/<code>Scratch</code> only) and full portability across
+          Linux, macOS, and Miri.</li>
+        <li><strong>Three-tier search engine in <code>carbyne-sim</code> (<code>#![forbid(unsafe_code)]</code>).</strong>
+          (1) <strong>Source-DPOR</strong> (Abdulla et al., POPL 2014) using exact address-level
+          conflict detection so independent atomics commute and each Mazurkiewicz equivalence class
+          is explored without needing a preemption cap.
+          (2) <strong>Preemption-Bounded DFS</strong> (CHESS / ICB) for high-contention scenarios where
+          even DPOR has many dependent races.
+          (3) <strong>PCT</strong> (Probabilistic Concurrency Testing) for larger multi-shard stress
+          scenarios with deterministic seed replay.</li>
+        <li><strong>RC11 weak-memory checking (bundled in the initial build).</strong>
+          The address shadow table tracks a bounded modification-order store history per atomic address
+          along with per-thread happens-before vector clocks (<code>hb</code>) and a total
+          <code>SeqCst</code> order. <code>Relaxed</code> and <code>Acquire</code> loads branch over
+          all visible modification-order stores not strictly older than the reader's <code>hb</code>
+          view; <code>Release</code> stores and <code>Acquire</code> loads/fences synchronize vector
+          clocks; <code>SeqCst</code> ops and <code>fence(SeqCst)</code> enforce total SC ordering so
+          weakening any Dekker barrier is caught immediately.</li>
+        <li><strong>First-class failure observability &amp; shrinking.</strong>
+          Every atomic/wait/fence method carries <code>#[track_caller]</code>, recording exact
+          <code>file:line:col</code>, thread name, operation kind, ordering, old/new values,
+          preemption markers, and <code>[WEAK READ]</code> annotations when a load observes a stale
+          store. On failure, the explorer automatically minimizes the schedule (fewest preemptions),
+          prints the full annotated step-by-step trace, and prints a one-line
+          <code>CARBYNE_EXPLORE_REPLAY=...</code> command for instant deterministic reproduction (and
+          even replay under Miri).</li>
+      </ul>
+
       <h3>Scenarios</h3>
       <ol>
-        <li>The sleep and wake handshake in <code>sync/smp.rs</code>: no lost wakeup. This replaces the hand-written model in <code>smp_suite.rs</code> with the real code.</li>
-        <li>The SPSC ring: every message arrives once, in order.</li>
-        <li><code>carbyne-runtime/src/waker.rs</code>.</li>
-        <li>Shutdown racing with send.</li>
+        <li><code>SmpMesh</code> Dekker sleep/wake handshake (2 senders + 1 receiver, plus multi-message fast-path): no lost wakeup on real <code>SmpMesh</code> code; replaces and deletes the hand-written Dekker models in <code>smp_suite.rs</code>.</li>
+        <li><code>SmpMesh</code> SPSC ring &amp; backpressure (capacity-2 wrap-around, <code>send_batch_copy</code>/<code>drain_from</code>/<code>recv_batch_uninit</code>, <code>sender_waiting</code> &amp; <code>space_freed_mask</code>): every message arrives once, in order, with zero lost backpressure wakeups.</li>
+        <li><code>WakerRegistry</code> / <code>WakerPage</code>: concurrent <code>waker_wake_by_ref</code>, <code>waker_clone</code>, <code>drain_woken_batch</code> (both full-word and partial-buffer drain), and <code>unregister</code> spin-drain.</li>
+        <li><code>SmpMesh</code> shutdown racing with send, recv, and <code>prepare_sleep</code> / <code>park_on_futex</code>: zero deadlocks, clean termination.</li>
+        <li><code>IoPool</code> / <code>ForeignIoBuf</code>: cross-shard <code>return_from_foreign</code> racing with <code>reap_foreign_slow</code> and <code>return_foreign_buf</code> wakeups.</li>
+        <li><code>WaitBarrier</code>: multi-generation barrier reuse and <code>arrive_aborted</code>.</li>
+        <li><code>carbyne-runtime::thread</code>: concurrent join/drop/harvest state-machine handshakes.</li>
+        <li>Explorer self-tests: deliberate SC race and deliberate weak-memory (missing <code>SeqCst</code>/<code>Acquire</code>) negative tests proving both engines refute bugs with exact traces.</li>
       </ol>
-      <div class="note">
-        The first version treats every atomic operation as sequentially consistent.
-        That is accurate for the <code>SeqCst</code> handshake. It will not find a bug
-        caused by an ordering that is too weak, such as <code>Relaxed</code> where
-        <code>Acquire</code> was needed. Modelling weak orderings is a second phase.
-        Until then, real-thread stress tests and Miri remain the cover for that.
-      </div>
+
       <h3>Done when</h3>
       <p>
-        The four scenarios run against the real code under <code>just explore</code>,
-        each reports that it visited every schedule within its bounds, and the
-        hand-written Dekker model is deleted.
+        All scenarios run against the real production code under <code>just explore</code> (both SC
+        DPOR and RC11 weak-memory checks), any real concurrency bugs discovered are fixed with
+        regression coverage, the hand-written Dekker models in <code>smp_suite.rs</code> are deleted,
+        and <code>just explore</code> is wired into <code>just ci</code>.
       </p>
     </section>
 
