@@ -1149,6 +1149,6 @@ fn run(args: ProcessArgs) -> Result<(), i32> {
 fn main(args: ProcessArgs) -> i32 {
     match run(args) {
         Ok(()) => 0,
-        Err(code) => code,
+        Err(code) => carbyne_prop::fail_status("io_suite", code),
     }
 }

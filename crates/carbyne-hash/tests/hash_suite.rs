@@ -559,9 +559,6 @@ fn main(args: ProcessArgs) -> i32 {
             let _ = carbyne_sys::write_stdout_all(b"hash_suite ok\n");
             0
         }
-        Err(code) => {
-            let _ = carbyne_sys::write_stderr_all(b"hash_suite fail\n");
-            code
-        }
+        Err(code) => carbyne_prop::fail_status("hash_suite", code),
     }
 }

@@ -33,7 +33,7 @@ use carbyne_time::{Duration, Instant};
 
 fn check(cond: bool, code: i32) {
     if !cond {
-        carbyne_sys::exit(code);
+        carbyne_prop::fail_exit("sim_suite", code);
     }
 }
 

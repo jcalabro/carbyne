@@ -22,7 +22,7 @@ const MAX_SEEDS_BUDGET: u32 = 500;
 
 fn check(cond: bool, code: i32) {
     if !cond {
-        carbyne_sys::exit(code);
+        carbyne_prop::fail_exit("sim_nemesis_gauntlet", code);
     }
 }
 

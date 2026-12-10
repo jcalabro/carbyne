@@ -1021,7 +1021,7 @@ fn main(args: ProcessArgs) -> i32 {
         .and_then(|()| test_civil_and_ids())
         .and_then(|()| test_vdso_elf_parser_and_fuzz())
     {
-        return code;
+        return carbyne_prop::fail_status("determinism_suite", code);
     }
 
     if carbyne_sys::write_stdout_all(b"determinism_suite ok\n").is_err() {

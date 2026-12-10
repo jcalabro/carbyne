@@ -39,7 +39,7 @@ mod darwin_probes {
         let _ = carbyne_sys::write_stderr_all(b"darwin_kernel_suite FAIL: ");
         let _ = carbyne_sys::write_stderr_all(msg);
         let _ = carbyne_sys::write_stderr_all(b"\n");
-        carbyne_sys::exit(code);
+        carbyne_prop::fail_exit("darwin_kernel_suite", code);
     }
 
     fn make_temp_dir(tag: &[u8]) -> (Fd, Fd, [u8; 64], usize) {

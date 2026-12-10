@@ -2590,45 +2590,12 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     Ok(())
 }
 
-fn write_code_err(code: i32) {
-    let mut buf = [0u8; 48];
-    let prefix = b"encoding_suite fail code=";
-    buf[..prefix.len()].copy_from_slice(prefix);
-    let mut pos = prefix.len();
-    let mut v = code.unsigned_abs();
-    let mut digits = [0u8; 10];
-    let mut i = digits.len();
-
-    loop {
-        i -= 1;
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            digits[i] = b'0' + (v % 10) as u8;
-        }
-
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-
-    let slice = &digits[i..];
-    buf[pos..pos + slice.len()].copy_from_slice(slice);
-    pos += slice.len();
-    buf[pos] = b'\n';
-    pos += 1;
-    let _ = carbyne_sys::write_stderr_all(&buf[..pos]);
-}
-
 fn main(args: ProcessArgs) -> i32 {
     match run(&args) {
         Ok(()) => {
             let _ = carbyne_sys::write_stdout_all(b"encoding_suite ok\n");
             0
         }
-        Err(code) => {
-            write_code_err(code);
-            1
-        }
+        Err(code) => carbyne_prop::fail_status("encoding_suite", code),
     }
 }

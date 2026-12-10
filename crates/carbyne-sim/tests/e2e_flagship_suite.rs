@@ -29,7 +29,7 @@ fn fail(code: i32, msg: &[u8]) -> ! {
     let _ = carbyne_sys::write_stderr_all(b"e2e_flagship_suite FAIL: ");
     let _ = carbyne_sys::write_stderr_all(msg);
     let _ = carbyne_sys::write_stderr_all(b"\n");
-    carbyne_sys::exit(code);
+    carbyne_prop::fail_exit("e2e_flagship_suite", code);
 }
 
 fn make_key(idx: usize) -> KvKey {

@@ -71,7 +71,7 @@ mod linux_only {
         let _ = write_stderr_all(b"uring_torture_suite FAIL: ");
         let _ = write_stderr_all(msg);
         let _ = write_stderr_all(b"\n");
-        carbyne_sys::exit(code)
+        carbyne_prop::fail_exit("uring_torture_suite", code)
     }
 
     fn map_arena_mem(bytes: usize, args: ProcessArgs) -> MemoryMap {

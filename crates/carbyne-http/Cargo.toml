@@ -42,6 +42,7 @@ carbyne-dns = { workspace = true }
 carbyne-tls = { workspace = true }
 
 [dev-dependencies]
+carbyne-prop = { workspace = true }
 carbyne-sim = { path = "../carbyne-sim" }
 
 [[bin]]

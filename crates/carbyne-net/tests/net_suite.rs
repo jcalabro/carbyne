@@ -18,7 +18,7 @@ use carbyne_prop::PropRunner;
 
 fn check(cond: bool, code: i32) {
     if !cond {
-        carbyne_sys::exit(code);
+        carbyne_prop::fail_exit("net_suite", code);
     }
 }
 

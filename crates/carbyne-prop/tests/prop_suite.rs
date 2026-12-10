@@ -254,19 +254,19 @@ fn test_runner_and_replay(args: ProcessArgs) -> Result<(), i32> {
 
 fn main(args: ProcessArgs) -> i32 {
     if let Err(code) = test_rng_determinism_and_ranges() {
-        return code;
+        return carbyne_prop::fail_status("prop_suite", code);
     }
     if let Err(code) = test_config_parsing() {
-        return code;
+        return carbyne_prop::fail_status("prop_suite", code);
     }
     if let Err(code) = test_value_shrinking() {
-        return code;
+        return carbyne_prop::fail_status("prop_suite", code);
     }
     if let Err(code) = test_seq_shrinking() {
-        return code;
+        return carbyne_prop::fail_status("prop_suite", code);
     }
     if let Err(code) = test_runner_and_replay(args) {
-        return code;
+        return carbyne_prop::fail_status("prop_suite", code);
     }
     0
 }

@@ -139,7 +139,7 @@ pub(crate) fn fail(code: i32, msg: &[u8]) -> ! {
     let _ = write_stderr_all(b"rt_conformance_suite FAIL: ");
     let _ = write_stderr_all(msg);
     let _ = write_stderr_all(b"\n");
-    carbyne_sys::exit(code)
+    carbyne_prop::fail_exit("rt_conformance_suite", code)
 }
 
 #[cold]
@@ -157,7 +157,7 @@ fn fail_scenario(code: i32, msg: &[u8], idx: usize) -> ! {
     let _ = write_stderr_all(b"]: ");
     let _ = write_stderr_all(msg);
     let _ = write_stderr_all(b"\n");
-    carbyne_sys::exit(code)
+    carbyne_prop::fail_exit("rt_conformance_suite", code)
 }
 
 const fn fnv1a_step(mut h: u64, bytes: &[u8]) -> u64 {

@@ -52,7 +52,7 @@ mod os_reactor_tests {
         let _ = carbyne_sys::write_stderr_all(b"storage_os_suite FAIL: ");
         let _ = carbyne_sys::write_stderr_all(msg);
         let _ = carbyne_sys::write_stderr_all(b"\n");
-        carbyne_sys::exit(code);
+        carbyne_prop::fail_exit("storage_os_suite", code);
     }
 
     #[cfg(not(miri))]

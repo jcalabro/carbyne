@@ -2669,14 +2669,6 @@ fn main(args: ProcessArgs) -> i32 {
             let _ = carbyne_sys::write_stdout_all(b"collections_suite ok\n");
             0
         }
-        Err(code) => {
-            let mut raw = [const { MaybeUninit::<u8>::uninit() }; 64];
-            let mut b = ByteBuf::from_uninit_slice(&mut raw);
-            let _ = b.put_slice(b"collections_suite fail code=");
-            let _ = b.put_dec_i64(i64::from(code));
-            let _ = b.put_slice(b"\n");
-            let _ = carbyne_sys::write_stderr_all(b.as_bytes());
-            code
-        }
+        Err(code) => carbyne_prop::fail_status("collections_suite", code),
     }
 }

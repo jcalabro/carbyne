@@ -26,6 +26,7 @@ carbyne-math = { workspace = true }
 carbyne-time = { workspace = true }
 
 [dev-dependencies]
+carbyne-prop = { workspace = true }
 
 [[test]]
 name = "determinism_suite"

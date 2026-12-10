@@ -1324,31 +1324,6 @@ fn main(args: ProcessArgs) -> i32 {
             let _ = carbyne_sys::write_stdout_all(b"collections_ext_suite ok\n");
             0
         }
-        Err(code) => {
-            let mut buf = [0u8; 64];
-            let prefix = b"collections_ext_suite fail code=";
-            buf[..prefix.len()].copy_from_slice(prefix);
-            let mut pos = prefix.len();
-            let mut n = code.unsigned_abs();
-            let mut digits = [0u8; 16];
-            let mut di = digits.len();
-
-            loop {
-                di -= 1;
-                digits[di] = b'0' + (n % 10) as u8;
-                n /= 10;
-                if n == 0 {
-                    break;
-                }
-            }
-
-            let d = &digits[di..];
-            buf[pos..pos + d.len()].copy_from_slice(d);
-            pos += d.len();
-            buf[pos] = b'\n';
-            pos += 1;
-            let _ = carbyne_sys::write_stderr_all(&buf[..pos]);
-            code
-        }
+        Err(code) => carbyne_prop::fail_status("collections_ext_suite", code),
     }
 }

@@ -1447,39 +1447,39 @@ fn test_slog_json_and_console() -> Result<(), i32> {
 
 fn main(args: ProcessArgs) -> i32 {
     if let Err(code) = test_ipv4() {
-        return code;
+        return carbyne_prop::fail_status("domain_suite", code);
     }
 
     if let Err(code) = test_ipv6() {
-        return code;
+        return carbyne_prop::fail_status("domain_suite", code);
     }
 
     if let Err(code) = test_socket_addr_and_cidr_and_raw() {
-        return code;
+        return carbyne_prop::fail_status("domain_suite", code);
     }
 
     if let Err(code) = test_path_and_capabilities() {
-        return code;
+        return carbyne_prop::fail_status("domain_suite", code);
     }
 
     if let Err(code) = test_trace_sink() {
-        return code;
+        return carbyne_prop::fail_status("domain_suite", code);
     }
 
     if let Err(code) = test_slog_json_and_console() {
-        return code;
+        return carbyne_prop::fail_status("domain_suite", code);
     }
 
     if let Err(code) = test_deterministic_fuzz() {
-        return code;
+        return carbyne_prop::fail_status("domain_suite", code);
     }
 
     if let Err(code) = test_guard_page_boundaries(&args) {
-        return code;
+        return carbyne_prop::fail_status("domain_suite", code);
     }
 
     if let Err(code) = test_audit_regressions(&args) {
-        return code;
+        return carbyne_prop::fail_status("domain_suite", code);
     }
 
     let _ = carbyne_sys::write_stdout_all(b"domain_suite ok\n");

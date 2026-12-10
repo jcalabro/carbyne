@@ -43,7 +43,7 @@ mod os_reactor_tests {
     #[cfg(not(miri))]
     fn check(cond: bool, code: i32) {
         if !cond {
-            carbyne_sys::exit(code);
+            carbyne_prop::fail_exit("dns_os_suite", code);
         }
     }
 

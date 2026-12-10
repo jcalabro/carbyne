@@ -1264,6 +1264,6 @@ fn main(args: ProcessArgs) -> i32 {
             let _ = carbyne_sys::write_stdout_all(b"alloc_suite ok\n");
             0
         }
-        Err(code) => code,
+        Err(code) => carbyne_prop::fail_status("alloc_suite", code),
     }
 }

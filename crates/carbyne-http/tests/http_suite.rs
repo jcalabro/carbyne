@@ -4856,12 +4856,6 @@ fn main(args: ProcessArgs) -> i32 {
             let _ = carbyne_sys::write_stdout_all(b"http_suite ok\n");
             0
         }
-        Err(code) => {
-            let mut msg = carbyne_bytes::InlineStr::<48>::new();
-            let _ =
-                core::fmt::Write::write_fmt(&mut msg, format_args!("http_suite fail: {code}\n"));
-            let _ = carbyne_sys::write_stderr_all(msg.as_bytes());
-            code
-        }
+        Err(code) => carbyne_prop::fail_status("http_suite", code),
     }
 }

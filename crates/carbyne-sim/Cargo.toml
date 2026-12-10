@@ -59,6 +59,7 @@ carbyne-http = { workspace = true, optional = true, default-features = false }
 carbyne-storage = { workspace = true, optional = true }
 
 [dev-dependencies]
+carbyne-prop = { workspace = true }
 carbyne-math = { workspace = true }
 
 [[test]]

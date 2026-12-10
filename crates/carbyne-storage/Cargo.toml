@@ -26,6 +26,7 @@ carbyne-io = { workspace = true }
 carbyne-runtime = { workspace = true }
 
 [dev-dependencies]
+carbyne-prop = { workspace = true }
 carbyne-alloc = { workspace = true }
 carbyne-bytes = { workspace = true }
 carbyne-rand = { workspace = true }

@@ -502,11 +502,7 @@ mod os_reactor_tests {
         if let Err(code) =
             test_real_linux_uring_e2e(args).and_then(|()| test_real_linux_uring_https_e2e(args))
         {
-            let mut msg = carbyne_bytes::InlineStr::<48>::new();
-            let _ =
-                core::fmt::Write::write_fmt(&mut msg, format_args!("http_os_suite fail: {code}\n"));
-            let _ = carbyne_sys::write_stderr_all(msg.as_bytes());
-            return code;
+            return carbyne_prop::fail_status("http_os_suite", code);
         }
 
         #[cfg(miri)]

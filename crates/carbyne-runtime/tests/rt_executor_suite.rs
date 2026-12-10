@@ -2323,7 +2323,7 @@ fn run_all(args: ProcessArgs) -> Result<(), i32> {
 
 fn main(args: ProcessArgs) -> i32 {
     if let Err(code) = run_all(args) {
-        return code;
+        return carbyne_prop::fail_status("rt_executor_suite", code);
     }
 
     if carbyne_sys::write_stdout_all(b"rt_executor_suite ok\n").is_err() {
