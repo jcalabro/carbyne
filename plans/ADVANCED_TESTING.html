@@ -132,6 +132,7 @@
     }
 
     h3 { font-size: 1.08rem; margin: 1.5rem 0 0.4rem; }
+    h4 { font-size: 0.98rem; margin: 1.2rem 0 0.3rem; }
 
     p { margin: 0.5rem 0 0.9rem; }
     ul, ol { margin: 0.5rem 0 1rem; padding-left: 1.35rem; }
@@ -186,7 +187,7 @@
         <li><a href="#order">4. Order of work</a></li>
         <li><a href="#mutants">5. Step 1: mutation testing</a></li>
         <li><a href="#property">6. Step 2: property testing</a></li>
-        <li><a href="#kani">7. Step 3: Kani</a></li>
+        <li><a href="#kani">7. Step 3: Kani (tried, removed)</a></li>
         <li><a href="#explore">8. Step 4: exhaustive interleaving</a></li>
         <li><a href="#saw">9. Step 5: SAW for crypto</a></li>
         <li><a href="#tooling">10. Tooling rules</a></li>
@@ -259,7 +260,7 @@
           <tr><th>#</th><th>Step</th><th>Question it answers</th><th>New tool</th><th>How often it runs</th></tr>
           <tr><td>1</td><td>Mutation testing</td><td>Do the tests notice when the code is wrong?</td><td><code>cargo-mutants</code></td><td>On demand, per crate</td></tr>
           <tr><td>2</td><td>Property testing</td><td>Can we try many more inputs and get small failing cases?</td><td>None (our own harness)</td><td>Every <code>just test</code></td></tr>
-          <tr><td>3</td><td>Kani</td><td>Is the unsafe code correct for every input up to a small size?</td><td>Kani</td><td><code>just ci</code></td></tr>
+          <tr><td>3</td><td>Kani</td><td>Is the unsafe code correct for every input up to a small size?</td><td>Kani</td><td>Removed after trial; see step 3</td></tr>
           <tr><td>4</td><td>Exhaustive interleaving</td><td>Is the lock-free code correct under every schedule?</td><td>None (extends <code>carbyne-sim</code>)</td><td><code>just ci</code></td></tr>
           <tr><td>5</td><td>SAW</td><td>Does the crypto arithmetic match its mathematical definition?</td><td>SAW, Cryptol</td><td>On demand, before releases</td></tr>
         </table>
@@ -411,7 +412,11 @@
     </section>
 
     <section id="kani">
-      <h2>7. Step 3: Kani</h2>
+      <h2>7. Step 3: Kani (tried, removed)</h2>
+      <p>
+        <strong>Status:</strong> built, audited and removed on 2026-12-09. The proposal
+        below is kept as written. See "Result" at the end of this section for why.
+      </p>
       <h3>What it is</h3>
       <p>
         Kani is a model checker for Rust. A Kani harness looks like a test, except
@@ -482,79 +487,72 @@
       </p>
       <h3>Done when</h3>
       <p>The five targets have passing harnesses and <code>just kani</code> runs in CI.</p>
-      <h3>Result</h3>
+      <h3>Result: tried, audited, removed (2026-12-09)</h3>
       <p>
-        <strong>Done.</strong> The flake has a <code>kani</code> shell that packages the
-        Kani 0.68.0 release archive with its nightly. <code>just kani [crate]</code> runs
-        26 harnesses over the five targets in about 65 seconds on a 24-core machine
-        (about 11 CPU-minutes), and is part of <code>just ci</code> and a CI job. Harnesses
-        live in <code>src/proofs.rs</code> of each crate.
+        <strong>Kani is no longer in the repo.</strong> We built all of the plan above,
+        audited what it was buying us, and took it out again: the flake shell, the
+        <code>just kani</code> recipe, the CI job, the harnesses and the
+        <code>cfg(kani)</code> code. This section records what we found, so the
+        decision does not have to be made twice.
       </p>
-      <div class="table-wrap">
-        <table>
-          <tr><th>Target</th><th>What is proved</th><th>Bound</th></tr>
-          <tr><td><code>Pool</code></td><td>Single and batch acquire and release never share a slot or leave bounds. Also: odd slot stride, zero-sized slots, release through another pool, drop exactly once.</td><td>Capacity up to 3, two rounds.</td></tr>
-          <tr><td><code>RingBuf</code></td><td>Push, pop, each batch operation, every view and spare-space writes match a reference queue, across the <code>usize</code> counter overflow. Elements drop exactly once.</td><td>Capacity up to 4, six pushes and pops, one batch operation from any fill level.</td></tr>
-          <tr><td><code>SlotMap</code></td><td>Any 64-bit key resolves exactly when it is live, and no key is handed out twice, through single and batch insert and remove, iteration and disjoint lookup. A slot whose generation would wrap is retired by every removal path.</td><td>Capacity up to 2, four inserts and removes, one clear, one batch operation.</td></tr>
-          <tr><td><code>FixedTable</code></td><td>Insert, lookup and remove agree with an array map for any hash function.</td><td>Capacity up to 2, two keys, two operations.</td></tr>
-          <tr><td><code>IoBuf</code>, <code>IoPool</code></td><td>Append, truncate, resize and range views keep every length and offset in bounds. Single and batch acquire and release keep buffer indexes distinct, and a buffer sent to another shard comes back through a reap or a reclaim.</td><td>8-byte buffers, any length and range, three buffers.</td></tr>
-        </table>
-      </div>
-      <h3>Audit (2026-12-09)</h3>
+      <h4>What we built</h4>
       <p>
-        The first 12 harnesses found nothing, which was suspicious. We measured them by
-        applying 120 random <code>cargo-mutants</code> mutations to the five target files and
-        running that file's proofs against each. <code>just kani-mutants</code> repeats
-        this. It takes 20 to 35 minutes, so it is not in <code>just ci</code>.
+        A <code>kani</code> flake shell packaging Kani 0.68.0 with its nightly, and 26
+        harnesses over the five targets in <code>src/proofs.rs</code> of three crates.
+        The full run took about 65 seconds on a 24-core machine, which is about 11
+        CPU-minutes.
+      </p>
+      <h4>What it found</h4>
+      <p>
+        Kani found no bugs on its own. The first 12 harnesses all passed, which looked
+        suspicious, so we measured them: 120 random <code>cargo-mutants</code> mutations
+        to the five target files, each run against that file's proofs.
       </p>
       <div class="table-wrap">
         <table>
           <tr><th>Harnesses</th><th>Mutants that compiled</th><th>Caught</th></tr>
           <tr><td>First 12</td><td>69</td><td>18 (26%)</td></tr>
-          <tr><td>Current 26</td><td>90</td><td>56 (62%)</td></tr>
+          <tr><td>All 26, after strengthening</td><td>90</td><td>56 (62%)</td></tr>
         </table>
       </div>
       <p>
-        The first set was sound but narrow: it reached well under half of the unsafe blocks,
-        and two harnesses did not assert a return value they should have. The second run
-        compiled more mutants because it capped lints, as <code>just mutants</code> does.
+        The second run compiled more mutants because it capped lints, as
+        <code>just mutants</code> does. Of the 34 mutants still not caught, 16 were in
+        <code>FixedTable</code>, where <code>clear</code>, iteration, drop and rehash walk
+        all 16 buckets, past the loop bound Kani could afford.
       </p>
       <p>
-        <strong>One bug found.</strong> <code>SlotMap::remove_by_raw_with</code> put a slot back
-        on the free stack after its generation wrapped to zero. Every other removal path
-        retires it. The slot was then reissued at generation 1, so the first key ever handed
-        out for it resolved again. The runtime's task table removes through this path. Review
-        of the code the harnesses did not reach found it; a harness that ages a slot to the
-        last generation now fails without the fix.
+        <strong>One real bug came out of the audit, but not out of Kani.</strong>
+        <code>SlotMap::remove_by_raw_with</code> put a slot back on the free stack after
+        its generation wrapped to zero. Every other removal path retires such a slot.
+        The slot was then reissued at generation 1, so the first key ever handed out
+        for it resolved again. The runtime's task table removes through this path. We
+        found it by reading the code the harnesses did not reach. It is fixed, and an
+        ordinary test in <code>collections_suite</code> now ages a slot to its last
+        generation and checks all four removal paths.
       </p>
-      <p>What Kani 0.68 checks on its own, tested with deliberately wrong code:</p>
+      <h4>Why we removed it</h4>
       <ul>
-        <li><strong>Caught:</strong> misaligned reads, pointer arithmetic that leaves its allocation, <code>debug_assert!</code>, <code>invariant!</code>, panics, arithmetic overflow.</li>
-        <li><strong>Not caught:</strong> a read of uninitialized memory. <code>-Z uninit-checks</code> and <code>-Z valid-value-checks</code> both crash Kani's compiler on our code. This stays with Miri.</li>
-        <li><strong>Not caught:</strong> a write that runs from one region into another inside the same allocation. An arena is one allocation, so for <code>Pool</code> and <code>SlotMap</code> only the reference-model assertions catch this.</li>
+        <li><strong>It did not find anything.</strong> The one bug was found by code review and is guarded by a normal test. Nothing Kani reported led to a fix.</li>
+        <li><strong>Its scope was small and could not grow.</strong> Five files in three crates, at capacities of 2 to 4 and a handful of operations. Solver time roughly doubled with each extra symbolic step, so the runtime, crypto, TLS and HTTP were never in reach.</li>
+        <li><strong>Its blind spots are where our risk is.</strong> Tested with deliberately wrong code, Kani 0.68 did not report a read of uninitialized memory, and its opt-in checks for that (<code>-Z uninit-checks</code>, <code>-Z valid-value-checks</code>) crashed its compiler on our code. It did not report a write that runs from one region into another inside one allocation, and an arena is one allocation. It runs cross-thread code in sequence. Miri and the simulator cover all three better.</li>
+        <li><strong>It changed production code.</strong> This plan promised it would not. Arena bookkeeping is modelled byte by byte and was too slow to solve, so <code>Arena</code>, <code>FixedTable</code> and <code>IoPool</code> each grew a <code>cfg(kani)</code> constructor, and the panic handler in <code>carbyne-sys</code> grew a <code>not(kani)</code> gate.</li>
+        <li><strong>It had a carrying cost.</strong> A second pinned nightly, a hand-packaged release archive, unstable flags, about 11 CPU-minutes per CI run, and proofs that pass silently when they assert too little. Keeping them honest needed the mutation audit, which took 20 to 35 minutes per run.</li>
       </ul>
-      <p>Most of the 34 mutants still not caught fall into these groups:</p>
+      <p>
+        This follows the rule in "Tooling rules": a tool that is not paying its way
+        gets removed.
+      </p>
+      <h4>What we keep</h4>
       <ul>
-        <li><code>FixedTable</code> (16): the NEON and scalar group code is not compiled on x86_64, and <code>clear</code>, iteration, drop and rehash walk all 16 buckets, past the loop bound Kani can afford.</li>
-        <li>Constructors that the <code>cfg(kani)</code> constructors bypass: <code>IoPool::new_in</code>, <code>FixedTable::new_in</code>.</li>
-        <li><code>IoPool</code> returned-bits arithmetic for more than 64 buffers.</li>
-        <li>Thin wrappers and trait impls: <code>PartialEq</code>, <code>Hash</code>, <code>Display</code>, <code>size_hint</code>, <code>try_acquire_with</code>.</li>
-        <li>Mutants that do not change behaviour.</li>
+        <li>The <code>SlotMap</code> fix and its regression test.</li>
+        <li>The method. Mutating the code and seeing whether the checks notice told us more than the proofs did. <code>just mutants</code> does this for the ordinary test suites, and that is where the effort is better spent.</li>
+        <li>The lesson that a batch path next to a single-item path deserves a look: the bug was in the one removal path that did not share the others' retire check.</li>
       </ul>
-      <p>What we learned about keeping Kani fast:</p>
+      <h4>What would change our mind</h4>
       <ul>
-        <li><strong>Solver time, not compile time, is the cost.</strong> It roughly doubles with each extra symbolic step, so harnesses are short and split by operation.</li>
-        <li><strong>Reachability reports are off.</strong> <code>--no-assertion-reach-checks</code> more than halves the run time. A proof that checks nothing no longer shows up in the output, so new harnesses need the break-it-and-watch-it-fail check.</li>
-        <li><strong>Byte arenas are slow.</strong> Bookkeeping carved from an <code>Arena</code> is modelled byte by byte. <code>FixedTable</code> and <code>IoPool</code> have a <code>cfg(kani)</code> constructor over typed local storage for this reason.</li>
-        <li><strong>One loop bound per harness.</strong> Kani's SIMD model needs a bound of 3, and every other loop pays for it.</li>
-      </ul>
-      <p>Not covered:</p>
-      <ul>
-        <li><code>FixedTable::rehash_in_place</code>. It needs 14 used buckets, far past what Kani can solve. The harnesses stub it with a panic, which proves it is not reached.</li>
-        <li><code>FixedTable</code> on the scalar and NEON group paths. Kani runs the SSE2 one.</li>
-        <li>The copy and fill routines in <code>carbyne-sys</code> behind <code>IoBuf</code>. They are assembly, so the harnesses stub them.</li>
-        <li><code>IoPool</code> foreign returns from another thread. Kani runs them in sequence.</li>
-        <li>The Kani package for aarch64 Linux and macOS is pinned but has only been run on x86_64 Linux.</li>
+        <li>Kani gaining working uninitialized-memory checks on <code>no_std</code> code like ours.</li>
+        <li>A solver fast enough to reach realistic capacities, around 16 or more, without special constructors in production code.</li>
       </ul>
     </section>
 
@@ -689,9 +687,7 @@
         the condition for deleting it. The SAW and <code>mir-json</code> pins in
         <code>flake.nix</code> carry a comment that says: when you bump this pin,
         re-check workarounds 1, 2 and 4 in that script and delete the ones that no
-        longer apply. The same rule covers Kani: the <code>not(kani)</code> gate on the
-        panic handler and the <code>--ignore-global-asm</code> flag each get a comment
-        saying why they exist.
+        longer apply. Kani followed the same rule while it was in the repo.
       </p>
       <p>
         <strong>Field multiply did not prove in one step.</strong> A direct "result
@@ -718,7 +714,7 @@
       <h2>10. Tooling rules</h2>
       <ul>
         <li>Every tool is installed by the Nix flake and pinned. Nothing comes from the host.</li>
-        <li>A tool that brings its own compiler gets its own dev shell (<code>kani</code>, <code>saw</code>), as <code>miri</code> and <code>crypto</code> do today.</li>
+        <li>A tool that brings its own compiler gets its own dev shell (<code>saw</code>), as <code>miri</code> and <code>crypto</code> do today.</li>
         <li>Every technique has one <code>just</code> recipe that runs it the same way each time.</li>
         <li>No tool adds a dependency to a shipped crate. Harnesses live behind <code>cfg</code> flags or in test code.</li>
         <li>A tool that is not paying its way gets removed: flake entry, recipe, harnesses, and the AGENTS.md line.</li>
@@ -728,7 +724,6 @@
           <tr><th>Recipe</th><th>Shell</th><th>In <code>just ci</code>?</th></tr>
           <tr><td><code>just mutants &lt;crate&gt;</code></td><td><code>default</code></td><td>No</td></tr>
           <tr><td><code>just soak</code></td><td><code>default</code></td><td>No</td></tr>
-          <tr><td><code>just kani [crate]</code></td><td><code>kani</code></td><td>Yes</td></tr>
           <tr><td><code>just explore</code></td><td><code>default</code></td><td>Yes</td></tr>
           <tr><td><code>just verify-saw</code></td><td><code>saw</code></td><td>No</td></tr>
         </table>
@@ -751,7 +746,6 @@
 - Other kernels and ABIs: `just test-qemu`, `just verify-elf`, `just verify-macho`.
 - Mutation testing: `just mutants &lt;crate&gt;` (slow; run after large changes).
 - Property tests: shared harness, replay from the printed seed; `just soak`.
-- Kani: `just kani [crate]` (all inputs up to a small bound, unsafe code).
 - Schedule exploration: `just explore` (every interleaving of the lock-free code).
 - SAW: `just verify-saw` (crypto field arithmetic against Cryptol specs).
 
@@ -765,7 +759,7 @@ See plans/ADVANCED_TESTING.html for what each one is for.</code></pre>
           <tr><th>Tool</th><th>Why not</th></tr>
           <tr><td>Anneal</td><td>Two weeks old and alpha. It refuses most of what our unsafe code does: mixed references and raw pointers, calls to <code>unsafe fn</code>, inline assembly, multi-crate builds, and any target other than x86-64 Linux. Worth another look once those land.</td></tr>
           <tr><td>Verus</td><td>Proofs with no size limit, but the code must be written in its macro dialect against its own library. That conflicts with minimal macros and no external libraries.</td></tr>
-          <tr><td>VeriFast</td><td>Handles unsafe Rust, but needs heavy annotation. Reconsider for one or two core data structures if Kani's bounds prove too weak.</td></tr>
+          <tr><td>VeriFast</td><td>Handles unsafe Rust, but needs heavy annotation. Kani's bounds did prove too weak (see step 3), so this is the next thing to look at for one or two core data structures, if we want proofs there at all.</td></tr>
           <tr><td>Creusot, Aeneas, Prusti</td><td>Aimed at safe Rust. Our risk is in the unsafe code.</td></tr>
           <tr><td>Loom, Shuttle</td><td>See step 4.</td></tr>
         </table>
@@ -775,11 +769,11 @@ See plans/ADVANCED_TESTING.html for what each one is for.</code></pre>
     <section id="open">
       <h2>13. Open questions</h2>
       <ul>
-        <li><s>Does Kani build our <code>no_std</code>, <code>no_main</code> crates?</s> Yes, with two accommodations. See step 3.</li>
+        <li><s>Does Kani build our <code>no_std</code>, <code>no_main</code> crates?</s> Yes, with two accommodations, but we removed it. See step 3.</li>
         <li><s>Does SAW's Rust front end accept our code?</s> Yes, with workarounds. See step 5.</li>
         <li>How do we split the field multiply proof so it finishes? See step 5.</li>
         <li>Where does the property harness live? It needs to be usable from every crate's tests without creating a dependency problem for the lowest crates.</li>
-        <li>Neither Kani nor the full SAW tool set is in our pinned nixpkgs. Both need custom flake packaging with pinned archives and nightlies.</li>
+        <li>The full SAW tool set is not in our pinned nixpkgs. It needs custom flake packaging with pinned archives and nightlies.</li>
         <li>How far do we take weak memory orderings in the explorer? Decide after the first version has run on the real code.</li>
         <li>The raw syscall assembly is covered by none of these. It stays with <code>just test-qemu</code> and the ABI checks.</li>
       </ul>
