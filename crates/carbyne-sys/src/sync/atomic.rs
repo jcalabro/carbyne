@@ -1,328 +1,294 @@
-//! `#[repr(transparent)]` atomic wrappers over `core::sync::atomic`.
+//! `#[repr(transparent)]` wrappers over `core::sync::atomic`.
 //!
-//! In default builds every method is an `#[inline]` pass-through with zero overhead.
-//! When `feature = "explore"` is enabled, operations remain layout-identical (preserving `128 B`
-//! cache-line `const` assertions) while routing through [`crate::sync::explore::ExploreHooks`]
-//! whenever a concurrency explorer is active.
+//! Without `feature = "explore"` every method is an inlined pass-through. With it, layouts are
+//! unchanged and each operation is routed to the handler installed by
+//! [`crate::sync::explore::with_handler`], if any.
 
 use core::fmt;
 #[cfg(feature = "explore")]
 use core::panic::Location;
-#[cfg(feature = "explore")]
-use core::ptr;
 use core::sync::atomic as core_atomic;
 
 pub use core::sync::atomic::Ordering;
 
 #[cfg(feature = "explore")]
-use super::explore::{AtomicOpKind, active_hooks};
+use super::explore::{self, Op};
 
-/// Executes an atomic memory fence.
+/// Atomic memory fence.
 #[inline]
-#[track_caller]
+#[cfg_attr(feature = "explore", track_caller)]
 pub fn fence(order: Ordering) {
     #[cfg(feature = "explore")]
-    if let Some(h) = active_hooks() {
-        let loc = Location::caller();
-        (h.on_fence)(h.ctx, order, loc);
-        core_atomic::fence(Ordering::SeqCst);
+    if let Some(h) = explore::active() {
+        h.fence(order, Location::caller());
         return;
     }
 
     core_atomic::fence(order);
 }
 
-/// Signals a spin-wait loop iteration; yields to the explorer when active so spin-drains cannot
-/// livelock under single-active-thread scheduling.
+/// Spin-wait hint. Under exploration it tells the explorer the caller is waiting for another
+/// thread: the caller does not run again until every other runnable thread has made a step.
 #[inline]
-#[track_caller]
+#[cfg_attr(feature = "explore", track_caller)]
 pub fn spin_loop() {
     #[cfg(feature = "explore")]
-    if let Some(h) = active_hooks() {
-        let loc = Location::caller();
-        (h.on_spin)(h.ctx, loc);
+    if let Some(h) = explore::active() {
+        h.spin(Location::caller());
         return;
     }
 
     core::hint::spin_loop();
 }
 
-/// Transparent wrapper around [`core::sync::atomic::AtomicBool`].
-#[repr(transparent)]
-pub struct AtomicBool(core_atomic::AtomicBool);
+/// Hooked forms of each operation. The handler lets one thread run at a time, so the real
+/// update is a plain read followed by a plain write.
+#[cfg(feature = "explore")]
+mod hooked {
+    use core::panic::Location;
+    use core::ptr;
+    use core::sync::atomic::{self as core_atomic, Ordering};
 
-impl fmt::Debug for AtomicBool {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.0, f)
-    }
-}
+    use crate::sync::explore::{Access, ExploreHandler, Op, Word};
 
-impl AtomicBool {
-    #[must_use]
-    #[inline]
-    pub const fn new(v: bool) -> Self {
-        Self(core_atomic::AtomicBool::new(v))
-    }
+    pub(super) trait Cell {
+        type Value: Copy + PartialEq;
 
-    #[must_use]
-    #[inline]
-    pub const fn as_raw(&self) -> &core_atomic::AtomicBool {
-        &self.0
+        fn addr(&self) -> usize;
+        fn get(&self) -> Self::Value;
+        fn set(&self, value: Self::Value);
+        fn word(value: Self::Value) -> Word;
+        fn value(word: Word) -> Self::Value;
     }
 
-    #[inline]
-    #[track_caller]
-    pub fn load(&self, order: Ordering) -> bool {
-        #[cfg(feature = "explore")]
-        if let Some(h) = active_hooks() {
-            let loc = Location::caller();
-            let addr = ptr::from_ref(&self.0).addr();
-            (h.before_op)(h.ctx, addr, AtomicOpKind::Load, order, loc);
-            let actual = self.0.load(Ordering::SeqCst);
-            let ov = (h.after_load)(h.ctx, addr, order, u64::from(actual), ptr::null_mut(), loc);
-            return ov.val.map_or(actual, |v| v != 0);
+    macro_rules! impl_int_cell {
+        ($atomic:ty, $prim:ty, $via:ty) => {
+            impl Cell for $atomic {
+                type Value = $prim;
+
+                fn addr(&self) -> usize {
+                    ptr::from_ref(self).addr()
+                }
+
+                fn get(&self) -> $prim {
+                    self.load(Ordering::SeqCst)
+                }
+
+                fn set(&self, value: $prim) {
+                    self.store(value, Ordering::SeqCst);
+                }
+
+                #[allow(trivial_numeric_casts, clippy::cast_sign_loss, clippy::cast_lossless)]
+                fn word(value: $prim) -> Word {
+                    Word {
+                        bits: (value as $via) as u64,
+                        ptr: ptr::null_mut(),
+                    }
+                }
+
+                #[allow(
+                    trivial_numeric_casts,
+                    clippy::cast_possible_truncation,
+                    clippy::cast_possible_wrap,
+                    clippy::cast_lossless
+                )]
+                fn value(word: Word) -> $prim {
+                    (word.bits as $via) as $prim
+                }
+            }
+        };
+    }
+
+    impl_int_cell!(core_atomic::AtomicI32, i32, u32);
+    impl_int_cell!(core_atomic::AtomicU32, u32, u32);
+    impl_int_cell!(core_atomic::AtomicU64, u64, u64);
+    impl_int_cell!(core_atomic::AtomicUsize, usize, usize);
+
+    impl Cell for core_atomic::AtomicBool {
+        type Value = bool;
+
+        fn addr(&self) -> usize {
+            ptr::from_ref(self).addr()
         }
 
-        self.0.load(order)
-    }
-
-    #[inline]
-    #[track_caller]
-    pub fn store(&self, val: bool, order: Ordering) {
-        #[cfg(feature = "explore")]
-        if let Some(h) = active_hooks() {
-            let loc = Location::caller();
-            let addr = ptr::from_ref(&self.0).addr();
-            (h.before_op)(h.ctx, addr, AtomicOpKind::Store, order, loc);
-            let old = self.0.swap(val, Ordering::SeqCst);
-            (h.after_write)(
-                h.ctx,
-                addr,
-                AtomicOpKind::Store,
-                order,
-                Ordering::Relaxed,
-                u64::from(old),
-                u64::from(val),
-                ptr::null_mut(),
-                true,
-                loc,
-            );
-            return;
+        fn get(&self) -> bool {
+            self.load(Ordering::SeqCst)
         }
 
-        self.0.store(val, order);
-    }
-
-    #[inline]
-    #[track_caller]
-    pub fn swap(&self, val: bool, order: Ordering) -> bool {
-        #[cfg(feature = "explore")]
-        if let Some(h) = active_hooks() {
-            let loc = Location::caller();
-            let addr = ptr::from_ref(&self.0).addr();
-            (h.before_op)(h.ctx, addr, AtomicOpKind::Swap, order, loc);
-            let old = self.0.swap(val, Ordering::SeqCst);
-            (h.after_write)(
-                h.ctx,
-                addr,
-                AtomicOpKind::Swap,
-                order,
-                Ordering::Relaxed,
-                u64::from(old),
-                u64::from(val),
-                ptr::null_mut(),
-                true,
-                loc,
-            );
-            return old;
+        fn set(&self, value: bool) {
+            self.store(value, Ordering::SeqCst);
         }
 
-        self.0.swap(val, order)
+        fn word(value: bool) -> Word {
+            Word {
+                bits: u64::from(value),
+                ptr: ptr::null_mut(),
+            }
+        }
+
+        fn value(word: Word) -> bool {
+            word.bits != 0
+        }
     }
 
-    #[inline]
-    #[track_caller]
-    pub fn compare_exchange(
-        &self,
-        current: bool,
-        new: bool,
+    impl<T> Cell for core_atomic::AtomicPtr<T> {
+        type Value = *mut T;
+
+        fn addr(&self) -> usize {
+            ptr::from_ref(self).addr()
+        }
+
+        fn get(&self) -> *mut T {
+            self.load(Ordering::SeqCst)
+        }
+
+        fn set(&self, value: *mut T) {
+            self.store(value, Ordering::SeqCst);
+        }
+
+        fn word(value: *mut T) -> Word {
+            Word {
+                bits: value.addr() as u64,
+                ptr: value.cast(),
+            }
+        }
+
+        fn value(word: Word) -> *mut T {
+            word.ptr.cast()
+        }
+    }
+
+    pub(super) fn load<C: Cell>(
+        h: &dyn ExploreHandler,
+        cell: &C,
+        order: Ordering,
+        loc: &'static Location<'static>,
+    ) -> C::Value {
+        h.begin(Access {
+            addr: cell.addr(),
+            op: Op::Load,
+            order,
+            failure: order,
+            loc,
+        });
+        C::value(h.load(C::word(cell.get())))
+    }
+
+    /// Replaces the value with `f(old)` and returns `old`.
+    pub(super) fn update<C: Cell>(
+        h: &dyn ExploreHandler,
+        cell: &C,
+        op: Op,
+        order: Ordering,
+        loc: &'static Location<'static>,
+        f: impl FnOnce(C::Value) -> C::Value,
+    ) -> C::Value {
+        h.begin(Access {
+            addr: cell.addr(),
+            op,
+            order,
+            failure: order,
+            loc,
+        });
+        let old = cell.get();
+        let new = f(old);
+        cell.set(new);
+        h.store(C::word(old), C::word(new));
+        old
+    }
+
+    pub(super) fn compare_exchange<C: Cell>(
+        h: &dyn ExploreHandler,
+        cell: &C,
+        current: C::Value,
+        new: C::Value,
         success: Ordering,
         failure: Ordering,
-    ) -> Result<bool, bool> {
-        #[cfg(feature = "explore")]
-        if let Some(h) = active_hooks() {
-            let loc = Location::caller();
-            let addr = ptr::from_ref(&self.0).addr();
-            (h.before_op)(h.ctx, addr, AtomicOpKind::CompareExchange, success, loc);
-            let res = self
-                .0
-                .compare_exchange(current, new, Ordering::SeqCst, Ordering::SeqCst);
-            let (old, ok) = match res {
-                Ok(v) => (v, true),
-                Err(v) => (v, false),
-            };
-            (h.after_write)(
-                h.ctx,
-                addr,
-                AtomicOpKind::CompareExchange,
-                success,
-                failure,
-                u64::from(old),
-                u64::from(if ok { new } else { old }),
-                ptr::null_mut(),
-                ok,
-                loc,
-            );
-            return res;
+        loc: &'static Location<'static>,
+    ) -> Result<C::Value, C::Value> {
+        h.begin(Access {
+            addr: cell.addr(),
+            op: Op::CompareExchange,
+            order: success,
+            failure,
+            loc,
+        });
+        let old = cell.get();
+        if old == current {
+            cell.set(new);
+            h.store(C::word(old), C::word(new));
+            Ok(old)
+        } else {
+            Err(C::value(h.load(C::word(old))))
         }
-
-        self.0.compare_exchange(current, new, success, failure)
     }
 }
 
-#[cfg(feature = "explore")]
-#[inline]
-#[allow(clippy::cast_sign_loss)]
-fn i32_to_u64(v: i32) -> u64 {
-    u64::from(v as u32)
-}
-
-#[cfg(feature = "explore")]
-#[inline]
-#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-const fn u64_to_i32(v: u64) -> i32 {
-    (v as u32) as i32
-}
-
-#[cfg(feature = "explore")]
-#[inline]
-fn u32_to_u64(v: u32) -> u64 {
-    u64::from(v)
-}
-
-#[cfg(feature = "explore")]
-#[inline]
-#[allow(clippy::cast_possible_truncation)]
-const fn u64_to_u32(v: u64) -> u32 {
-    v as u32
-}
-
-#[cfg(feature = "explore")]
-#[inline]
-const fn u64_id(v: u64) -> u64 {
-    v
-}
-
-#[cfg(feature = "explore")]
-#[inline]
-const fn usize_to_u64(v: usize) -> u64 {
-    v as u64
-}
-
-#[cfg(feature = "explore")]
-#[inline]
-#[allow(clippy::cast_possible_truncation)]
-const fn u64_to_usize(v: u64) -> usize {
-    v as usize
-}
-
-macro_rules! impl_int_atomic {
-    ($name:ident, $core_ty:ty, $prim:ty, $to_u64:ident, $from_u64:ident) => {
+/// Defines one wrapper type with the operations every atomic supports.
+macro_rules! atomic_wrapper {
+    ($(#[$doc:meta])* $name:ident $(<$t:ident>)?, $core:ty, $prim:ty) => {
+        $(#[$doc])*
         #[repr(transparent)]
-        pub struct $name($core_ty);
+        pub struct $name $(<$t>)? ($core);
 
-        impl fmt::Debug for $name {
+        impl $(<$t>)? fmt::Debug for $name $(<$t>)? {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 fmt::Debug::fmt(&self.0, f)
             }
         }
 
-        impl $name {
+        impl $(<$t>)? $name $(<$t>)? {
             #[must_use]
             #[inline]
-            pub const fn new(v: $prim) -> Self {
-                Self(<$core_ty>::new(v))
+            pub const fn new(value: $prim) -> Self {
+                Self(<$core>::new(value))
             }
 
+            /// The underlying atomic. Operations on it bypass the explorer.
             #[must_use]
             #[inline]
-            pub const fn as_raw(&self) -> &$core_ty {
+            pub const fn as_raw(&self) -> &$core {
                 &self.0
             }
 
             #[inline]
-            #[track_caller]
+            #[cfg_attr(feature = "explore", track_caller)]
             pub fn load(&self, order: Ordering) -> $prim {
                 #[cfg(feature = "explore")]
-                if let Some(h) = active_hooks() {
-                    let loc = Location::caller();
-                    let addr = ptr::from_ref(&self.0).addr();
-                    (h.before_op)(h.ctx, addr, AtomicOpKind::Load, order, loc);
-                    let actual = self.0.load(Ordering::SeqCst);
-                    let ov =
-                        (h.after_load)(h.ctx, addr, order, $to_u64(actual), ptr::null_mut(), loc);
-                    return ov.val.map_or(actual, $from_u64);
+                if let Some(h) = explore::active() {
+                    return hooked::load(&*h, &self.0, order, Location::caller());
                 }
 
                 self.0.load(order)
             }
 
             #[inline]
-            #[track_caller]
-            pub fn store(&self, val: $prim, order: Ordering) {
+            #[cfg_attr(feature = "explore", track_caller)]
+            pub fn store(&self, value: $prim, order: Ordering) {
                 #[cfg(feature = "explore")]
-                if let Some(h) = active_hooks() {
+                if let Some(h) = explore::active() {
                     let loc = Location::caller();
-                    let addr = ptr::from_ref(&self.0).addr();
-                    (h.before_op)(h.ctx, addr, AtomicOpKind::Store, order, loc);
-                    let old = self.0.swap(val, Ordering::SeqCst);
-                    (h.after_write)(
-                        h.ctx,
-                        addr,
-                        AtomicOpKind::Store,
-                        order,
-                        Ordering::Relaxed,
-                        $to_u64(old),
-                        $to_u64(val),
-                        ptr::null_mut(),
-                        true,
-                        loc,
-                    );
+                    let _ = hooked::update(&*h, &self.0, Op::Store, order, loc, |_| value);
                     return;
                 }
 
-                self.0.store(val, order);
+                self.0.store(value, order);
             }
 
             #[inline]
-            #[track_caller]
-            pub fn swap(&self, val: $prim, order: Ordering) -> $prim {
+            #[cfg_attr(feature = "explore", track_caller)]
+            pub fn swap(&self, value: $prim, order: Ordering) -> $prim {
                 #[cfg(feature = "explore")]
-                if let Some(h) = active_hooks() {
+                if let Some(h) = explore::active() {
                     let loc = Location::caller();
-                    let addr = ptr::from_ref(&self.0).addr();
-                    (h.before_op)(h.ctx, addr, AtomicOpKind::Swap, order, loc);
-                    let old = self.0.swap(val, Ordering::SeqCst);
-                    (h.after_write)(
-                        h.ctx,
-                        addr,
-                        AtomicOpKind::Swap,
-                        order,
-                        Ordering::Relaxed,
-                        $to_u64(old),
-                        $to_u64(val),
-                        ptr::null_mut(),
-                        true,
-                        loc,
-                    );
-                    return old;
+                    return hooked::update(&*h, &self.0, Op::Swap, order, loc, |_| value);
                 }
 
-                self.0.swap(val, order)
+                self.0.swap(value, order)
             }
 
             #[inline]
-            #[track_caller]
+            #[cfg_attr(feature = "explore", track_caller)]
             pub fn compare_exchange(
                 &self,
                 current: $prim,
@@ -331,37 +297,19 @@ macro_rules! impl_int_atomic {
                 failure: Ordering,
             ) -> Result<$prim, $prim> {
                 #[cfg(feature = "explore")]
-                if let Some(h) = active_hooks() {
+                if let Some(h) = explore::active() {
                     let loc = Location::caller();
-                    let addr = ptr::from_ref(&self.0).addr();
-                    (h.before_op)(h.ctx, addr, AtomicOpKind::CompareExchange, success, loc);
-                    let res =
-                        self.0
-                            .compare_exchange(current, new, Ordering::SeqCst, Ordering::SeqCst);
-                    let (old, ok) = match res {
-                        Ok(v) => (v, true),
-                        Err(v) => (v, false),
-                    };
-                    (h.after_write)(
-                        h.ctx,
-                        addr,
-                        AtomicOpKind::CompareExchange,
-                        success,
-                        failure,
-                        $to_u64(old),
-                        $to_u64(if ok { new } else { old }),
-                        ptr::null_mut(),
-                        ok,
-                        loc,
+                    return hooked::compare_exchange(
+                        &*h, &self.0, current, new, success, failure, loc,
                     );
-                    return res;
                 }
 
                 self.0.compare_exchange(current, new, success, failure)
             }
 
+            /// Under exploration this never fails spuriously.
             #[inline]
-            #[track_caller]
+            #[cfg_attr(feature = "explore", track_caller)]
             pub fn compare_exchange_weak(
                 &self,
                 current: $prim,
@@ -370,354 +318,84 @@ macro_rules! impl_int_atomic {
                 failure: Ordering,
             ) -> Result<$prim, $prim> {
                 #[cfg(feature = "explore")]
-                if let Some(h) = active_hooks() {
+                if let Some(h) = explore::active() {
                     let loc = Location::caller();
-                    let addr = ptr::from_ref(&self.0).addr();
-                    (h.before_op)(h.ctx, addr, AtomicOpKind::CompareExchange, success, loc);
-                    let res =
-                        self.0
-                            .compare_exchange(current, new, Ordering::SeqCst, Ordering::SeqCst);
-                    let (old, ok) = match res {
-                        Ok(v) => (v, true),
-                        Err(v) => (v, false),
-                    };
-                    (h.after_write)(
-                        h.ctx,
-                        addr,
-                        AtomicOpKind::CompareExchange,
-                        success,
-                        failure,
-                        $to_u64(old),
-                        $to_u64(if ok { new } else { old }),
-                        ptr::null_mut(),
-                        ok,
-                        loc,
+                    return hooked::compare_exchange(
+                        &*h, &self.0, current, new, success, failure, loc,
                     );
-                    return res;
                 }
 
                 self.0.compare_exchange_weak(current, new, success, failure)
-            }
-
-            #[inline]
-            #[track_caller]
-            pub fn fetch_add(&self, val: $prim, order: Ordering) -> $prim {
-                #[cfg(feature = "explore")]
-                if let Some(h) = active_hooks() {
-                    let loc = Location::caller();
-                    let addr = ptr::from_ref(&self.0).addr();
-                    (h.before_op)(h.ctx, addr, AtomicOpKind::FetchAdd, order, loc);
-                    let old = self.0.fetch_add(val, Ordering::SeqCst);
-                    let new = old.wrapping_add(val);
-                    (h.after_write)(
-                        h.ctx,
-                        addr,
-                        AtomicOpKind::FetchAdd,
-                        order,
-                        Ordering::Relaxed,
-                        $to_u64(old),
-                        $to_u64(new),
-                        ptr::null_mut(),
-                        true,
-                        loc,
-                    );
-                    return old;
-                }
-
-                self.0.fetch_add(val, order)
-            }
-
-            #[inline]
-            #[track_caller]
-            pub fn fetch_sub(&self, val: $prim, order: Ordering) -> $prim {
-                #[cfg(feature = "explore")]
-                if let Some(h) = active_hooks() {
-                    let loc = Location::caller();
-                    let addr = ptr::from_ref(&self.0).addr();
-                    (h.before_op)(h.ctx, addr, AtomicOpKind::FetchSub, order, loc);
-                    let old = self.0.fetch_sub(val, Ordering::SeqCst);
-                    let new = old.wrapping_sub(val);
-                    (h.after_write)(
-                        h.ctx,
-                        addr,
-                        AtomicOpKind::FetchSub,
-                        order,
-                        Ordering::Relaxed,
-                        $to_u64(old),
-                        $to_u64(new),
-                        ptr::null_mut(),
-                        true,
-                        loc,
-                    );
-                    return old;
-                }
-
-                self.0.fetch_sub(val, order)
-            }
-
-            #[inline]
-            #[track_caller]
-            pub fn fetch_and(&self, val: $prim, order: Ordering) -> $prim {
-                #[cfg(feature = "explore")]
-                if let Some(h) = active_hooks() {
-                    let loc = Location::caller();
-                    let addr = ptr::from_ref(&self.0).addr();
-                    (h.before_op)(h.ctx, addr, AtomicOpKind::FetchAnd, order, loc);
-                    let old = self.0.fetch_and(val, Ordering::SeqCst);
-                    let new = old & val;
-                    (h.after_write)(
-                        h.ctx,
-                        addr,
-                        AtomicOpKind::FetchAnd,
-                        order,
-                        Ordering::Relaxed,
-                        $to_u64(old),
-                        $to_u64(new),
-                        ptr::null_mut(),
-                        true,
-                        loc,
-                    );
-                    return old;
-                }
-
-                self.0.fetch_and(val, order)
-            }
-
-            #[inline]
-            #[track_caller]
-            pub fn fetch_or(&self, val: $prim, order: Ordering) -> $prim {
-                #[cfg(feature = "explore")]
-                if let Some(h) = active_hooks() {
-                    let loc = Location::caller();
-                    let addr = ptr::from_ref(&self.0).addr();
-                    (h.before_op)(h.ctx, addr, AtomicOpKind::FetchOr, order, loc);
-                    let old = self.0.fetch_or(val, Ordering::SeqCst);
-                    let new = old | val;
-                    (h.after_write)(
-                        h.ctx,
-                        addr,
-                        AtomicOpKind::FetchOr,
-                        order,
-                        Ordering::Relaxed,
-                        $to_u64(old),
-                        $to_u64(new),
-                        ptr::null_mut(),
-                        true,
-                        loc,
-                    );
-                    return old;
-                }
-
-                self.0.fetch_or(val, order)
             }
         }
     };
 }
 
-impl_int_atomic!(
+/// Adds one `fetch_*` method to an integer wrapper.
+macro_rules! atomic_fetch {
+    ($name:ident, $prim:ty, $method:ident, $op:ident, $apply:expr) => {
+        impl $name {
+            #[inline]
+            #[cfg_attr(feature = "explore", track_caller)]
+            pub fn $method(&self, value: $prim, order: Ordering) -> $prim {
+                #[cfg(feature = "explore")]
+                if let Some(h) = explore::active() {
+                    let loc = Location::caller();
+                    let apply: fn($prim, $prim) -> $prim = $apply;
+                    return hooked::update(&*h, &self.0, Op::$op, order, loc, |old| {
+                        apply(old, value)
+                    });
+                }
+
+                self.0.$method(value, order)
+            }
+        }
+    };
+}
+
+macro_rules! atomic_int {
+    ($(#[$doc:meta])* $name:ident, $core:ty, $prim:ty) => {
+        atomic_wrapper!($(#[$doc])* $name, $core, $prim);
+        atomic_fetch!($name, $prim, fetch_add, FetchAdd, <$prim>::wrapping_add);
+        atomic_fetch!($name, $prim, fetch_sub, FetchSub, <$prim>::wrapping_sub);
+        atomic_fetch!($name, $prim, fetch_and, FetchAnd, |a, b| a & b);
+        atomic_fetch!($name, $prim, fetch_or, FetchOr, |a, b| a | b);
+    };
+}
+
+atomic_wrapper!(
+    /// Wrapper around [`core::sync::atomic::AtomicBool`].
+    AtomicBool,
+    core_atomic::AtomicBool,
+    bool
+);
+atomic_wrapper!(
+    /// Wrapper around [`core::sync::atomic::AtomicPtr`].
+    AtomicPtr<T>,
+    core_atomic::AtomicPtr<T>,
+    *mut T
+);
+atomic_int!(
+    /// Wrapper around [`core::sync::atomic::AtomicI32`].
     AtomicI32,
     core_atomic::AtomicI32,
-    i32,
-    i32_to_u64,
-    u64_to_i32
+    i32
 );
-impl_int_atomic!(
+atomic_int!(
+    /// Wrapper around [`core::sync::atomic::AtomicU32`].
     AtomicU32,
     core_atomic::AtomicU32,
-    u32,
-    u32_to_u64,
-    u64_to_u32
+    u32
 );
-impl_int_atomic!(AtomicU64, core_atomic::AtomicU64, u64, u64_id, u64_id);
-impl_int_atomic!(
+atomic_int!(
+    /// Wrapper around [`core::sync::atomic::AtomicU64`].
+    AtomicU64,
+    core_atomic::AtomicU64,
+    u64
+);
+atomic_int!(
+    /// Wrapper around [`core::sync::atomic::AtomicUsize`].
     AtomicUsize,
     core_atomic::AtomicUsize,
-    usize,
-    usize_to_u64,
-    u64_to_usize
+    usize
 );
-
-/// Transparent wrapper around [`core::sync::atomic::AtomicPtr`], preserving strict provenance.
-#[repr(transparent)]
-pub struct AtomicPtr<T>(core_atomic::AtomicPtr<T>);
-
-impl<T> fmt::Debug for AtomicPtr<T> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.0, f)
-    }
-}
-
-impl<T> AtomicPtr<T> {
-    #[must_use]
-    #[inline]
-    pub const fn new(p: *mut T) -> Self {
-        Self(core_atomic::AtomicPtr::new(p))
-    }
-
-    #[must_use]
-    #[inline]
-    pub const fn as_raw(&self) -> &core_atomic::AtomicPtr<T> {
-        &self.0
-    }
-
-    #[inline]
-    #[track_caller]
-    pub fn load(&self, order: Ordering) -> *mut T {
-        #[cfg(feature = "explore")]
-        if let Some(h) = active_hooks() {
-            let loc = Location::caller();
-            let addr = ptr::from_ref(&self.0).addr();
-            (h.before_op)(h.ctx, addr, AtomicOpKind::Load, order, loc);
-            let actual = self.0.load(Ordering::SeqCst);
-            let ov = (h.after_load)(
-                h.ctx,
-                addr,
-                order,
-                actual.addr() as u64,
-                actual.cast::<()>(),
-                loc,
-            );
-            return if ov.val.is_some() {
-                ov.ptr.cast::<T>()
-            } else {
-                actual
-            };
-        }
-
-        self.0.load(order)
-    }
-
-    #[inline]
-    #[track_caller]
-    pub fn store(&self, val: *mut T, order: Ordering) {
-        #[cfg(feature = "explore")]
-        if let Some(h) = active_hooks() {
-            let loc = Location::caller();
-            let addr = ptr::from_ref(&self.0).addr();
-            (h.before_op)(h.ctx, addr, AtomicOpKind::Store, order, loc);
-            let old = self.0.swap(val, Ordering::SeqCst);
-            (h.after_write)(
-                h.ctx,
-                addr,
-                AtomicOpKind::Store,
-                order,
-                Ordering::Relaxed,
-                old.addr() as u64,
-                val.addr() as u64,
-                val.cast::<()>(),
-                true,
-                loc,
-            );
-            return;
-        }
-
-        self.0.store(val, order);
-    }
-
-    #[inline]
-    #[track_caller]
-    pub fn swap(&self, val: *mut T, order: Ordering) -> *mut T {
-        #[cfg(feature = "explore")]
-        if let Some(h) = active_hooks() {
-            let loc = Location::caller();
-            let addr = ptr::from_ref(&self.0).addr();
-            (h.before_op)(h.ctx, addr, AtomicOpKind::Swap, order, loc);
-            let old = self.0.swap(val, Ordering::SeqCst);
-            (h.after_write)(
-                h.ctx,
-                addr,
-                AtomicOpKind::Swap,
-                order,
-                Ordering::Relaxed,
-                old.addr() as u64,
-                val.addr() as u64,
-                val.cast::<()>(),
-                true,
-                loc,
-            );
-            return old;
-        }
-
-        self.0.swap(val, order)
-    }
-
-    #[inline]
-    #[track_caller]
-    pub fn compare_exchange(
-        &self,
-        current: *mut T,
-        new: *mut T,
-        success: Ordering,
-        failure: Ordering,
-    ) -> Result<*mut T, *mut T> {
-        #[cfg(feature = "explore")]
-        if let Some(h) = active_hooks() {
-            let loc = Location::caller();
-            let addr = ptr::from_ref(&self.0).addr();
-            (h.before_op)(h.ctx, addr, AtomicOpKind::CompareExchange, success, loc);
-            let res = self
-                .0
-                .compare_exchange(current, new, Ordering::SeqCst, Ordering::SeqCst);
-            let (old, ok) = match res {
-                Ok(v) => (v, true),
-                Err(v) => (v, false),
-            };
-            let after_p = if ok { new } else { old };
-            (h.after_write)(
-                h.ctx,
-                addr,
-                AtomicOpKind::CompareExchange,
-                success,
-                failure,
-                old.addr() as u64,
-                after_p.addr() as u64,
-                after_p.cast::<()>(),
-                ok,
-                loc,
-            );
-            return res;
-        }
-
-        self.0.compare_exchange(current, new, success, failure)
-    }
-
-    #[inline]
-    #[track_caller]
-    pub fn compare_exchange_weak(
-        &self,
-        current: *mut T,
-        new: *mut T,
-        success: Ordering,
-        failure: Ordering,
-    ) -> Result<*mut T, *mut T> {
-        #[cfg(feature = "explore")]
-        if let Some(h) = active_hooks() {
-            let loc = Location::caller();
-            let addr = ptr::from_ref(&self.0).addr();
-            (h.before_op)(h.ctx, addr, AtomicOpKind::CompareExchange, success, loc);
-            let res = self
-                .0
-                .compare_exchange(current, new, Ordering::SeqCst, Ordering::SeqCst);
-            let (old, ok) = match res {
-                Ok(v) => (v, true),
-                Err(v) => (v, false),
-            };
-            let after_p = if ok { new } else { old };
-            (h.after_write)(
-                h.ctx,
-                addr,
-                AtomicOpKind::CompareExchange,
-                success,
-                failure,
-                old.addr() as u64,
-                after_p.addr() as u64,
-                after_p.cast::<()>(),
-                ok,
-                loc,
-            );
-            return res;
-        }
-
-        self.0.compare_exchange_weak(current, new, success, failure)
-    }
-}

@@ -8,9 +8,9 @@ use crate::error::{ErrorKind, OsError};
 use crate::imp::active;
 use crate::sync::atomic::AtomicU32;
 #[cfg(feature = "explore")]
-use crate::sync::explore::active_hooks;
+use crate::sync::explore;
 
-/// Direct OS futex/ulock wait bypassing concurrency-explorer hooks (for internal runtime/explorer use).
+/// OS futex/ulock wait that the concurrency explorer never intercepts.
 #[inline]
 pub fn raw_wait_on_u32(
     addr: &CoreAtomicU32,
@@ -28,13 +28,13 @@ pub fn raw_wait_on_u32(
     active::wait_on_u32(addr, expected, timeout_ns)
 }
 
-/// Direct OS wake of at most one waiter bypassing concurrency-explorer hooks.
+/// OS wake of at most one waiter that the concurrency explorer never intercepts.
 #[inline]
 pub fn raw_wake_one(addr: &CoreAtomicU32) -> Result<usize, OsError> {
     active::wake_one(addr)
 }
 
-/// Direct OS wake of all waiters bypassing concurrency-explorer hooks.
+/// OS wake of all waiters that the concurrency explorer never intercepts.
 #[inline]
 pub fn raw_wake_all(addr: &CoreAtomicU32) -> Result<usize, OsError> {
     active::wake_all(addr)
@@ -47,15 +47,15 @@ pub fn raw_wake_all(addr: &CoreAtomicU32) -> Result<usize, OsError> {
 /// - Returns `Err(e)` with `e.kind() == ErrorKind::TimedOut` if `timeout_ns` expires.
 /// - Handles `timeout_ns == Some(0)` in user space without calling the kernel.
 #[inline]
-#[track_caller]
+#[cfg_attr(feature = "explore", track_caller)]
 pub fn wait_on_u32(
     addr: &CoreAtomicU32,
     expected: u32,
     timeout_ns: Option<u64>,
 ) -> Result<(), OsError> {
     #[cfg(feature = "explore")]
-    if let Some(h) = active_hooks() {
-        return (h.on_wait)(h.ctx, addr, expected, timeout_ns, Location::caller());
+    if let Some(h) = explore::active() {
+        return h.wait(addr, expected, timeout_ns, Location::caller());
     }
 
     raw_wait_on_u32(addr, expected, timeout_ns)
@@ -63,12 +63,11 @@ pub fn wait_on_u32(
 
 /// Wakes at most one waiter blocked on `addr`, returning the number of threads woken (`0` or `1`).
 #[inline]
-#[track_caller]
+#[cfg_attr(feature = "explore", track_caller)]
 pub fn wake_one(addr: &CoreAtomicU32) -> Result<usize, OsError> {
     #[cfg(feature = "explore")]
-    if let Some(h) = active_hooks() {
-        let woken = (h.on_wake)(h.ctx, ptr::from_ref(addr).addr(), false, Location::caller());
-        return Ok(woken);
+    if let Some(h) = explore::active() {
+        return Ok(h.wake(ptr::from_ref(addr).addr(), false, Location::caller()));
     }
 
     raw_wake_one(addr)
@@ -76,12 +75,11 @@ pub fn wake_one(addr: &CoreAtomicU32) -> Result<usize, OsError> {
 
 /// Wakes all waiters blocked on `addr`, returning the number of threads woken.
 #[inline]
-#[track_caller]
+#[cfg_attr(feature = "explore", track_caller)]
 pub fn wake_all(addr: &CoreAtomicU32) -> Result<usize, OsError> {
     #[cfg(feature = "explore")]
-    if let Some(h) = active_hooks() {
-        let woken = (h.on_wake)(h.ctx, ptr::from_ref(addr).addr(), true, Location::caller());
-        return Ok(woken);
+    if let Some(h) = explore::active() {
+        return Ok(h.wake(ptr::from_ref(addr).addr(), true, Location::caller()));
     }
 
     raw_wake_all(addr)

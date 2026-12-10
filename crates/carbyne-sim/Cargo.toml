@@ -110,6 +110,11 @@ name = "explore_suite"
 harness = false
 required-features = ["explore"]
 
+[[test]]
+name = "explore_model_suite"
+harness = false
+required-features = ["explore"]
+
 [[bench]]
 name = "rt_bench"
 harness = false

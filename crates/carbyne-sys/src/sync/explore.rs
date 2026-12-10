@@ -1,20 +1,20 @@
-//! Runtime hook table installed by `carbyne-sim`'s concurrency explorer.
+//! Hook seam for `carbyne-sim`'s concurrency explorer.
 //!
-//! Outside an active exploration run, `ACTIVE_HOOKS` is null and all wrappers fall
-//! directly through to `core::sync::atomic` and raw OS wait syscalls.
+//! While no handler is installed, every wrapper in [`super::atomic`] and [`crate::os::wait`]
+//! performs the real operation.
 
 use core::cell::UnsafeCell;
 use core::fmt;
 use core::ops::{Deref, DerefMut};
 use core::panic::Location;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32 as CoreAtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use crate::OsError;
 
-/// Kind of atomic or synchronization operation reported to [`ExploreHooks`].
+/// Kind of atomic access announced to [`ExploreHandler::begin`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AtomicOpKind {
+pub enum Op {
     Load,
     Store,
     Swap,
@@ -23,456 +23,217 @@ pub enum AtomicOpKind {
     FetchSub,
     FetchAnd,
     FetchOr,
-    Fence,
-    SpinYield,
-    WaitBlock,
-    WaitWakeOne,
-    WaitWakeAll,
 }
 
-impl AtomicOpKind {
-    /// Returns `true` if this operation mutates the target atomic location.
-    #[must_use]
-    #[inline]
-    pub const fn is_write(self) -> bool {
-        matches!(
-            self,
-            Self::Store
-                | Self::Swap
-                | Self::CompareExchange
-                | Self::FetchAdd
-                | Self::FetchSub
-                | Self::FetchAnd
-                | Self::FetchOr
-        )
-    }
-
-    /// Returns `true` if this operation is a read-modify-write.
-    #[must_use]
-    #[inline]
-    pub const fn is_rmw(self) -> bool {
-        matches!(
-            self,
-            Self::Swap
-                | Self::CompareExchange
-                | Self::FetchAdd
-                | Self::FetchSub
-                | Self::FetchAnd
-                | Self::FetchOr
-        )
-    }
-
-    /// Short display tag for failure transcripts.
-    #[must_use]
-    #[inline]
-    pub const fn tag(self) -> &'static str {
-        match self {
-            Self::Load => "Load",
-            Self::Store => "Store",
-            Self::Swap => "Swap",
-            Self::CompareExchange => "Cas",
-            Self::FetchAdd => "FetchAdd",
-            Self::FetchSub => "FetchSub",
-            Self::FetchAnd => "FetchAnd",
-            Self::FetchOr => "FetchOr",
-            Self::Fence => "Fence",
-            Self::SpinYield => "SpinYield",
-            Self::WaitBlock => "WaitBlock",
-            Self::WaitWakeOne => "WakeOne",
-            Self::WaitWakeAll => "WakeAll",
-        }
-    }
-}
-
-/// Provenance-preserving `Send + Sync` wrapper around `*mut ()` for explorer store histories.
-#[repr(transparent)]
+/// Value of an atomic: its integer bits, plus the pointer itself for `AtomicPtr` so a handler
+/// can hand an earlier value back with its provenance intact.
 #[derive(Debug, Clone, Copy)]
-pub struct SendPtr(pub *mut ());
-
-impl SendPtr {
-    pub const NULL: Self = Self(ptr::null_mut());
-}
-
-// SAFETY: `SendPtr` is stored inside the explorer's synchronized shadow table and only
-// returned back to the original atomic pointer type when replaying a valid modification-order store.
-#[allow(unsafe_code)]
-unsafe impl Send for SendPtr {}
-// SAFETY: See above.
-#[allow(unsafe_code)]
-unsafe impl Sync for SendPtr {}
-
-/// Optional weak-memory value override returned by [`ExploreHooks::after_load`].
-#[derive(Debug, Clone, Copy)]
-pub struct LoadOverride {
-    /// `Some(v)` if RC11 weak-memory exploration selected an older store value `v`.
-    pub val: Option<u64>,
-    /// Pointer with preserved provenance for `AtomicPtr` loads when `val.is_some()`.
+pub struct Word {
+    pub bits: u64,
     pub ptr: *mut (),
 }
 
-impl LoadOverride {
-    pub const NONE: Self = Self {
-        val: None,
-        ptr: ptr::null_mut(),
-    };
-}
-
-/// Hook called immediately after a store or RMW completes.
-pub type AfterWriteFn = fn(
-    ctx: *const (),
-    addr: usize,
-    kind: AtomicOpKind,
-    ordering: Ordering,
-    fail_ordering: Ordering,
-    old_val: u64,
-    new_val: u64,
-    new_ptr: *mut (),
-    succeeded: bool,
-    loc: &'static Location<'static>,
-);
-
-/// Hook called on `os::wait::wait_on_u32`.
-pub type OnWaitFn = fn(
-    ctx: *const (),
-    addr: &CoreAtomicU32,
-    expected: u32,
-    timeout_ns: Option<u64>,
-    loc: &'static Location<'static>,
-) -> Result<(), OsError>;
-
-/// Callback table installed during an active concurrency-exploration run.
-#[derive(Debug, Clone, Copy)]
-pub struct ExploreHooks {
-    pub ctx: *const (),
-    /// Invoked immediately before an atomic operation executes (scheduler yield point).
-    pub before_op: fn(
-        ctx: *const (),
-        addr: usize,
-        kind: AtomicOpKind,
-        ordering: Ordering,
-        loc: &'static Location<'static>,
-    ),
-    /// Invoked immediately after an atomic load reads `actual_val` from hardware.
-    /// Returns [`LoadOverride::NONE`] to keep `actual_val`, or an RC11 stale-store override.
-    pub after_load: fn(
-        ctx: *const (),
-        addr: usize,
-        ordering: Ordering,
-        actual_val: u64,
-        actual_ptr: *mut (),
-        loc: &'static Location<'static>,
-    ) -> LoadOverride,
-    /// Invoked immediately after a store or RMW completes.
-    pub after_write: AfterWriteFn,
-    /// Invoked on `fence(ordering)`.
-    pub on_fence: fn(ctx: *const (), ordering: Ordering, loc: &'static Location<'static>),
-    /// Invoked on `spin_loop()`.
-    pub on_spin: fn(ctx: *const (), loc: &'static Location<'static>),
-    /// Invoked on `os::wait::wait_on_u32`.
-    pub on_wait: OnWaitFn,
-    /// Invoked on `os::wait::wake_one` / `wake_all`.
-    pub on_wake:
-        fn(ctx: *const (), addr: usize, all: bool, loc: &'static Location<'static>) -> usize,
-}
-
-// SAFETY: `ExploreHooks` is installed exclusively while the owning explorer is live and only
-// accessed by registered explorer threads synchronized through the explorer's baton.
+// SAFETY: `Word` only carries the pointer between the atomic it was stored in and a later load
+// of that same atomic; it is never dereferenced by a handler.
 #[allow(unsafe_code)]
-unsafe impl Send for ExploreHooks {}
+unsafe impl Send for Word {}
 // SAFETY: See above.
 #[allow(unsafe_code)]
-unsafe impl Sync for ExploreHooks {}
+unsafe impl Sync for Word {}
 
-static ACTIVE_HOOKS: AtomicPtr<ExploreHooks> = AtomicPtr::new(ptr::null_mut());
-
-/// Installs `hooks` as the active global explorer table, returning the previous pointer.
-///
-/// # Safety
-///
-/// `hooks` (if non-null) must point to a valid [`ExploreHooks`] and its `ctx` must remain valid
-/// until [`uninstall_hooks`] restores the previous pointer and all worker threads have exited.
-#[allow(unsafe_code)]
-pub unsafe fn install_hooks(hooks: *const ExploreHooks) -> *const ExploreHooks {
-    ACTIVE_HOOKS
-        .swap(hooks.cast_mut(), Ordering::SeqCst)
-        .cast_const()
+/// One atomic access.
+#[derive(Debug, Clone, Copy)]
+pub struct Access {
+    pub addr: usize,
+    pub op: Op,
+    pub order: Ordering,
+    /// Failure ordering of a compare-exchange; equal to `order` otherwise.
+    pub failure: Ordering,
+    pub loc: &'static Location<'static>,
 }
 
-/// Restores a previously saved hooks pointer (typically `ptr::null()`).
+/// Receives every hooked operation while installed by [`with_handler`].
 ///
-/// # Safety
-///
-/// `prev` must be null or a valid pointer previously returned by [`install_hooks`].
-#[allow(unsafe_code)]
-pub unsafe fn uninstall_hooks(prev: *const ExploreHooks) {
-    ACTIVE_HOOKS.store(prev.cast_mut(), Ordering::SeqCst);
-}
-
-#[inline]
-#[allow(unsafe_code)]
-pub(crate) fn active_hooks() -> Option<&'static ExploreHooks> {
-    let p = ACTIVE_HOOKS.load(Ordering::Acquire);
-    if p.is_null() {
-        None
-    } else {
-        // SAFETY: Installed via `install_hooks` and kept alive until after all workers join.
-        Some(unsafe { &*p })
-    }
-}
-
-/// Safe trait implemented by `carbyne-sim`'s concurrency explorer so `carbyne-sim` remains
-/// `#![forbid(unsafe_code)]`.
+/// An atomic access is two calls: [`Self::begin`], after which the caller performs the real
+/// operation, then [`Self::load`] or [`Self::store`]. The handler must let only one thread run
+/// between `begin` returning and the matching completion call.
 pub trait ExploreHandler: Sync {
-    fn before_op(
+    /// Schedule point. Returns when the calling thread may perform `access`.
+    fn begin(&self, access: Access);
+
+    /// Completes a load or a failed compare-exchange. `current` is the value in memory; the
+    /// return value is what the caller observes.
+    fn load(&self, current: Word) -> Word;
+
+    /// Completes a store or a successful read-modify-write.
+    fn store(&self, old: Word, new: Word);
+
+    fn fence(&self, order: Ordering, loc: &'static Location<'static>);
+
+    fn spin(&self, loc: &'static Location<'static>);
+
+    fn wait(
         &self,
-        addr: usize,
-        kind: AtomicOpKind,
-        ordering: Ordering,
-        loc: &'static Location<'static>,
-    );
-
-    fn after_load(
-        &self,
-        addr: usize,
-        ordering: Ordering,
-        actual_val: u64,
-        actual_ptr: *mut (),
-        loc: &'static Location<'static>,
-    ) -> LoadOverride;
-
-    #[allow(clippy::too_many_arguments)]
-    fn after_write(
-        &self,
-        addr: usize,
-        kind: AtomicOpKind,
-        ordering: Ordering,
-        fail_ordering: Ordering,
-        old_val: u64,
-        new_val: u64,
-        new_ptr: *mut (),
-        succeeded: bool,
-        loc: &'static Location<'static>,
-    );
-
-    fn on_fence(&self, ordering: Ordering, loc: &'static Location<'static>);
-
-    fn on_spin(&self, loc: &'static Location<'static>);
-
-    fn on_wait(
-        &self,
-        addr: &CoreAtomicU32,
+        word: &AtomicU32,
         expected: u32,
         timeout_ns: Option<u64>,
         loc: &'static Location<'static>,
     ) -> Result<(), OsError>;
 
-    fn on_wake(&self, addr: usize, all: bool, loc: &'static Location<'static>) -> usize;
+    /// Returns the number of waiters woken.
+    fn wake(&self, addr: usize, all: bool, loc: &'static Location<'static>) -> usize;
 }
 
-#[allow(unsafe_code)]
-fn trampoline_before_op<H: ExploreHandler>(
-    ctx: *const (),
-    addr: usize,
-    kind: AtomicOpKind,
-    ordering: Ordering,
-    loc: &'static Location<'static>,
-) {
-    // SAFETY: `ctx` points to a live `H` for the duration of `with_explore_handler`.
-    let h = unsafe { &*ctx.cast::<H>() };
-    h.before_op(addr, kind, ordering, loc);
-}
+type Erased = &'static (dyn ExploreHandler + 'static);
 
-#[allow(unsafe_code)]
-fn trampoline_after_load<H: ExploreHandler>(
-    ctx: *const (),
-    addr: usize,
-    ordering: Ordering,
-    actual_val: u64,
-    actual_ptr: *mut (),
-    loc: &'static Location<'static>,
-) -> LoadOverride {
-    // SAFETY: `ctx` points to a live `H` for the duration of `with_explore_handler`.
-    let h = unsafe { &*ctx.cast::<H>() };
-    h.after_load(addr, ordering, actual_val, actual_ptr, loc)
-}
+static ACTIVE: AtomicPtr<Erased> = AtomicPtr::new(ptr::null_mut());
 
-#[allow(unsafe_code, clippy::too_many_arguments)]
-fn trampoline_after_write<H: ExploreHandler>(
-    ctx: *const (),
-    addr: usize,
-    kind: AtomicOpKind,
-    ordering: Ordering,
-    fail_ordering: Ordering,
-    old_val: u64,
-    new_val: u64,
-    new_ptr: *mut (),
-    succeeded: bool,
-    loc: &'static Location<'static>,
-) {
-    // SAFETY: `ctx` points to a live `H` for the duration of `with_explore_handler`.
-    let h = unsafe { &*ctx.cast::<H>() };
-    h.after_write(
-        addr,
-        kind,
-        ordering,
-        fail_ordering,
-        old_val,
-        new_val,
-        new_ptr,
-        succeeded,
-        loc,
-    );
-}
+/// Threads currently holding a [`Hook`].
+static IN_HOOK: AtomicUsize = AtomicUsize::new(0);
 
-#[allow(unsafe_code)]
-fn trampoline_on_fence<H: ExploreHandler>(
-    ctx: *const (),
-    ordering: Ordering,
-    loc: &'static Location<'static>,
-) {
-    // SAFETY: `ctx` points to a live `H` for the duration of `with_explore_handler`.
-    let h = unsafe { &*ctx.cast::<H>() };
-    h.on_fence(ordering, loc);
-}
+/// Borrow of the installed handler. [`with_handler`] does not return while one exists.
+pub(crate) struct Hook(Erased);
 
-#[allow(unsafe_code)]
-fn trampoline_on_spin<H: ExploreHandler>(ctx: *const (), loc: &'static Location<'static>) {
-    // SAFETY: `ctx` points to a live `H` for the duration of `with_explore_handler`.
-    let h = unsafe { &*ctx.cast::<H>() };
-    h.on_spin(loc);
-}
+impl Deref for Hook {
+    type Target = dyn ExploreHandler;
 
-#[allow(unsafe_code)]
-fn trampoline_on_wait<H: ExploreHandler>(
-    ctx: *const (),
-    addr: &CoreAtomicU32,
-    expected: u32,
-    timeout_ns: Option<u64>,
-    loc: &'static Location<'static>,
-) -> Result<(), OsError> {
-    // SAFETY: `ctx` points to a live `H` for the duration of `with_explore_handler`.
-    let h = unsafe { &*ctx.cast::<H>() };
-    h.on_wait(addr, expected, timeout_ns, loc)
-}
-
-#[allow(unsafe_code)]
-fn trampoline_on_wake<H: ExploreHandler>(
-    ctx: *const (),
-    addr: usize,
-    all: bool,
-    loc: &'static Location<'static>,
-) -> usize {
-    // SAFETY: `ctx` points to a live `H` for the duration of `with_explore_handler`.
-    let h = unsafe { &*ctx.cast::<H>() };
-    h.on_wake(addr, all, loc)
-}
-
-struct HookGuard {
-    prev: *const ExploreHooks,
-}
-
-impl Drop for HookGuard {
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        // SAFETY: Restores the previous hook pointer saved in `with_explore_handler`.
-        unsafe {
-            uninstall_hooks(self.prev);
-        }
+    fn deref(&self) -> &Self::Target {
+        self.0
     }
 }
 
-/// Installs `handler` for the lexical scope of `f`, restoring the previous hooks on return.
-///
-/// Caller must join all spawned worker threads before `f` returns.
-#[allow(unsafe_code)]
-pub fn with_explore_handler<H: ExploreHandler, R>(handler: &H, f: impl FnOnce() -> R) -> R {
-    let hooks = ExploreHooks {
-        ctx: ptr::from_ref(handler).cast::<()>(),
-        before_op: trampoline_before_op::<H>,
-        after_load: trampoline_after_load::<H>,
-        after_write: trampoline_after_write::<H>,
-        on_fence: trampoline_on_fence::<H>,
-        on_spin: trampoline_on_spin::<H>,
-        on_wait: trampoline_on_wait::<H>,
-        on_wake: trampoline_on_wake::<H>,
-    };
-    // SAFETY: `hooks` and `handler` stay pinned on the stack until `guard` drops after `f` returns.
-    let prev = unsafe { install_hooks(&raw const hooks) };
-    let _guard = HookGuard { prev };
-    f()
+impl Drop for Hook {
+    fn drop(&mut self) {
+        let _ = IN_HOOK.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
-/// Minimal `no_std` spin-lock for explorer state, bypassing explorer atomic hooks.
-pub struct ExploreLock<T> {
-    locked: AtomicBool,
+#[inline]
+pub(crate) fn active() -> Option<Hook> {
+    if ACTIVE.load(Ordering::Relaxed).is_null() {
+        return None;
+    }
+
+    active_slow()
+}
+
+#[cold]
+#[allow(unsafe_code)]
+fn active_slow() -> Option<Hook> {
+    // Announce ourselves before re-reading, so `with_handler` either sees the count or we see null.
+    let _ = IN_HOOK.fetch_add(1, Ordering::SeqCst);
+    let p = ACTIVE.load(Ordering::SeqCst);
+    if p.is_null() {
+        let _ = IN_HOOK.fetch_sub(1, Ordering::SeqCst);
+        return None;
+    }
+
+    // SAFETY: `p` was installed by `with_handler`, which keeps its target alive until `IN_HOOK`
+    // returns to zero after clearing `ACTIVE`.
+    Some(Hook(unsafe { *p }))
+}
+
+fn fatal(msg: &[u8]) -> ! {
+    let _ = crate::os::start::write_stderr_all(msg);
+    crate::os::start::abort()
+}
+
+/// Installs `handler` while `f` runs. Only one handler can be installed at a time.
+///
+/// Returns once `f` has returned and no thread is still inside a hooked operation.
+pub fn with_handler<R>(handler: &dyn ExploreHandler, f: impl FnOnce() -> R) -> R {
+    let slot: &dyn ExploreHandler = handler;
+    let erased = ptr::from_ref(&slot).cast::<Erased>().cast_mut();
+    if ACTIVE
+        .compare_exchange(ptr::null_mut(), erased, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        fatal(b"explore: a handler is already installed\n");
+    }
+
+    let res = f();
+
+    ACTIVE.store(ptr::null_mut(), Ordering::SeqCst);
+    while IN_HOOK.load(Ordering::SeqCst) != 0 {
+        core::hint::spin_loop();
+    }
+
+    res
+}
+
+/// Exclusive cell for explorer state shared between threads that take turns.
+///
+/// It never waits: entering it while another thread is inside means the turn-taking is broken,
+/// so the process is terminated.
+pub struct ExploreCell<T> {
+    busy: AtomicBool,
     value: UnsafeCell<T>,
 }
 
-// SAFETY: `ExploreLock<T>` serializes all mutable access to `T` via `Acquire`/`Release` lock.
+// SAFETY: `busy` admits one thread at a time, so `T` is only ever accessed exclusively.
 #[allow(unsafe_code)]
-unsafe impl<T: Send> Sync for ExploreLock<T> {}
-// SAFETY: Moving `ExploreLock<T>` requires exclusive ownership.
-#[allow(unsafe_code)]
-unsafe impl<T: Send> Send for ExploreLock<T> {}
+unsafe impl<T: Send> Sync for ExploreCell<T> {}
 
-impl<T: fmt::Debug> fmt::Debug for ExploreLock<T> {
+impl<T> fmt::Debug for ExploreCell<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ExploreLock").finish_non_exhaustive()
+        f.debug_struct("ExploreCell").finish_non_exhaustive()
     }
 }
 
-impl<T> ExploreLock<T> {
+impl<T> ExploreCell<T> {
     #[must_use]
     pub const fn new(value: T) -> Self {
         Self {
-            locked: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
             value: UnsafeCell::new(value),
         }
     }
 
-    pub fn lock(&self) -> ExploreGuard<'_, T> {
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
+    pub fn enter(&self) -> ExploreRef<'_, T> {
+        if self.busy.swap(true, Ordering::Acquire) {
+            fatal(b"explore: state entered by two threads at once\n");
         }
-        ExploreGuard { lock: self }
+
+        ExploreRef { cell: self }
+    }
+
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        self.value.into_inner()
     }
 }
 
-/// RAII guard for [`ExploreLock`].
-pub struct ExploreGuard<'a, T> {
-    lock: &'a ExploreLock<T>,
+/// Exclusive access to the contents of an [`ExploreCell`].
+pub struct ExploreRef<'a, T> {
+    cell: &'a ExploreCell<T>,
 }
 
-impl<T: fmt::Debug> fmt::Debug for ExploreGuard<'_, T> {
+impl<T> fmt::Debug for ExploreRef<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&**self, f)
+        f.debug_struct("ExploreRef").finish_non_exhaustive()
     }
 }
 
-impl<T> Deref for ExploreGuard<'_, T> {
+impl<T> Deref for ExploreRef<'_, T> {
     type Target = T;
 
     #[allow(unsafe_code)]
-    fn deref(&self) -> &Self::Target {
-        // SAFETY: `self` holds exclusive `Acquire` ownership of `self.lock`.
-        unsafe { &*self.lock.value.get() }
+    fn deref(&self) -> &T {
+        // SAFETY: `busy` is held by this guard.
+        unsafe { &*self.cell.value.get() }
     }
 }
 
-impl<T> DerefMut for ExploreGuard<'_, T> {
+impl<T> DerefMut for ExploreRef<'_, T> {
     #[allow(unsafe_code)]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        // SAFETY: `self` holds exclusive `Acquire` ownership of `self.lock`.
-        unsafe { &mut *self.lock.value.get() }
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: `busy` is held by this guard.
+        unsafe { &mut *self.cell.value.get() }
     }
 }
 
-impl<T> Drop for ExploreGuard<'_, T> {
+impl<T> Drop for ExploreRef<'_, T> {
     fn drop(&mut self) {
-        self.lock.locked.store(false, Ordering::Release);
+        self.cell.busy.store(false, Ordering::Release);
     }
 }

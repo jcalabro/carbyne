@@ -50,9 +50,8 @@ pub use clock::{SimClockConfig, SimNodeClock};
 pub use cluster::{DeadlockReport, RunOutcome, SimConfig, SimEngine, SimEvent, WaitCycleEdge};
 #[cfg(feature = "explore")]
 pub use concur::{
-    ConcurConfig, ConcurFailure, ConcurScope, ConcurSpawner, ConcurSummary, ConcurrencyExplorer,
-    ExploreStrategy, FailureKind, MAX_CONCUR_DECISIONS, MAX_CONCUR_THREADS, MAX_CONCUR_TRACE,
-    MemoryModel, TraceEvent,
+    Body, Config, Event, Execution, FATAL_EXIT, Failure, FailureKind, MAX_STEPS, MAX_THREADS,
+    MemoryModel, Strategy, Summary, TraceEvent, explore, parse_replay,
 };
 pub use explore::{ExploreCursor, ExploreSummary, MAX_EXPLORE_DEPTH, ScheduleExplorer};
 pub use fault::{

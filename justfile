@@ -219,10 +219,13 @@ mutants-diff base="HEAD" *args="":
         -C --target -C {{host_target}} \
         --build-timeout 30 --minimum-test-timeout 3 --timeout-multiplier 4 {{args}}
 
-# Run exhaustive SC Source-DPOR + RC11 weak-memory concurrency exploration suite
+# Explore the runtime's lock-free code under every schedule (SC and weak memory), after testing the explorer itself
 explore *args="":
-    bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo clippy -p carbyne-sys -p carbyne-io -p carbyne-runtime -p carbyne-sim --features explore --target {{host_target}} --lib --test explore_suite -- -D warnings
+    bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo clippy -p carbyne-sys -p carbyne-io -p carbyne-runtime -p carbyne-sim --features explore --target {{host_target}} --lib --test explore_model_suite --test explore_suite -- -D warnings
+    bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo test --profile fast-opt -p carbyne-sim --features explore --test explore_model_suite --target {{host_target}} -- --nocapture
+    bash ./scripts/with-nix-env.sh default {{linker_probe}} uv run --no-project --script ./scripts/verify_explore_fatal.py {{host_target}}
     bash ./scripts/with-nix-env.sh default {{linker_probe}} cargo test --profile fast-opt -p carbyne-sim --features explore --test explore_suite --target {{host_target}} -- --nocapture {{args}}
+    bash ./scripts/with-nix-env.sh miri cargo-miri uv run --no-project --script ./scripts/run_miri.py --package carbyne-sim --features explore --suite explore_model_suite
 
 # Run property test suites continuously with fresh seeds for a chosen duration (e.g. `just soak 30s` or `just soak 5m carbyne-collections`)
 soak duration="60s" *args="":

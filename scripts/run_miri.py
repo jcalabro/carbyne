@@ -61,7 +61,11 @@ STACKED_SUITES: Final[tuple[str, ...]] = (
     "e2e_flagship_suite",
     "storage_dst_suite",
     "golden_digests",
+    "explore_model_suite",
 )
+
+# Built only with `--features explore`, so a run without the feature leaves them out.
+FEATURE_GATED_SUITES: Final[frozenset[str]] = frozenset({"explore_model_suite"})
 
 MIRI_TARGET: Final[str] = "x86_64-unknown-linux-gnu"
 SB_FLAGS: Final[str] = "-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"
@@ -118,6 +122,7 @@ UNSAFE_DUAL_SPECS: Final[tuple[JobSpec, ...]] = (
     JobSpec("rt_executor_suite", 44, 4, ("--miri-part=6",), "[part 6/8]"),
     JobSpec("rt_executor_suite", 72, 14, ("--miri-part=7",), "[part 7/8]"),
     JobSpec("rt_executor_suite", 58, 6, ("--miri-part=8",), "[part 8/8]"),
+    JobSpec("explore_model_suite", 30, 20),
     JobSpec("smp_linux_suite", 1, 1, ("--miri-part=1",), "[part 1/3]"),
     JobSpec("smp_linux_suite", 74, 35, ("--miri-part=2",), "[part 2/3]"),
     JobSpec("smp_linux_suite", 60, 5, ("--miri-part=3",), "[part 3/3]"),
@@ -273,9 +278,12 @@ def _flag_value(argv: list[str], i: int, hint: str) -> str:
 
 def _parse_args(
     argv: list[str],
-) -> tuple[tuple[str, ...], tuple[str, ...], bool, bool, bool, tuple[int, int] | None]:
+) -> tuple[
+    tuple[str, ...], tuple[str, ...], tuple[str, ...], bool, bool, bool, tuple[int, int] | None
+]:
     packages: list[str] = []
     features: list[str] = []
+    suites: list[str] = []
     sb_only = False
     tb_only = False
     all_tb = False
@@ -289,6 +297,9 @@ def _parse_args(
             i += 2
         elif arg == "--features":
             features.append(_flag_value(argv, i, "--features requires a feature list"))
+            i += 2
+        elif arg == "--suite":
+            suites.append(_flag_value(argv, i, "--suite requires a suite name"))
             i += 2
         elif arg == "--shard":
             shard = _parse_shard(_flag_value(argv, i, "--shard requires I/N (e.g. 1/3)"))
@@ -308,7 +319,7 @@ def _parse_args(
     if sb_only and tb_only:
         raise ScriptError("--sb-only and --tb-only are mutually exclusive")
 
-    return (tuple(packages), tuple(features), sb_only, tb_only, all_tb, shard)
+    return (tuple(packages), tuple(features), tuple(suites), sb_only, tb_only, all_tb, shard)
 
 
 def _expand_specs(
@@ -429,7 +440,7 @@ def main() -> int:
     cargo = require_tool("cargo")
     miri = require_tool("miri")
     cargo_miri = require_tool("cargo-miri")
-    packages, features, sb_only, tb_only, all_tb, shard = _parse_args(sys.argv[1:])
+    packages, features, suites, sb_only, tb_only, all_tb, shard = _parse_args(sys.argv[1:])
 
     env = _base_miri_env()
     sysroot = run_cmd(
@@ -469,8 +480,11 @@ def main() -> int:
 
     build_out = run_cmd(build_cmd, env=build_env, unset_env=UNSET_ENV).stdout
     binaries = parse_cargo_binaries(build_out, target_triple=MIRI_TARGET)
-    selected_suites = (
-        tuple(s for s in STACKED_SUITES if s in binaries) if packages else STACKED_SUITES
+    selected_suites = tuple(
+        s
+        for s in STACKED_SUITES
+        if (s in binaries if packages or s in FEATURE_GATED_SUITES else True)
+        and (not suites or s in suites)
     )
 
     if not selected_suites:

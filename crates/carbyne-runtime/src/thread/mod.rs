@@ -27,6 +27,12 @@ use carbyne_sys::os::thread::{OsThreadHandle, ThreadStart};
 
 use crate::platform::{PlatformThreadAffinity, apply_thread_affinity};
 
+#[cfg(feature = "explore")]
+mod pool;
+
+#[cfg(feature = "explore")]
+pub use pool::{Pool, with_pool};
+
 /// Minimum usable downward-growing stack capacity (`16 KiB`, matching Darwin `PTHREAD_STACK_MIN`)
 /// after carving the top page-aligned control region.
 pub const MIN_THREAD_STACK_BYTES: usize = 16 * 1024;
@@ -163,15 +169,6 @@ impl ThreadStack {
     #[inline]
     pub fn into_memory_map(self) -> MemoryMap {
         self.map
-    }
-
-    /// Returns the `[lo, hi)` virtual address range of the stack's usable region.
-    #[must_use]
-    #[inline]
-    pub fn usable_address_range(&mut self) -> (usize, usize) {
-        let (base, len) = self.map.raw_usable_region();
-        let lo = base.as_ptr().addr();
-        (lo, lo.saturating_add(len))
     }
 }
 
@@ -470,6 +467,85 @@ where
             let recovered_f = unsafe { ctrl.func.take() };
             Err((ThreadError::Spawn(err), recovered_f))
         }
+    }
+}
+
+/// Exploration-only: the join state of a thread that has exited, without the OS thread.
+///
+/// Lets a concurrency explorer race the join, harvest and drop paths that a
+/// [`ScopeJoinHandle`], its siblings and the scope's exit guard run on a real thread.
+#[cfg(feature = "explore")]
+pub struct ExploreJoin<T> {
+    frame: ThreadOutputFrame<T>,
+}
+
+// SAFETY: `output` is handed to exactly one caller by the `harvested` swap, which is the
+// property under test; everything else in the frame is atomic.
+#[cfg(feature = "explore")]
+#[allow(unsafe_code)]
+unsafe impl<T: Send> Sync for ExploreJoin<T> {}
+
+#[cfg(feature = "explore")]
+impl<T> fmt::Debug for ExploreJoin<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExploreJoin").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "explore")]
+impl<T> ExploreJoin<T> {
+    #[must_use]
+    pub fn finished(output: T) -> Self {
+        Self {
+            frame: ThreadOutputFrame {
+                common: StackCommon {
+                    tid_slot: AtomicU32::new(0),
+                    state: AtomicU32::new(STATE_FINISHED_OK),
+                    join_done: AtomicU32::new(0),
+                    join_started: AtomicBool::new(false),
+                    harvested: AtomicBool::new(false),
+                    affinity: ThreadConfig::new().affinity,
+                    affinity_err: UnsafeCell::new(None),
+                    // No OS thread to join: `join_os_thread` skips straight to the handshake.
+                    os_handle: UnsafeCell::new(None),
+                    start: ThreadStart {
+                        entry: raw_thread_entry::<T, fn() -> T>,
+                        arg: ptr::null_mut(),
+                    },
+                    next_scoped: AtomicPtr::new(ptr::null_mut()),
+                    next_drained: AtomicPtr::new(ptr::null_mut()),
+                    drop_unharvested_fn: drop_unharvested_impl::<T>,
+                },
+                output: TransferCell::new(output),
+            },
+        }
+    }
+
+    const fn common(&self) -> *mut StackCommon {
+        ptr::from_ref(&self.frame).cast_mut().cast::<StackCommon>()
+    }
+
+    /// What [`ScopeJoinHandle::join`] does.
+    #[allow(unsafe_code)]
+    pub fn join(&self) -> Result<T, ThreadError> {
+        // SAFETY: `self.frame` is a live `ThreadOutputFrame<T>` whose thread has "exited".
+        unsafe { harvest_result::<T>(self.common()) }
+    }
+
+    /// What dropping a join handle, or leaving the scope, does.
+    #[allow(unsafe_code)]
+    pub fn join_and_drop(&self) {
+        // SAFETY: As in `join`.
+        unsafe { join_and_drop_common(self.common()) }
+    }
+}
+
+#[cfg(feature = "explore")]
+impl<T> Drop for ExploreJoin<T> {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: Drops `output` unless a caller already took or dropped it.
+        unsafe { drop_unharvested_impl::<T>(self.common()) }
     }
 }
 
