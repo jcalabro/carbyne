@@ -6,8 +6,7 @@ use core::fmt::Write as _;
 use carbyne_alloc::{Align, Arena};
 use carbyne_bytes::ByteBuf;
 use carbyne_cli::{
-    ArgParser, CliError, CliItem, FlagSpec, format_help, parse_seed as cli_parse_seed,
-    parse_seed_256_hex as cli_parse_seed_256_hex, parse_u16, parse_u32, parse_u64,
+    CliError, ParseOutcome, cli_args, parse_seed_256_hex as cli_parse_seed_256_hex, parse_u64,
 };
 use carbyne_io::{IoPool, ShardId};
 use carbyne_net::SocketAddr;
@@ -98,270 +97,167 @@ pub enum CliParseError {
     UnknownFlag,
 }
 
-const FLAG_SEED: u16 = 1;
-const FLAG_SEEDS: u16 = 2;
-const FLAG_NODES: u16 = 3;
-const FLAG_SHARDS: u16 = 4;
-const FLAG_CHAOS_MS: u16 = 5;
-const FLAG_THREADS: u16 = 6;
-const FLAG_CANARY: u16 = 7;
-const FLAG_EXPLORE: u16 = 8;
-const FLAG_BENCH: u16 = 9;
-const FLAG_QUIET: u16 = 10;
-const FLAG_HELP: u16 = 11;
-const FLAG_FLAGSHIP: u16 = 12;
-const FLAG_CANARY_EVERY: u16 = 13;
-const FLAG_MEM_LEDGER: u16 = 18;
-const FLAG_STATS_EVERY: u16 = 14;
-const FLAG_NET: u16 = 15;
-const FLAG_STORAGE: u16 = 16;
+const DEFAULT_SIM_SEED_U64: u64 = 0x51A0_2026_0000_0001;
 
-/// Static [`FlagSpec`] table for `carbyne_sim`, dogfooding `carbyne::cli`.
-pub const SIM_CLI_SPECS: &[FlagSpec] = &[
-    FlagSpec::option(
-        FLAG_SEED,
-        Some(b's'),
-        "seed",
-        "HEX|DEC",
-        "Deterministic root seed (default: 0x51a0202600000001)",
-    ),
-    FlagSpec::option(
-        FLAG_SEEDS,
-        Some(b'n'),
-        "seeds",
-        "COUNT",
-        "Number of Swarm seeds to execute (default: 1)",
-    ),
-    FlagSpec::option(
-        FLAG_NODES,
-        None,
-        "nodes",
-        "M",
-        "Virtual nodes in cluster (1..16, default: 3)",
-    ),
-    FlagSpec::option(
-        FLAG_SHARDS,
-        None,
-        "shards",
-        "K",
-        "Virtual shards per node (1..16, default: 2)",
-    ),
-    FlagSpec::option(
-        FLAG_CHAOS_MS,
-        None,
-        "chaos-ms",
-        "MS",
-        "Chaos phase duration in virtual ms (default: 50)",
-    ),
-    FlagSpec::option(
-        FLAG_THREADS,
-        Some(b'j'),
-        "threads",
-        "T",
-        "Parallel worker threads for Swarm campaigns (default: 1)",
-    ),
-    FlagSpec::switch(
-        FLAG_FLAGSHIP,
-        Some(b'f'),
-        "flagship",
-        "Run Milestone 8.2 Flagship Replicated WAL + Sharded Wire/HTTP RPC workload",
-    ),
-    FlagSpec::option(
-        FLAG_CANARY_EVERY,
-        None,
-        "canary-every",
-        "N",
-        "Run Dual-Arena ASLR Canary every Nth seed (0 = disabled)",
-    ),
-    FlagSpec::switch(
-        FLAG_CANARY,
-        None,
-        "canary",
-        "Run Dual-Arena ASLR Determinism Canary on every seed",
-    ),
-    FlagSpec::option(
-        FLAG_STATS_EVERY,
-        None,
-        "stats-every",
-        "SEC",
-        "Print live stats summary every N seconds, e.g. 1, 5, 500ms (0 = disabled)",
-    ),
-    FlagSpec::switch(
-        FLAG_NET,
-        None,
-        "net",
-        "Run M6 networking Swarm workload (IpPrefixTrie + DNS + PQ TLS 1.3 + HTTP/2 batch)",
-    ),
-    FlagSpec::switch(
-        FLAG_STORAGE,
-        None,
-        "storage",
-        "Run M7 crash-safe storage Swarm workload (RecordLog + CheckpointStore + compaction)",
-    ),
-    FlagSpec::switch(
-        FLAG_EXPLORE,
-        None,
-        "explore",
-        "Run exhaustive bounded DFS schedule explorer",
-    ),
-    FlagSpec::switch(
-        FLAG_BENCH,
-        None,
-        "bench",
-        "Run 6-Level EventWheel throughput benchmark (Mev/s)",
-    ),
-    FlagSpec::switch(
-        FLAG_QUIET,
-        Some(b'q'),
-        "quiet",
-        "Suppress summary banner on success",
-    ),
-    FlagSpec::switch(
-        FLAG_MEM_LEDGER,
-        None,
-        "mem-ledger",
-        "Run each flagship seed in a fresh map and print its memory ledger as JSON Lines",
-    ),
-    FlagSpec::switch(FLAG_HELP, Some(b'h'), "help", "Print this help message"),
-];
+cli_args! {
+    /// Deterministic Multi-Node x Multi-Shard Simulation Driver
+    #[command(name = "carbyne_sim")]
+    struct SimCliArgs {
+        /// Deterministic root seed
+        #[arg(
+            short = 's',
+            value_name = "HEX|DEC",
+            default = (Seed::from_u64(DEFAULT_SIM_SEED_U64), DEFAULT_SIM_SEED_U64),
+            default_display = "0x51a0202600000001"
+        )]
+        seed: (Seed, u64),
+
+        /// Number of Swarm seeds to execute
+        #[arg(short = 'n', value_name = "COUNT", default = 1)]
+        seeds: u32,
+
+        /// Virtual nodes in cluster (1..16)
+        #[arg(value_name = "M", default = 3)]
+        nodes: u16,
+
+        /// Virtual shards per node (1..16)
+        #[arg(value_name = "K", default = 2)]
+        shards: u16,
+
+        /// Chaos phase duration in virtual ms
+        #[arg(value_name = "MS", default = 50)]
+        chaos_ms: u64,
+
+        /// Parallel worker threads for Swarm campaigns
+        #[arg(short = 'j', value_name = "T", default = 1)]
+        threads: u16,
+
+        /// Run Milestone 8.2 Flagship Replicated WAL + Sharded Wire/HTTP RPC workload
+        #[arg(flag, short = 'f')]
+        flagship: bool,
+
+        /// Run Dual-Arena ASLR Canary every Nth seed (0 = disabled)
+        #[arg(value_name = "N", default = 0)]
+        canary_every: u32,
+
+        /// Run Dual-Arena ASLR Determinism Canary on every seed
+        #[arg(flag)]
+        canary: bool,
+
+        /// Print live stats summary every N seconds, e.g. 1, 5, 500ms (0 = disabled)
+        #[arg(
+            value_name = "SEC",
+            parser = parse_stats_interval,
+            expected = "seconds or ms (e.g. 1, 5, 500ms)",
+            default = Duration::ZERO,
+            default_display = "0"
+        )]
+        stats_every: Duration,
+
+        /// Run M6 networking Swarm workload (IpPrefixTrie + DNS + PQ TLS 1.3 + HTTP/2 batch)
+        #[arg(flag)]
+        net: bool,
+
+        /// Run M7 crash-safe storage Swarm workload (RecordLog + CheckpointStore + compaction)
+        #[arg(flag)]
+        storage: bool,
+
+        /// Run exhaustive bounded DFS schedule explorer
+        #[arg(flag)]
+        explore: bool,
+
+        /// Run 6-Level EventWheel throughput benchmark (Mev/s)
+        #[arg(flag)]
+        bench: bool,
+
+        /// Suppress summary banner on success
+        #[arg(flag, short = 'q')]
+        quiet: bool,
+
+        /// Run each flagship seed in a fresh map and print its memory ledger as JSON Lines
+        #[arg(flag)]
+        mem_ledger: bool,
+    }
+}
 
 impl SimCliOptions {
     /// Parses `ProcessArgs` (`--seed 0x...`, `--seeds N`, `--nodes M`, `--shards K`,
     /// `--chaos-ms T`, `--threads J`, `--canary`, `--explore`, `--bench`, `--quiet`, `--help`)
-    /// with zero allocations via [`carbyne_cli::ArgParser`].
+    /// with zero allocations via [`carbyne_cli::cli_args!`].
     pub fn parse(args: ProcessArgs) -> Result<Self, CliParseError> {
-        let mut parser = ArgParser::from_process_args(args, SIM_CLI_SPECS);
-        Self::parse_with_parser(&mut parser)
+        Self::from_outcome(SimCliArgs::parse(args))
     }
 
     /// Parses a raw byte-string `argv` slice (including `argv[0]`) with zero allocations.
     pub fn parse_slice(argv: &[&[u8]]) -> Result<Self, CliParseError> {
-        let mut parser = ArgParser::from_slice(argv, SIM_CLI_SPECS);
-        Self::parse_with_parser(&mut parser)
+        Self::from_outcome(SimCliArgs::parse_slice(argv))
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn parse_with_parser<'a, I>(parser: &mut ArgParser<'_, 'a, I>) -> Result<Self, CliParseError>
-    where
-        I: Iterator<Item = &'a [u8]>,
-    {
-        let mut opts = Self::default();
-
-        while let Some(step) = parser.next_item() {
-            let item = step.map_err(|err| match err {
-                CliError::MissingValue { .. } => CliParseError::MissingValue,
-                CliError::InvalidValue { .. } => CliParseError::InvalidNumber,
-                CliError::UnknownLongFlag(_)
-                | CliError::UnknownShortFlag(_)
-                | CliError::UnexpectedValue { .. }
-                | CliError::UnexpectedPositional(_) => CliParseError::UnknownFlag,
-            })?;
-
-            match item {
-                CliItem::Flag { id: FLAG_HELP, .. } => {
-                    opts.mode = SimCliMode::Help;
-                    return Ok(opts);
-                }
-                CliItem::Flag {
-                    id: FLAG_SEED,
-                    value: Some(val),
-                } => {
-                    let (seed, head) = cli_parse_seed(val).ok_or(CliParseError::InvalidNumber)?;
-                    opts.seed = seed;
-                    opts.seed_u64 = head;
-                }
-                CliItem::Flag {
-                    id: FLAG_SEEDS,
-                    value: Some(val),
-                } => {
-                    opts.seed_count = parse_u32(val).ok_or(CliParseError::InvalidNumber)?.max(1);
-                }
-                CliItem::Flag {
-                    id: FLAG_NODES,
-                    value: Some(val),
-                } => {
-                    opts.nodes = parse_u16(val)
-                        .ok_or(CliParseError::InvalidNumber)?
-                        .clamp(1, 16);
-                }
-                CliItem::Flag {
-                    id: FLAG_SHARDS,
-                    value: Some(val),
-                } => {
-                    opts.shards = parse_u16(val)
-                        .ok_or(CliParseError::InvalidNumber)?
-                        .clamp(1, 16);
-                }
-                CliItem::Flag {
-                    id: FLAG_CHAOS_MS,
-                    value: Some(val),
-                } => {
-                    opts.chaos_ms = parse_u64(val).ok_or(CliParseError::InvalidNumber)?;
-                }
-                CliItem::Flag {
-                    id: FLAG_THREADS,
-                    value: Some(val),
-                } => {
-                    opts.threads = parse_u16(val)
-                        .ok_or(CliParseError::InvalidNumber)?
-                        .clamp(1, 64);
-                }
-                CliItem::Flag {
-                    id: FLAG_FLAGSHIP, ..
-                } => {
-                    opts.workload = SimWorkload::Flagship;
-                }
-                CliItem::Flag { id: FLAG_NET, .. } => {
-                    opts.workload = SimWorkload::NetM6;
-                }
-                CliItem::Flag {
-                    id: FLAG_STORAGE, ..
-                } => {
-                    opts.workload = SimWorkload::StorageM7;
-                }
-                CliItem::Flag {
-                    id: FLAG_CANARY_EVERY,
-                    value: Some(val),
-                } => {
-                    opts.canary_every = parse_u32(val).ok_or(CliParseError::InvalidNumber)?;
-                }
-                CliItem::Flag {
-                    id: FLAG_CANARY, ..
-                } => {
-                    opts.mode = SimCliMode::Canary;
-                    opts.canary_every = 1;
-                }
-                CliItem::Flag {
-                    id: FLAG_STATS_EVERY,
-                    value: Some(val),
-                } => {
-                    opts.stats_interval =
-                        parse_stats_interval(val).ok_or(CliParseError::InvalidNumber)?;
-                }
-                CliItem::Flag {
-                    id: FLAG_EXPLORE, ..
-                } => {
-                    opts.mode = SimCliMode::Explore;
-                }
-                CliItem::Flag { id: FLAG_BENCH, .. } => {
-                    opts.mode = SimCliMode::Bench;
-                }
-                CliItem::Flag {
-                    id: FLAG_MEM_LEDGER,
-                    ..
-                } => {
-                    opts.mode = SimCliMode::MemLedger;
-                }
-                CliItem::Flag { id: FLAG_QUIET, .. } => {
-                    opts.quiet = true;
-                }
-                CliItem::Flag { .. } | CliItem::Positional(_) => {
-                    return Err(CliParseError::UnknownFlag);
-                }
+    fn from_outcome(
+        outcome: Result<ParseOutcome<'_, SimCliArgs>, CliError<'_>>,
+    ) -> Result<Self, CliParseError> {
+        let parsed = match outcome {
+            Ok(ParseOutcome::Parsed(raw)) => raw,
+            Ok(ParseOutcome::Help(_) | ParseOutcome::Version(_)) => {
+                return Ok(Self {
+                    mode: SimCliMode::Help,
+                    ..Self::default()
+                });
             }
-        }
+            Err(err) => {
+                return Err(match err {
+                    CliError::MissingValue { .. } | CliError::MissingRequired { .. } => {
+                        CliParseError::MissingValue
+                    }
+                    CliError::InvalidValue { .. } => CliParseError::InvalidNumber,
+                    CliError::UnknownLongFlag(_)
+                    | CliError::UnknownShortFlag(_)
+                    | CliError::UnexpectedValue { .. }
+                    | CliError::UnexpectedPositional(_)
+                    | CliError::TooManyValues { .. }
+                    | CliError::UnknownSubcommand(_)
+                    | CliError::MissingSubcommand => CliParseError::UnknownFlag,
+                });
+            }
+        };
 
-        Ok(opts)
+        let (seed, seed_u64) = parsed.seed;
+        let workload = if parsed.storage {
+            SimWorkload::StorageM7
+        } else if parsed.net {
+            SimWorkload::NetM6
+        } else if parsed.flagship {
+            SimWorkload::Flagship
+        } else {
+            SimWorkload::Default
+        };
+
+        let (mode, canary_every) = if parsed.mem_ledger {
+            (SimCliMode::MemLedger, parsed.canary_every)
+        } else if parsed.bench {
+            (SimCliMode::Bench, parsed.canary_every)
+        } else if parsed.explore {
+            (SimCliMode::Explore, parsed.canary_every)
+        } else if parsed.canary {
+            (SimCliMode::Canary, 1)
+        } else {
+            (SimCliMode::Run, parsed.canary_every)
+        };
+
+        Ok(Self {
+            mode,
+            workload,
+            seed,
+            seed_u64,
+            seed_count: parsed.seeds.max(1),
+            nodes: parsed.nodes.clamp(1, 16),
+            shards: parsed.shards.clamp(1, 16),
+            chaos_ms: parsed.chaos_ms,
+            canary_every,
+            stats_interval: parsed.stats_every,
+            threads: parsed.threads.clamp(1, 64),
+            quiet: parsed.quiet,
+        })
     }
 }
 
@@ -443,14 +339,7 @@ pub fn format_progress_line(prog: &SwarmProgress, out: &mut ByteBuf<'_>) {
 fn write_sim_help(stream: fn(&[u8]) -> Result<(), carbyne_sys::OsError>) {
     let mut help_mem = [core::mem::MaybeUninit::uninit(); 2048];
     let mut help_buf = ByteBuf::from_uninit_slice(&mut help_mem);
-    let _ = format_help(
-        b"carbyne_sim",
-        "Deterministic Multi-Node x Multi-Shard Simulation Driver",
-        "[OPTIONS]",
-        SIM_CLI_SPECS,
-        &mut help_buf,
-    );
-
+    let _ = SimCliArgs::format_help(b"carbyne_sim", &mut help_buf);
     let _ = stream(help_buf.as_bytes());
 }
 

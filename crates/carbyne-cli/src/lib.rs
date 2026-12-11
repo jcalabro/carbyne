@@ -13,13 +13,14 @@
     )
 )]
 
-//! Zero-allocation, zero-macro command-line flag & argument parser over [`ProcessArgs`].
+//! Zero-allocation command-line flag, subcommand, and struct parser over [`ProcessArgs`].
 //!
-//! Supports table-driven long flags (`--seed 0x1234`, `--seed=0x1234`), short flags (`-s 0x1234`,
-//! `-s0x1234`), clustered short boolean switches (`-qv`), the POSIX `--` end-of-options sentinel,
-//! positional arguments, deterministic `--help` table rendering into [`ByteBuf`],
-//! and strict non-panicking typed value parsers (`u64`, `u32`, `u16`, `usize`, `i64`, `bool`,
-//! [`Seed`], [`Duration`], [`carbyne_path::PathSlice`], [`carbyne_net::IpAddr`], [`carbyne_net::SocketAddr`]).
+//! Provides both a declarative clap-style struct/enum interface ([`cli_args!`], [`cli_commands!`],
+//! [`cli_value!`]) backed by static `.rodata` [`CommandSpec`] tables and a low-level streaming
+//! [`ArgParser`] over [`FlagSpec`] tables. Supports long flags (`--seed 0x1234`, `--seed=0x1234`),
+//! short flags (`-s 0x1234`, `-s0x1234`), clustered short switches (`-qv`, `-vvv`), POSIX `--`,
+//! positionals, flattened option groups, nested subcommands, deterministic `--help` rendering into
+//! [`ByteBuf`], and strict non-panicking typed value parsers ([`FromCliValue`]).
 
 use core::fmt::{self, Write as _};
 
@@ -31,12 +32,21 @@ use carbyne_time::Duration;
 
 pub mod ansi;
 pub mod config;
+mod macros;
 pub mod render;
+pub mod schema;
 pub mod semver;
 
 pub use ansi::{AnsiColor, AnsiWriter, ColorMode, Style, strip_ansi, visible_display_width};
 pub use config::{ConfigEntry, ConfigError, ConfigSource, LayeredConfig};
 pub use render::{Align, BorderStyle, format_progress_bar, format_sparkline, render_table};
+#[doc(hidden)]
+pub use schema::__private;
+pub use schema::{
+    ArgSpec, CliArgs, CliSubcommand, CommandSpec, CounterSlot, FromCliValue, HelpPath, HelpRequest,
+    OptionalSlot, ParseOutcome, PositionalSpec, RepeatSlot, SubcommandOutcome, SubcommandSpec,
+    format_command_help, parse_command_iter, parse_process_args, parse_unit_subcommand,
+};
 pub use semver::{Comparator, ComparatorOp, SemVerError, Version, VersionReq};
 
 /// Whether a [`FlagSpec`] takes no value or requires an explicit value argument.
@@ -149,6 +159,18 @@ pub enum CliError<'a> {
 
     /// Unexpected positional argument when a command accepts none or fewer positionals.
     UnexpectedPositional(&'a [u8]),
+
+    /// A required option or positional argument was not provided.
+    MissingRequired { name: &'static str },
+
+    /// A repeatable option or positional exceeded its static [`InlineVec`](carbyne_collections::InlineVec) capacity.
+    TooManyValues { name: &'static str, max: usize },
+
+    /// Unrecognized subcommand name.
+    UnknownSubcommand(&'a [u8]),
+
+    /// Command requires a subcommand, but none was provided.
+    MissingSubcommand,
 }
 
 impl fmt::Display for CliError<'_> {
@@ -203,6 +225,20 @@ impl fmt::Display for CliError<'_> {
                 write_lossy_ascii(f, pos)?;
                 f.write_str("'")
             }
+            Self::MissingRequired { name } => {
+                f.write_str("missing required argument '")?;
+                f.write_str(name)?;
+                f.write_str("'")
+            }
+            Self::TooManyValues { name, max } => {
+                write!(f, "too many values for '{name}' (maximum {max})")
+            }
+            Self::UnknownSubcommand(cmd) => {
+                f.write_str("unknown subcommand '")?;
+                write_lossy_ascii(f, cmd)?;
+                f.write_str("'")
+            }
+            Self::MissingSubcommand => f.write_str("missing required subcommand"),
         }
     }
 }

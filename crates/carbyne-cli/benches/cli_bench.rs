@@ -7,8 +7,29 @@ use core::hint::black_box;
 use core::mem::MaybeUninit;
 
 use carbyne_bytes::ByteBuf;
-use carbyne_cli::{Align, BorderStyle, Version, VersionReq, render_table, strip_ansi};
+use carbyne_cli::{
+    Align, BorderStyle, ParseOutcome, Version, VersionReq, cli_args, render_table, strip_ansi,
+};
+use carbyne_collections::InlineVec;
 use carbyne_sys::{ProcessArgs, monotonic_nanos};
+
+cli_args! {
+    #[derive(Debug)]
+    struct BenchCli<'a> {
+        #[arg(short = 'p', default = 8080)]
+        port: u16,
+        #[arg(short = 's', default = 4)]
+        shards: u16,
+        #[arg(flag)]
+        tls: bool,
+        #[arg(count, short = 'v')]
+        verbose: u8,
+        #[arg(repeat)]
+        cert: InlineVec<&'a [u8], 4>,
+        #[arg(opt)]
+        bind: Option<&'a str>,
+    }
+}
 
 carbyne_sys::entry!(main);
 
@@ -101,6 +122,33 @@ fn main(args: ProcessArgs) -> i32 {
         b"render_table_3x4",
         monotonic_nanos().unwrap_or(0).saturating_sub(t2),
         table_iters,
+    );
+
+    let sample_argv: &[&[u8]] = &[
+        b"bench_app",
+        b"-vv",
+        b"-p",
+        b"8443",
+        b"--shards=8",
+        b"--tls",
+        b"--cert",
+        b"a.pem",
+        b"--cert=b.pem",
+        b"--bind",
+        b"127.0.0.1:8443",
+    ];
+    let t3 = monotonic_nanos().unwrap_or(0);
+    for _ in 0..iters {
+        let Ok(ParseOutcome::Parsed(parsed)) = BenchCli::parse_slice(black_box(sample_argv)) else {
+            return 1;
+        };
+        let _ = black_box(parsed);
+    }
+
+    report(
+        b"declarative_cli_parse",
+        monotonic_nanos().unwrap_or(0).saturating_sub(t3),
+        iters,
     );
 
     0

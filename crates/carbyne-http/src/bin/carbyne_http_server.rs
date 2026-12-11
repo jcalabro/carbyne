@@ -24,13 +24,12 @@ mod os_server {
     use core::ffi::CStr;
     use core::fmt::Write as _;
     use core::mem::MaybeUninit;
+    use core::num::{NonZeroU16, NonZeroU32};
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use carbyne_alloc::MemoryMap;
     use carbyne_bytes::{ByteBuf, InlineStr};
-    use carbyne_cli::{
-        ArgParser, CliItem, FlagSpec, format_error, format_help, parse_u16, parse_u32, parse_utf8,
-    };
+    use carbyne_cli::{ParseOutcome, cli_args, format_error};
     use carbyne_collections::InlineVec;
     use carbyne_crypto::Ed25519SigningKey;
     use carbyne_encoding::base64;
@@ -65,239 +64,11 @@ mod os_server {
     static HTTP_REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
     static CIDR_DENIED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-    const FLAG_PORT: u16 = 1;
-    const FLAG_SHARDS: u16 = 2;
-    const FLAG_TLS: u16 = 3;
-    const FLAG_CA_OUT: u16 = 4;
-    const FLAG_ALLOW_CIDR: u16 = 5;
-    const FLAG_HELP: u16 = 6;
-    const FLAG_CERT: u16 = 7;
-    const FLAG_KEY: u16 = 8;
-    const FLAG_WS: u16 = 9;
-    const FLAG_MEM_LEDGER: u16 = 10;
-    const FLAG_MAX_CONNS: u16 = 11;
-    const FLAG_H2_SESSIONS: u16 = 12;
-    const FLAG_TLS_HANDSHAKES: u16 = 13;
-    const FLAG_TLS_RX_SCRATCH: u16 = 14;
-    const FLAG_IO_BUFS: u16 = 15;
-    const FLAG_SHARD_MIB: u16 = 16;
-    const FLAG_MAX_TASKS: u16 = 17;
-    const FLAG_TASKS_256B: u16 = 18;
-    const FLAG_TASKS_1K: u16 = 19;
-    const FLAG_TASKS_4K: u16 = 20;
-    const FLAG_IO_BUF_KIB: u16 = 21;
-    const FLAG_MAX_INFLIGHT_IO: u16 = 22;
-    const FLAG_LARGE_BUFS: u16 = 23;
-    const FLAG_LARGE_BUF_KIB: u16 = 24;
-    const FLAG_IDLE_HOLD_PCT: u16 = 25;
-    const FLAG_MAX_TIMERS: u16 = 26;
-    const FLAG_BUF_WAIT_MS: u16 = 27;
-    const FLAG_ADMIT_PER_TICK: u16 = 28;
-    const FLAG_IDLE_HOLD_BACKLOG: u16 = 29;
-
     /// Per-shard allowance for what this binary carves besides `ServerPools`.
     const APP_MISC_BYTES: usize = 1024 * 1024;
 
     /// Period between per-shard memory-ledger snapshots.
     const LEDGER_INTERVAL_NS: u64 = 250_000_000;
-
-    const FLAGS: &[FlagSpec] = &[
-        FlagSpec::option(
-            FLAG_PORT,
-            Some(b'p'),
-            "port",
-            "PORT",
-            "TCP listen port (0 for ephemeral, default 8080)",
-        ),
-        FlagSpec::option(
-            FLAG_SHARDS,
-            Some(b's'),
-            "shards",
-            "N",
-            "Number of worker shards (default 4)",
-        ),
-        FlagSpec::switch(
-            FLAG_TLS,
-            None,
-            "tls",
-            "Enable PQ-first TLS 1.3 (X25519MLKEM768) + ALPN h2/http/1.1",
-        ),
-        FlagSpec::option(
-            FLAG_CERT,
-            None,
-            "cert",
-            "PEM",
-            "Load server certificate chain PEM (repeatable with matching --key)",
-        ),
-        FlagSpec::option(
-            FLAG_KEY,
-            None,
-            "key",
-            "PEM",
-            "Load PKCS#8/SEC1 private key PEM (repeatable: ML-DSA, Ed25519, ECDSA-P256/P384)",
-        ),
-        FlagSpec::option(
-            FLAG_CA_OUT,
-            None,
-            "ca-out",
-            "PATH",
-            "Write generated ephemeral root CA PEM to PATH (with --tls)",
-        ),
-        FlagSpec::switch(
-            FLAG_WS,
-            None,
-            "ws",
-            "Serve RFC 6455 WebSocket echo (ws://, or PQ wss:// with --tls)",
-        ),
-        FlagSpec::option(
-            FLAG_ALLOW_CIDR,
-            None,
-            "allow-cidr",
-            "CIDR",
-            "Restrict X-Forwarded-For/client IP via carbyne-net IpPrefixTrie",
-        ),
-        FlagSpec::option(
-            FLAG_MAX_CONNS,
-            None,
-            "max-conns",
-            "N",
-            "Per-shard connection target; every size below derives from it (default 10000)",
-        ),
-        FlagSpec::option(
-            FLAG_H2_SESSIONS,
-            None,
-            "h2-sessions",
-            "N",
-            "Per-shard HTTP/2 session slots (default: max-conns / 4)",
-        ),
-        FlagSpec::option(
-            FLAG_TLS_HANDSHAKES,
-            None,
-            "tls-handshakes",
-            "N",
-            "Per-shard concurrent TLS handshake slots (default: max-conns / 16)",
-        ),
-        FlagSpec::option(
-            FLAG_TLS_RX_SCRATCH,
-            None,
-            "tls-rx-scratch",
-            "N",
-            "Per-shard TLS receive scratch slots (default: max-conns / 8)",
-        ),
-        FlagSpec::option(
-            FLAG_IO_BUFS,
-            None,
-            "io-bufs",
-            "N",
-            "Per-shard I/O buffers; a busy connection holds 2, or 3 with TLS (default: max-conns / 4, at least 2048 or 3 per connection)",
-        ),
-        FlagSpec::option(
-            FLAG_IO_BUF_KIB,
-            None,
-            "io-buf-kib",
-            "KIB",
-            "Size of each I/O buffer in KiB, a multiple of 4 (default 24)",
-        ),
-        FlagSpec::option(
-            FLAG_LARGE_BUFS,
-            None,
-            "large-bufs",
-            "N",
-            "Per-shard large buffers for bodies over one I/O buffer (default 16)",
-        ),
-        FlagSpec::option(
-            FLAG_LARGE_BUF_KIB,
-            None,
-            "large-buf-kib",
-            "KIB",
-            "Size of each large buffer, the largest buffered body (default 1024)",
-        ),
-        FlagSpec::option(
-            FLAG_IDLE_HOLD_PCT,
-            None,
-            "idle-hold-pct",
-            "PCT",
-            "Idle connections keep buffers while this share of them is free (default 50)",
-        ),
-        FlagSpec::option(
-            FLAG_BUF_WAIT_MS,
-            None,
-            "buf-wait-ms",
-            "MS",
-            "How long a request waits for I/O buffers before its connection is dropped (default 1000)",
-        ),
-        FlagSpec::option(
-            FLAG_ADMIT_PER_TICK,
-            None,
-            "admit-per-tick",
-            "N",
-            "New requests and connections a shard lets in per tick; 0 lets all in at once (default 64)",
-        ),
-        FlagSpec::option(
-            FLAG_IDLE_HOLD_BACKLOG,
-            None,
-            "idle-hold-backlog",
-            "N",
-            "Idle connections keep buffers while at most this many admissions wait (default 384)",
-        ),
-        FlagSpec::option(
-            FLAG_MAX_TASKS,
-            None,
-            "max-tasks",
-            "N",
-            "Per-shard task limit (default: max-conns + 64)",
-        ),
-        FlagSpec::option(
-            FLAG_MAX_INFLIGHT_IO,
-            None,
-            "max-inflight-io",
-            "N",
-            "Per-shard in-flight I/O limit (default: max-tasks * 5 / 4)",
-        ),
-        FlagSpec::option(
-            FLAG_MAX_TIMERS,
-            None,
-            "max-timers",
-            "N",
-            "Per-shard sleeps and queued waits; I/O deadlines are separate (default: max-conns + 256)",
-        ),
-        FlagSpec::option(
-            FLAG_TASKS_256B,
-            None,
-            "tasks-256b",
-            "N",
-            "Per-shard 256 B task frames (default 64)",
-        ),
-        FlagSpec::option(
-            FLAG_TASKS_1K,
-            None,
-            "tasks-1k",
-            "N",
-            "Per-shard 1 KiB task frames (default: max-tasks cleartext, 64 TLS)",
-        ),
-        FlagSpec::option(
-            FLAG_TASKS_4K,
-            None,
-            "tasks-4k",
-            "N",
-            "Per-shard 4 KiB task frames (default: max-tasks TLS or --ws, 64 cleartext)",
-        ),
-        FlagSpec::option(
-            FLAG_SHARD_MIB,
-            None,
-            "shard-mib",
-            "MIB",
-            "Per-shard arena size in MiB (default: measured runtime + server pools + 1 MiB)",
-        ),
-        FlagSpec::option(
-            FLAG_MEM_LEDGER,
-            None,
-            "mem-ledger",
-            "PATH",
-            "Write memory-ledger JSON Lines snapshots to PATH (needs the mem-ledger feature)",
-        ),
-        FlagSpec::switch(FLAG_HELP, Some(b'h'), "help", "Print usage and exit"),
-    ];
 
     #[derive(Clone, Copy)]
     enum Route {
@@ -419,42 +190,140 @@ mod os_server {
 
     const MAX_CLI_IDENTITIES: usize = 8;
 
-    struct CliOpts<'a> {
-        port: u16,
-        max_shards: u16,
-        tls: bool,
-        ws: bool,
-        cert_paths: InlineVec<&'a [u8], MAX_CLI_IDENTITIES>,
-        key_paths: InlineVec<&'a [u8], MAX_CLI_IDENTITIES>,
-        ca_out: Option<&'a [u8]>,
-        allow_cidr: Option<&'a str>,
-        mem_ledger: Option<&'a [u8]>,
-        sizing: Sizing,
-        show_help: bool,
+    cli_args! {
+        /// Multi-shard HTTP/1.1, HTTP/2, WebSocket, and PQ-first TLS 1.3 server
+        #[command(name = "carbyne_http_server")]
+        struct CliOpts<'a> {
+            /// TCP listen port (0 for ephemeral)
+            #[arg(opt, short = 'p', value_name = "PORT")]
+            port: Option<u16>,
+
+            /// Number of worker shards
+            #[arg(opt, short = 's', long = "shards", value_name = "N")]
+            max_shards: Option<NonZeroU16>,
+
+            /// Enable PQ-first TLS 1.3 (X25519MLKEM768) + ALPN h2/http/1.1
+            #[arg(flag)]
+            tls: bool,
+
+            /// Load server certificate chain PEM (repeatable with matching --key)
+            #[arg(repeat, long = "cert", value_name = "PEM")]
+            cert_paths: InlineVec<&'a [u8], MAX_CLI_IDENTITIES>,
+
+            /// Load PKCS#8/SEC1 private key PEM (repeatable: ML-DSA, Ed25519, ECDSA-P256/P384)
+            #[arg(repeat, long = "key", value_name = "PEM")]
+            key_paths: InlineVec<&'a [u8], MAX_CLI_IDENTITIES>,
+
+            /// Write generated ephemeral root CA PEM to PATH (with --tls)
+            #[arg(opt, value_name = "PATH")]
+            ca_out: Option<&'a [u8]>,
+
+            /// Serve RFC 6455 WebSocket echo (ws://, or PQ wss:// with --tls)
+            #[arg(flag)]
+            ws: bool,
+
+            /// Restrict X-Forwarded-For/client IP via carbyne-net IpPrefixTrie
+            #[arg(opt, value_name = "CIDR")]
+            allow_cidr: Option<IpNet>,
+
+            /// Per-shard sizing options
+            #[arg(flatten)]
+            sizing: Sizing,
+
+            /// Write memory-ledger JSON Lines snapshots to PATH (needs the mem-ledger feature)
+            #[arg(opt, value_name = "PATH")]
+            mem_ledger: Option<&'a [u8]>,
+
+            /// Optional positional TCP listen port (default 8080)
+            #[arg(pos, opt, value_name = "PORT")]
+            pos_port: Option<u16>,
+
+            /// Optional positional worker shard count (default 4)
+            #[arg(pos, opt, value_name = "SHARDS")]
+            pos_shards: Option<NonZeroU16>,
+        }
     }
 
-    /// Per-shard sizing flags. Whatever is not given is derived in [`Sizing::plan`].
-    #[derive(Clone, Copy, Default)]
-    struct Sizing {
-        max_conns: Option<u32>,
-        h2_sessions: Option<u32>,
-        tls_handshakes: Option<u32>,
-        tls_rx_scratch: Option<u32>,
-        io_bufs: Option<u32>,
-        io_buf_kib: Option<u32>,
-        large_bufs: Option<u32>,
-        large_buf_kib: Option<u32>,
-        idle_hold_pct: Option<u32>,
-        max_tasks: Option<u32>,
-        max_inflight_io: Option<u32>,
-        max_timers: Option<u32>,
-        buf_wait_ms: Option<u32>,
-        admit_per_tick: Option<u32>,
-        idle_hold_backlog: Option<u32>,
-        tasks_256b: Option<u32>,
-        tasks_1k: Option<u32>,
-        tasks_4k: Option<u32>,
-        shard_mib: Option<u32>,
+    cli_args! {
+        /// Per-shard sizing flags. Whatever is not given is derived in [`Sizing::plan`].
+        #[derive(Clone, Copy, Default)]
+        struct Sizing {
+            /// Per-shard connection target; every size below derives from it (default 10000)
+            #[arg(opt, value_name = "N")]
+            max_conns: Option<NonZeroU32>,
+
+            /// Per-shard HTTP/2 session slots (default: max-conns / 4)
+            #[arg(opt, value_name = "N")]
+            h2_sessions: Option<u32>,
+
+            /// Per-shard concurrent TLS handshake slots (default: max-conns / 16)
+            #[arg(opt, value_name = "N")]
+            tls_handshakes: Option<NonZeroU32>,
+
+            /// Per-shard TLS receive scratch slots (default: max-conns / 8)
+            #[arg(opt, value_name = "N")]
+            tls_rx_scratch: Option<NonZeroU32>,
+
+            /// Per-shard I/O buffers; a busy connection holds 2, or 3 with TLS (default: max-conns / 4, at least 2048 or 3 per connection)
+            #[arg(opt, value_name = "N")]
+            io_bufs: Option<NonZeroU32>,
+
+            /// Size of each I/O buffer in KiB, a multiple of 4 (default 24)
+            #[arg(opt, value_name = "KIB")]
+            io_buf_kib: Option<NonZeroU32>,
+
+            /// Per-shard large buffers for bodies over one I/O buffer (default 16)
+            #[arg(opt, value_name = "N")]
+            large_bufs: Option<u32>,
+
+            /// Size of each large buffer, the largest buffered body (default 1024)
+            #[arg(opt, value_name = "KIB")]
+            large_buf_kib: Option<NonZeroU32>,
+
+            /// Idle connections keep buffers while this share of them is free (default 50)
+            #[arg(opt, value_name = "PCT")]
+            idle_hold_pct: Option<u32>,
+
+            /// How long a request waits for I/O buffers before its connection is dropped (default 1000)
+            #[arg(opt, value_name = "MS")]
+            buf_wait_ms: Option<u32>,
+
+            /// New requests and connections a shard lets in per tick; 0 lets all in at once (default 64)
+            #[arg(opt, value_name = "N")]
+            admit_per_tick: Option<u32>,
+
+            /// Idle connections keep buffers while at most this many admissions wait (default 384)
+            #[arg(opt, value_name = "N")]
+            idle_hold_backlog: Option<u32>,
+
+            /// Per-shard task limit (default: max-conns + 64)
+            #[arg(opt, value_name = "N")]
+            max_tasks: Option<NonZeroU32>,
+
+            /// Per-shard in-flight I/O limit (default: max-tasks * 5 / 4)
+            #[arg(opt, value_name = "N")]
+            max_inflight_io: Option<NonZeroU32>,
+
+            /// Per-shard sleeps and queued waits; I/O deadlines are separate (default: max-conns + 256)
+            #[arg(opt, value_name = "N")]
+            max_timers: Option<NonZeroU32>,
+
+            /// Per-shard 256 B task frames (default 64)
+            #[arg(opt, value_name = "N")]
+            tasks_256b: Option<NonZeroU32>,
+
+            /// Per-shard 1 KiB task frames (default: max-tasks cleartext, 64 TLS)
+            #[arg(opt, value_name = "N")]
+            tasks_1k: Option<NonZeroU32>,
+
+            /// Per-shard 4 KiB task frames (default: max-tasks TLS or --ws, 64 cleartext)
+            #[arg(opt, value_name = "N")]
+            tasks_4k: Option<NonZeroU32>,
+
+            /// Per-shard arena size in MiB (default: measured runtime + server pools + 1 MiB)
+            #[arg(opt, value_name = "MIB")]
+            shard_mib: Option<NonZeroU32>,
+        }
     }
 
     /// Resolved sizes for one shard.
@@ -482,50 +351,6 @@ mod os_server {
     const SERVICE_TASKS: u32 = 64;
 
     impl Sizing {
-        /// `false` when `n` is not a valid value for `flag`.
-        const fn apply(&mut self, flag: u16, n: u32) -> bool {
-            // Zero is a size only where it means "none".
-            if n == 0
-                && !matches!(
-                    flag,
-                    FLAG_H2_SESSIONS
-                        | FLAG_LARGE_BUFS
-                        | FLAG_IDLE_HOLD_PCT
-                        | FLAG_BUF_WAIT_MS
-                        | FLAG_ADMIT_PER_TICK
-                        | FLAG_IDLE_HOLD_BACKLOG
-                )
-            {
-                return false;
-            }
-
-            let slot = match flag {
-                FLAG_MAX_CONNS => &mut self.max_conns,
-                FLAG_H2_SESSIONS => &mut self.h2_sessions,
-                FLAG_TLS_HANDSHAKES => &mut self.tls_handshakes,
-                FLAG_TLS_RX_SCRATCH => &mut self.tls_rx_scratch,
-                FLAG_IO_BUFS => &mut self.io_bufs,
-                FLAG_IO_BUF_KIB => &mut self.io_buf_kib,
-                FLAG_LARGE_BUFS => &mut self.large_bufs,
-                FLAG_LARGE_BUF_KIB => &mut self.large_buf_kib,
-                FLAG_IDLE_HOLD_PCT => &mut self.idle_hold_pct,
-                FLAG_MAX_TASKS => &mut self.max_tasks,
-                FLAG_MAX_INFLIGHT_IO => &mut self.max_inflight_io,
-                FLAG_MAX_TIMERS => &mut self.max_timers,
-                FLAG_BUF_WAIT_MS => &mut self.buf_wait_ms,
-                FLAG_ADMIT_PER_TICK => &mut self.admit_per_tick,
-                FLAG_IDLE_HOLD_BACKLOG => &mut self.idle_hold_backlog,
-                FLAG_TASKS_256B => &mut self.tasks_256b,
-                FLAG_TASKS_1K => &mut self.tasks_1k,
-                FLAG_TASKS_4K => &mut self.tasks_4k,
-                FLAG_SHARD_MIB => &mut self.shard_mib,
-                _ => return false,
-            };
-
-            *slot = Some(n);
-            true
-        }
-
         /// Sizes a shard for `--max-conns` concurrent connections, most of them idle at any
         /// instant. The ratios come from ledger measurements of this server under load:
         ///
@@ -538,35 +363,41 @@ mod os_server {
         ///   (18 KiB) for one split record, so both are a fraction of the session count.
         fn plan(&self, tls: bool, ws: bool) -> ShardPlan {
             let default_conns = if ws { 32 } else { 10_000 };
-            let conns = self.max_conns.unwrap_or(default_conns).max(1);
+            let conns = self.max_conns.map_or(default_conns, NonZeroU32::get);
             let max_tasks = self
                 .max_tasks
-                .unwrap_or_else(|| conns.saturating_add(SERVICE_TASKS));
+                .map_or_else(|| conns.saturating_add(SERVICE_TASKS), NonZeroU32::get);
             let max_inflight_io = self
                 .max_inflight_io
-                .unwrap_or_else(|| max_tasks.saturating_add(max_tasks / 4));
+                .map_or_else(|| max_tasks.saturating_add(max_tasks / 4), NonZeroU32::get);
 
             let big_frames = tls || ws;
             let task_slabs = InlineSlabConfig::new(
-                self.tasks_256b.unwrap_or(SERVICE_TASKS),
-                self.tasks_1k.unwrap_or(if big_frames && !ws {
-                    SERVICE_TASKS
-                } else {
-                    max_tasks
-                }),
-                self.tasks_4k
-                    .unwrap_or(if big_frames { max_tasks } else { SERVICE_TASKS }),
+                self.tasks_256b.map_or(SERVICE_TASKS, NonZeroU32::get),
+                self.tasks_1k.map_or(
+                    if big_frames && !ws {
+                        SERVICE_TASKS
+                    } else {
+                        max_tasks
+                    },
+                    NonZeroU32::get,
+                ),
+                self.tasks_4k.map_or(
+                    if big_frames { max_tasks } else { SERVICE_TASKS },
+                    NonZeroU32::get,
+                ),
             );
 
             // Up to 2048 buffers a busy TLS connection gets its full three (read, write,
             // ciphertext); beyond that the pool grows with a quarter of the connections.
-            let io_bufs = self
-                .io_bufs
-                .unwrap_or_else(|| (conns / 4).max(conns.saturating_mul(3).min(2048)));
+            let io_bufs = self.io_bufs.map_or_else(
+                || (conns / 4).max(conns.saturating_mul(3).min(2048)),
+                NonZeroU32::get,
+            );
             let io_pool = IoPoolConfig::page_4k(
                 u16::try_from(io_bufs).unwrap_or(u16::MAX),
                 self.io_buf_kib
-                    .unwrap_or(DEFAULT_IO_BUF_KIB)
+                    .map_or(DEFAULT_IO_BUF_KIB, NonZeroU32::get)
                     .saturating_mul(1024),
             );
 
@@ -578,12 +409,15 @@ mod os_server {
                 tls_sessions: tls_conns,
                 tls_handshakes: self
                     .tls_handshakes
-                    .unwrap_or_else(|| (tls_conns / 16).max(16).min(tls_conns)),
+                    .map_or_else(|| (tls_conns / 16).max(16).min(tls_conns), NonZeroU32::get),
                 tls_rx_scratch: self
                     .tls_rx_scratch
-                    .unwrap_or_else(|| (tls_conns / 8).max(64).min(tls_conns)),
+                    .map_or_else(|| (tls_conns / 8).max(64).min(tls_conns), NonZeroU32::get),
                 large_bufs: u16::try_from(self.large_bufs.unwrap_or(16)).unwrap_or(u16::MAX),
-                large_buf_bytes: self.large_buf_kib.unwrap_or(1024).saturating_mul(1024),
+                large_buf_bytes: self
+                    .large_buf_kib
+                    .map_or(1024, NonZeroU32::get)
+                    .saturating_mul(1024),
                 buf_waiters: conns,
             };
 
@@ -604,7 +438,9 @@ mod os_server {
                 max_tasks,
                 max_inflight_io,
                 // A connection queued for a TLS handshake slot holds one timer for its deadline.
-                max_timers: self.max_timers.unwrap_or_else(|| conns.saturating_add(256)),
+                max_timers: self
+                    .max_timers
+                    .map_or_else(|| conns.saturating_add(256), NonZeroU32::get),
                 task_slabs,
             }
         }
@@ -627,115 +463,6 @@ mod os_server {
                 self.pools.tls_rx_scratch.max(16),
             )
         }
-    }
-
-    fn parse_cli(args: ProcessArgs) -> Result<CliOpts<'static>, i32> {
-        let mut opts = CliOpts {
-            port: 8080,
-            max_shards: 4,
-            tls: false,
-            ws: false,
-            cert_paths: InlineVec::new(),
-            key_paths: InlineVec::new(),
-            ca_out: None,
-            allow_cidr: None,
-            mem_ledger: None,
-            sizing: Sizing::default(),
-            show_help: false,
-        };
-
-        let mut parser = ArgParser::from_process_args(args, FLAGS);
-        let mut pos_idx = 0u8;
-        while let Some(item) = parser.next_item() {
-            match item {
-                Ok(CliItem::Flag { id, value }) => match id {
-                    FLAG_PORT => {
-                        let Some(v) = value.and_then(parse_u16) else {
-                            let _ = carbyne_sys::write_stderr_all(b"invalid --port value\n");
-                            return Err(2);
-                        };
-
-                        opts.port = v;
-                    }
-                    FLAG_SHARDS => {
-                        let Some(v) = value.and_then(parse_u16).filter(|&s| s >= 1) else {
-                            let _ = carbyne_sys::write_stderr_all(b"invalid --shards value\n");
-                            return Err(2);
-                        };
-
-                        opts.max_shards = v;
-                    }
-                    FLAG_TLS => opts.tls = true,
-                    FLAG_WS => opts.ws = true,
-                    FLAG_CERT => {
-                        let Some(v) = value else {
-                            return Err(2);
-                        };
-
-                        if opts.cert_paths.try_push(v).is_err() {
-                            let _ = carbyne_sys::write_stderr_all(b"too many --cert flags\n");
-                            return Err(2);
-                        }
-                    }
-                    FLAG_KEY => {
-                        let Some(v) = value else {
-                            return Err(2);
-                        };
-
-                        if opts.key_paths.try_push(v).is_err() {
-                            let _ = carbyne_sys::write_stderr_all(b"too many --key flags\n");
-                            return Err(2);
-                        }
-                    }
-                    FLAG_CA_OUT => opts.ca_out = value,
-                    FLAG_MEM_LEDGER => opts.mem_ledger = value,
-                    FLAG_MAX_CONNS..=FLAG_IDLE_HOLD_BACKLOG => {
-                        let parsed = value.and_then(parse_u32);
-                        if !parsed.is_some_and(|n| opts.sizing.apply(id, n)) {
-                            let _ = carbyne_sys::write_stderr_all(b"invalid sizing flag value\n");
-                            return Err(2);
-                        }
-                    }
-                    FLAG_ALLOW_CIDR => {
-                        let Some(s) = value.and_then(parse_utf8) else {
-                            let _ = carbyne_sys::write_stderr_all(b"invalid --allow-cidr UTF-8\n");
-                            return Err(2);
-                        };
-
-                        opts.allow_cidr = Some(s);
-                    }
-                    FLAG_HELP => {
-                        opts.show_help = true;
-                        return Ok(opts);
-                    }
-                    _ => {}
-                },
-                Ok(CliItem::Positional(arg)) => {
-                    if pos_idx == 0
-                        && let Some(p16) = parse_u16(arg)
-                    {
-                        opts.port = p16;
-                        pos_idx = 1;
-                    } else if pos_idx == 1
-                        && let Some(s16) = parse_u16(arg)
-                        && s16 >= 1
-                    {
-                        opts.max_shards = s16;
-                        pos_idx = 2;
-                    }
-                }
-                Err(err) => {
-                    let mut raw = [MaybeUninit::<u8>::uninit(); 256];
-                    let mut bb = ByteBuf::from_uninit_slice(&mut raw);
-                    let _ = format_error(err, &mut bb);
-                    let _ = bb.put_u8(b'\n');
-                    let _ = carbyne_sys::write_stderr_all(bb.as_bytes());
-                    return Err(2);
-                }
-            }
-        }
-
-        Ok(opts)
     }
 
     fn open_ledger_file(path: &[u8]) -> Result<Fd, ()> {
@@ -1017,25 +744,34 @@ mod os_server {
 
     #[allow(clippy::too_many_lines)]
     pub(crate) fn run(args: ProcessArgs) -> i32 {
-        let opts = match parse_cli(args) {
-            Ok(o) => o,
-            Err(code) => return code,
+        let opts = match CliOpts::parse(args) {
+            Ok(ParseOutcome::Parsed(o)) => o,
+            Ok(ParseOutcome::Help(help)) => {
+                let mut hraw = [MaybeUninit::<u8>::uninit(); 4096];
+                let mut hbb = ByteBuf::from_uninit_slice(&mut hraw);
+                let _ = help.format(&mut hbb);
+                let _ = carbyne_sys::write_stdout_all(hbb.as_bytes());
+                return 0;
+            }
+            Ok(ParseOutcome::Version(ver)) => {
+                let _ = carbyne_sys::write_stdout_all(ver.as_bytes());
+                let _ = carbyne_sys::write_stdout_all(b"\n");
+                return 0;
+            }
+            Err(err) => {
+                let mut raw = [MaybeUninit::<u8>::uninit(); 256];
+                let mut bb = ByteBuf::from_uninit_slice(&mut raw);
+                let _ = format_error(err, &mut bb);
+                let _ = carbyne_sys::write_stderr_all(bb.as_bytes());
+                return 2;
+            }
         };
 
-        if opts.show_help {
-            let mut hraw = [MaybeUninit::<u8>::uninit(); 1536];
-            let mut hbb = ByteBuf::from_uninit_slice(&mut hraw);
-            let _ = format_help(
-                b"carbyne_http_server",
-                "Multi-shard HTTP/1.1, HTTP/2, WebSocket, and PQ-first TLS 1.3 server",
-                "[--port PORT] [--shards N] [--tls] [--cert PEM --key PEM] [--ca-out PATH] [--ws] [--allow-cidr CIDR]",
-                FLAGS,
-                &mut hbb,
-            );
-
-            let _ = carbyne_sys::write_stdout_all(hbb.as_bytes());
-            return 0;
-        }
+        let port = opts.port.or(opts.pos_port).unwrap_or(8080);
+        let max_shards = opts
+            .max_shards
+            .or(opts.pos_shards)
+            .map_or(4, NonZeroU16::get);
 
         let clock = OsClock::from_args(args);
         let cert_paths = opts.cert_paths;
@@ -1112,21 +848,11 @@ mod os_server {
             None
         };
 
-        // Validate optional `--allow-cidr` up front before spawning shards.
-        let parsed_cidr: Option<IpNet> = if let Some(s) = opts.allow_cidr {
-            if let Ok(net) = IpNet::parse_str(s) {
-                Some(net)
-            } else {
-                let _ = carbyne_sys::write_stderr_all(b"invalid --allow-cidr value\n");
-                return 2;
-            }
-        } else {
-            None
-        };
+        let parsed_cidr: Option<IpNet> = opts.allow_cidr;
 
         let mut cfg = ShardedConfig::for_args(
             &args,
-            opts.max_shards,
+            max_shards,
             Seed::from_u64(0x4854_5450_2026),
             TimerPrecision::Precise,
         );
@@ -1143,7 +869,7 @@ mod os_server {
         cfg.reactor.shard.inline_slabs = plan.task_slabs;
 
         cfg.shard_arena_bytes = if let Some(mib) = opts.sizing.shard_mib {
-            (mib as usize).saturating_mul(1024 * 1024)
+            (mib.get() as usize).saturating_mul(1024 * 1024)
         } else if ws_mode {
             // WebSocket pools are carved by this binary, not `ServerPools`; keep the old budget.
             32 * 1024 * 1024
@@ -1180,12 +906,12 @@ mod os_server {
         };
         let ledger_start_ns = carbyne_sys::monotonic_nanos().unwrap_or(0);
 
-        let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, opts.port));
+        let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
         // Room for every shard's connections to arrive at once; the kernel clamps this to
         // `net.core.somaxconn`.
         let listen_backlog = plan
             .conns
-            .saturating_mul(u32::from(opts.max_shards))
+            .saturating_mul(u32::from(max_shards))
             .clamp(1024, 65_535);
         let Ok(shared_listener) = SharedTcpListener::bind(bind_addr, listen_backlog) else {
             let _ = carbyne_sys::write_stderr_all(b"failed to bind TCP listener\n");
