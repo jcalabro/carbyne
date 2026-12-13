@@ -25,6 +25,8 @@ exclude_globs = [
     "crates/carbyne-runtime/src/kqueue_reactor.rs",
     # Linux hugetlbfs mapping requires host `vm.nr_hugepages` kernel configuration.
     "crates/carbyne-alloc/src/platform.rs",
+    # Stand-ins compiled out by `mem-ledger`, which carbyne-alloc mutation runs switch on.
+    "crates/carbyne-alloc/src/ledger_off.rs",
 ]
 
 exclude_re = [
@@ -34,11 +36,11 @@ exclude_re = [
     # --- carbyne-alloc ---
     # Unwind cleanup guard is unreachable under `-C panic=abort`.
     "crates/carbyne-alloc/src/lib\\.rs:.*InitGuard",
-    # Equivalent fast-path guard: `fill_bytes(_, 0, 0)` is a no-op for ZST/empty slices.
-    "crates/carbyne-alloc/src/lib\\.rs:.*(replace && with \\|\\||replace > with >=).*in zero_init_slice",
-    # Redundant defense-in-depth `MAX_ALLOC_BYTES` check also enforced by `split_raw`.
+    # Redundant defense-in-depth `MAX_ALLOC_BYTES` check also enforced by `carve`.
     "crates/carbyne-alloc/src/arena\\.rs:.*replace > with (==|>=) in Arena<.*>::split_array",
     "crates/carbyne-alloc/src/arena\\.rs:.*checked_slice_bytes",
+    # Equivalent ZST guard: it only skips a loop of no-op writes.
+    "crates/carbyne-alloc/src/arena\\.rs:.*replace > with >= in Arena<.*>::alloc_copied_aligned",
     # Equivalent zero-length chunk guard in `ensure_chunks_fit`.
     "crates/carbyne-alloc/src/arena\\.rs:.*replace > with >= in Arena<.*>::ensure_chunks_fit",
     # `#[cfg(miri)]` poison/mapping blocks are inactive in non-Miri host builds.
@@ -58,10 +60,13 @@ exclude_re = [
     "crates/carbyne-alloc/src/map\\.rs:.*UnmapGuard",
     "crates/carbyne-alloc/src/map\\.rs:.*MemoryMap::set_virgin_zeroed",
     "crates/carbyne-alloc/src/map\\.rs:.*MemoryMap::unmap ->",
-    # Equivalent fast-path guards in `pool.rs`: ZST writes, empty pops, 0-start scan, 0-len pre-checks.
-    "crates/carbyne-alloc/src/pool\\.rs:.*replace > with >= in Pool<.*>::acquire_zeroed_cleared",
-    "crates/carbyne-alloc/src/pool\\.rs:.*replace > with >= in Pool<.*>::acquire_copied_cleared",
-    "crates/carbyne-alloc/src/pool\\.rs:.*replace > with >= in Pool<.*>::acquire_raw_batch",
+    # Only the hugetlbfs path in `platform.rs` attaches a ledger this way.
+    "crates/carbyne-alloc/src/map\\.rs:.*MemoryMap::init_ledger",
+    # Ledger table teardown, and any mapping length that covers the table, look the same to a test.
+    "crates/carbyne-alloc/src/ledger\\.rs:.*table_map_len",
+    "crates/carbyne-alloc/src/ledger\\.rs:.*LedgerStore::release",
+    "crates/carbyne-alloc/src/ledger\\.rs:.*<impl Drop for LedgerStore>::drop",
+    # Equivalent fast-path guards in `pool.rs`: 0-start scan and 0-len pre-checks.
     "crates/carbyne-alloc/src/pool\\.rs:.*replace < with <= in Pool<.*>::clear_existing_leases",
     "crates/carbyne-alloc/src/pool\\.rs:.*replace Pool<.*>::find_first_some -> usize with 0",
     "crates/carbyne-alloc/src/pool\\.rs:.*Pool<.*>::new_in",

@@ -1731,12 +1731,8 @@ impl<'a, T> ForeignPool<'a, T> {
             (word_bytes, Align::of::<AtomicU64>()),
         ])?;
 
-        let slots_base = if slab_bytes == 0 {
-            NonNull::without_provenance(eff_align.as_non_zero())
-        } else {
-            let (raw, _) = arena.split_raw(slab_bytes, eff_align)?;
-            NonNull::from_mut(raw).cast::<u8>()
-        };
+        let (raw_slab, _) = arena.split_raw(slab_bytes, eff_align)?;
+        let slots_base = NonNull::from_mut(raw_slab).cast::<u8>();
 
         let raw_free = arena.alloc_zeroed::<u32>(cap)?;
         let free_indices = Cell::from_mut(raw_free).as_slice_of_cells();

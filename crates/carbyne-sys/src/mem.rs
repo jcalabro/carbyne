@@ -27,29 +27,8 @@ pub fn copy_nonoverlapping(dst: &mut [u8], src: &[u8]) -> usize {
 /// `dst_start..dst_start + len`, handling overlap. Returns `false` if either range is
 /// out of bounds.
 #[must_use]
-#[allow(unsafe_code)]
 pub fn copy_within(buf: &mut [u8], src_start: usize, dst_start: usize, len: usize) -> bool {
-    let src_in_bounds = src_start
-        .checked_add(len)
-        .is_some_and(|end| end <= buf.len());
-    let dst_in_bounds = dst_start
-        .checked_add(len)
-        .is_some_and(|end| end <= buf.len());
-
-    if !src_in_bounds || !dst_in_bounds {
-        return false;
-    }
-
-    let base = buf.as_mut_ptr();
-
-    // SAFETY: `dst_start <= buf.len()` within `buf`.
-    let dst = unsafe { base.add(dst_start) };
-    // SAFETY: `src_start <= buf.len()` within `buf`; derived from `base` for shared provenance.
-    let src = unsafe { base.add(src_start) }.cast_const();
-
-    // SAFETY: Both `[src..src+len]` and `[dst..dst+len]` lie within `buf`.
-    let _ = unsafe { copy_overlapping_bytes(dst, src, len) };
-    true
+    copy_elements_within(buf, src_start, dst_start, len)
 }
 
 /// Copies `count` potentially overlapping elements within `buf` from `src_start..src_start + count`
@@ -64,13 +43,10 @@ pub fn copy_elements_within<T: Copy>(
     dst_start: usize,
     count: usize,
 ) -> bool {
-    let src_ok = src_start
-        .checked_add(count)
-        .is_some_and(|end| end <= buf.len());
-    let dst_ok = dst_start
-        .checked_add(count)
-        .is_some_and(|end| end <= buf.len());
-    if !src_ok || !dst_ok {
+    let Some(last_start) = buf.len().checked_sub(count) else {
+        return false;
+    };
+    if src_start > last_start || dst_start > last_start {
         return false;
     }
 
@@ -80,14 +56,11 @@ pub fn copy_elements_within<T: Copy>(
     }
 
     let byte_len = count * elem_size;
-    let base = buf.as_mut_ptr().cast::<u8>();
+    let base = buf.as_mut_ptr();
+    let dst = base.wrapping_add(dst_start).cast::<u8>();
+    let src = base.wrapping_add(src_start).cast::<u8>().cast_const();
 
-    // SAFETY: `dst_start * elem_size` is in bounds of `buf`.
-    let dst = unsafe { base.add(dst_start * elem_size) };
-    // SAFETY: `src_start * elem_size` is in bounds of `buf` and shares `base` provenance.
-    let src = unsafe { base.add(src_start * elem_size) }.cast_const();
-
-    // SAFETY: Valid in-bounds byte ranges of `T: Copy` elements within `buf`.
+    // SAFETY: Both starts leave room for `count` elements in `buf`. `T: Copy` permits duplication.
     let _ = unsafe { copy_overlapping_bytes(dst, src, byte_len) };
     true
 }
@@ -249,12 +222,10 @@ pub fn zeroize_bytes(dst: &mut [u8]) {
 #[inline]
 #[allow(unsafe_code)]
 pub fn zeroize_uninit(dst: &mut [MaybeUninit<u8>]) -> &mut [u8] {
-    let base = dst.as_mut_ptr().cast::<u8>();
-    let len = dst.len();
-    // SAFETY: `dst` is valid for writes of `len` bytes.
-    unsafe { zeroize_raw(base, len) };
-    // SAFETY: Every byte in `0..len` was initialized to `0` above and `base` derives from `dst`.
-    unsafe { slice::from_raw_parts_mut(base, len) }
+    // SAFETY: `dst` is valid for writes of `dst.len()` bytes.
+    unsafe { zeroize_raw(dst.as_mut_ptr().cast::<u8>(), dst.len()) };
+    // SAFETY: `zeroize_raw` initialized every byte above.
+    unsafe { dst.assume_init_mut() }
 }
 
 /// Overwrites every element of a padding-free primitive slice `dst` with `0` using non-elidable

@@ -34,12 +34,16 @@ struct ZeroSizedAligned64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ZeroSizedAligned4K;
 
-#[derive(Debug)]
-struct DropZst<'a>(&'a Cell<usize>);
+static ZST_DROPS: AtomicU64 = AtomicU64::new(0);
 
-impl Drop for DropZst<'_> {
+#[derive(Debug)]
+struct DropZst;
+
+const _: () = assert!(size_of::<DropZst>() == 0);
+
+impl Drop for DropZst {
     fn drop(&mut self) {
-        self.0.set(self.0.get() + 1);
+        let _ = ZST_DROPS.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -298,7 +302,6 @@ fn test_zst_and_empty_slices(args: &ProcessArgs) -> Result<(), i32> {
     check(arena.remaining() == initial_rem, 61)?;
 
     // ZST Pool with Drop tracking + zero-capacity Pool.
-    let drop_count = Cell::new(0usize);
     let empty_pool = arena.carve_pool::<u64>(0).map_err(|_| 62)?;
     check(
         empty_pool.capacity() == 0 && empty_pool.available() == 0,
@@ -307,20 +310,22 @@ fn test_zst_and_empty_slices(args: &ProcessArgs) -> Result<(), i32> {
 
     check(empty_pool.acquire_one(1).is_none(), 64)?;
 
-    let zst_pool = arena.carve_pool::<DropZst<'_>>(8).map_err(|_| 65)?;
+    let zst_pool = arena.carve_pool::<DropZst>(8).map_err(|_| 65)?;
     check(zst_pool.capacity() == 8 && zst_pool.available() == 8, 66)?;
 
-    let mut leases: [Option<Lease<'_, DropZst<'_>>>; 5] = [const { None }; 5];
-    let got = zst_pool.acquire_with(&mut leases, |_| DropZst(&drop_count));
+    let drops_before = ZST_DROPS.load(Ordering::Relaxed);
+    let drops = || ZST_DROPS.load(Ordering::Relaxed) - drops_before;
+    let mut leases = [const { None }; 5];
+    let got = zst_pool.acquire_with(&mut leases, |_| DropZst);
     check(got == 5 && zst_pool.available() == 3, 67)?;
-    check(drop_count.get() == 0, 68)?;
+    check(drops() == 0, 68)?;
 
     leases[1] = None;
     leases[3] = None;
-    check(drop_count.get() == 2 && zst_pool.available() == 5, 69)?;
+    check(drops() == 2 && zst_pool.available() == 5, 69)?;
 
     let released = zst_pool.release_batch(&mut leases);
-    check(released == 3 && drop_count.get() == 5, 70)?;
+    check(released == 3 && drops() == 5, 70)?;
     check(zst_pool.available() == 8, 71)?;
 
     // Exhaust arena completely, then verify `count == 0` non-ZST slices still succeed at 0 bytes.
@@ -587,6 +592,305 @@ fn test_property_invariants(
             Ok::<(), i32>(())
         })
         .map_err(|_| 132)
+}
+
+/// `ensure_chunks_fit` and the allocations it budgets for must agree on every chunk list.
+fn test_arena_preflight_matches_alloc(
+    args: &ProcessArgs,
+    runner: &mut carbyne_prop::PropRunner,
+) -> Result<(), i32> {
+    let mut map = MemoryMap::new(16_384, args).map_err(|_| 351)?;
+
+    runner
+        .check("arena_preflight_matches_alloc", 512, 16, |rng| {
+            let mut root = map.arena();
+            // A random start offset and a tight budget vary the padding and the failing chunk.
+            let _ = root
+                .split_raw(rng.range_usize(64), Align::BYTE)
+                .map_err(|_| 352)?;
+            let mut arena = root
+                .split(rng.range_usize(256), Align::BYTE)
+                .map_err(|_| 353)?;
+
+            let mut chunks = [(0, Align::BYTE); 6];
+            let count = rng.range_usize(chunks.len() + 1);
+            for chunk in chunks.iter_mut().take(count) {
+                let len = if rng.chance(1, 3) {
+                    0
+                } else {
+                    rng.range_usize(96)
+                };
+                let align = if rng.chance(1, 16) {
+                    Align::HUGE_2M
+                } else {
+                    Align::new(1 << rng.range_usize(8)).ok_or(354)?
+                };
+                *chunk = (len, align);
+            }
+
+            let preflight = arena.ensure_chunks_fit(&chunks[..count]);
+            let mut probe = arena.checkpoint();
+            let mut actual = Ok(());
+            for &(len, align) in &chunks[..count] {
+                match probe.split_raw(len, align) {
+                    Ok((span, _)) => check(
+                        span.len() == len && span.as_ptr().addr().is_multiple_of(align.as_usize()),
+                        355,
+                    )?,
+                    Err(err) => {
+                        actual = Err(err);
+                        break;
+                    }
+                }
+            }
+
+            check(preflight == actual, 356)
+        })
+        .map_err(|_| 357)?;
+
+    map.unmap().map_err(|_| 358)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BatchInit {
+    Uninit,
+    Zeroed,
+    Copied,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PoolOp {
+    /// Batch-acquires `len` lanes. Lanes set in `stale` already hold a lease going in.
+    Batch {
+        init: BatchInit,
+        all_or_nothing: bool,
+        len: usize,
+        stale: u8,
+    },
+    Single,
+    Release(usize),
+    ReleaseBatch(u16),
+}
+
+const MODEL_CAP: usize = 12;
+const MODEL_LANES: usize = 8;
+const MODEL_MAX_OPS: usize = 96;
+
+// `PoolOp` masks lanes with a `u8` and held leases with a `u16`.
+const _: () = assert!(MODEL_LANES <= 8 && MODEL_CAP <= 16);
+
+/// Reference model of a `Pool`: a LIFO stack of returned slot indices over a bump cursor.
+struct PoolModel {
+    free: [usize; MODEL_CAP],
+    top: usize,
+    bump: usize,
+}
+
+impl PoolModel {
+    const fn available(&self) -> usize {
+        self.top + (MODEL_CAP - self.bump)
+    }
+
+    const fn take(&mut self) -> Option<usize> {
+        if self.top > 0 {
+            self.top -= 1;
+            return Some(self.free[self.top]);
+        }
+
+        if self.bump == MODEL_CAP {
+            return None;
+        }
+
+        self.bump += 1;
+        Some(self.bump - 1)
+    }
+
+    const fn give(&mut self, slot: usize) {
+        self.free[self.top] = slot;
+        self.top += 1;
+    }
+}
+
+/// Runs `ops` against a `Pool` and the model, checking which slot every lease lands on.
+#[allow(clippy::too_many_lines)]
+fn run_pool_model(map: &mut MemoryMap, ops: &[PoolOp]) -> Result<(), i32> {
+    const STRIDE: usize = Align::CACHE_LINE.as_usize();
+
+    let mut root = map.arena();
+    let pool = root
+        .carve_pool_aligned::<u64>(
+            u32::try_from(MODEL_CAP).map_err(|_| 330)?,
+            Align::CACHE_LINE,
+        )
+        .map_err(|_| 330)?;
+    let mut model = PoolModel {
+        free: [0; MODEL_CAP],
+        top: 0,
+        bump: 0,
+    };
+
+    // Slot 0 gives the base address. Returning it seeds the stack.
+    let first = pool.acquire_one(0).ok_or(331)?;
+    let base = (&raw const *first).addr();
+    drop(first);
+    model.bump = 1;
+    model.give(0);
+
+    let slot_of = |lease: &u64| (core::ptr::from_ref(lease).addr() - base) / STRIDE;
+    let mut held: [Option<(Lease<'_, u64>, u64)>; MODEL_CAP] = [const { None }; MODEL_CAP];
+
+    for (step, &op) in ops.iter().enumerate() {
+        let tag = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(u64::try_from(step).unwrap_or(0) + 1);
+        match op {
+            PoolOp::Batch {
+                init,
+                all_or_nothing,
+                len,
+                stale,
+            } => {
+                let mut uninit: [Option<Lease<'_, MaybeUninit<u64>>>; MODEL_LANES] =
+                    [const { None }; MODEL_LANES];
+                let mut out: [Option<Lease<'_, u64>>; MODEL_LANES] = [const { None }; MODEL_LANES];
+                let mut stale_slots = [None; MODEL_LANES];
+                for lane in (0..len).filter(|lane| stale & (1 << lane) != 0) {
+                    stale_slots[lane] = model.take();
+                    match init {
+                        BatchInit::Uninit => uninit[lane] = pool.acquire_one_uninit(),
+                        _ => out[lane] = pool.acquire_one(!tag),
+                    }
+                    check(
+                        stale_slots[lane].is_some()
+                            == (uninit[lane].is_some() || out[lane].is_some()),
+                        332,
+                    )?;
+                }
+
+                // The call first returns stale leases in lane order.
+                for slot in stale_slots.into_iter().flatten() {
+                    model.give(slot);
+                }
+                let want = if all_or_nothing && model.available() < len {
+                    0
+                } else {
+                    len.min(model.available())
+                };
+
+                let (got, expected) = match (init, all_or_nothing) {
+                    (BatchInit::Uninit, false) => (pool.acquire_uninit(&mut uninit[..len]), tag),
+                    (BatchInit::Uninit, true) => {
+                        let res = pool.try_acquire_uninit(&mut uninit[..len]);
+                        (if res.is_ok() { len } else { 0 }, tag)
+                    }
+                    (BatchInit::Zeroed, false) => (pool.acquire_zeroed(&mut out[..len]), 0),
+                    (BatchInit::Zeroed, true) => {
+                        let res = pool.try_acquire_zeroed(&mut out[..len]);
+                        (if res.is_ok() { len } else { 0 }, 0)
+                    }
+                    (BatchInit::Copied, false) => (pool.acquire_copied(&mut out[..len], tag), tag),
+                    (BatchInit::Copied, true) => {
+                        let res = pool.try_acquire_copied(&mut out[..len], tag);
+                        (if res.is_ok() { len } else { 0 }, tag)
+                    }
+                };
+                check(got == want, 333)?;
+                for (lease, dst) in uninit.iter_mut().zip(&mut out) {
+                    if let Some(lease) = lease.take() {
+                        *dst = Some(lease.write(tag));
+                    }
+                }
+
+                for (lane, lease) in out.into_iter().enumerate() {
+                    let Some(lease) = lease else {
+                        check(lane >= want, 334)?;
+                        continue;
+                    };
+
+                    check(lane < want, 335)?;
+                    check(Some(slot_of(&lease)) == model.take(), 336)?;
+                    check(*lease == expected, 337)?;
+                    *held.iter_mut().find(|h| h.is_none()).ok_or(338)? = Some((lease, expected));
+                }
+            }
+            PoolOp::Single => {
+                let lease = pool.acquire_one(tag);
+                let slot = model.take();
+                check(lease.as_deref().map(slot_of) == slot, 339)?;
+                if let Some(lease) = lease {
+                    *held.iter_mut().find(|h| h.is_none()).ok_or(340)? = Some((lease, tag));
+                }
+            }
+            PoolOp::Release(lane) => {
+                if let Some((lease, value)) = held[lane % MODEL_CAP].take() {
+                    check(*lease == value, 341)?;
+                    model.give(slot_of(&lease));
+                }
+            }
+            PoolOp::ReleaseBatch(mask) => {
+                let mut batch: [Option<Lease<'_, u64>>; MODEL_CAP] = [const { None }; MODEL_CAP];
+                let mut count = 0;
+                for (lane, dst) in batch.iter_mut().enumerate() {
+                    if mask & (1 << lane) != 0
+                        && let Some((lease, value)) = held[lane].take()
+                    {
+                        check(*lease == value, 342)?;
+                        model.give(slot_of(&lease));
+                        *dst = Some(lease);
+                        count += 1;
+                    }
+                }
+                check(pool.release_batch(&mut batch) == count, 343)?;
+            }
+        }
+
+        check(pool.available() == model.available(), 344)?;
+        check(pool.in_use() == MODEL_CAP - model.available(), 345)?;
+    }
+
+    for (lease, value) in held.into_iter().flatten() {
+        check(*lease == value, 346)?;
+    }
+    check(pool.available() == MODEL_CAP, 347)
+}
+
+fn test_pool_batch_model(
+    args: &ProcessArgs,
+    runner: &mut carbyne_prop::PropRunner,
+) -> Result<(), i32> {
+    let mut map = MemoryMap::new(16_384, args).map_err(|_| 348)?;
+    let max_ops = if cfg!(miri) { 24 } else { MODEL_MAX_OPS };
+
+    runner
+        .check_ops::<PoolOp, MODEL_MAX_OPS, i32, _, _>(
+            "pool_batch_model",
+            256,
+            8,
+            PoolOp::Single,
+            |rng, ops| {
+                let len = rng.range_usize(max_ops) + 1;
+                for op in ops.iter_mut().take(len) {
+                    *op = match rng.range_u32(8) {
+                        0..=3 => PoolOp::Batch {
+                            init: match rng.range_u32(3) {
+                                0 => BatchInit::Uninit,
+                                1 => BatchInit::Zeroed,
+                                _ => BatchInit::Copied,
+                            },
+                            all_or_nothing: rng.next_bool(),
+                            len: rng.range_usize(MODEL_LANES + 1),
+                            stale: if rng.chance(1, 3) { rng.next_u8() } else { 0 },
+                        },
+                        4 => PoolOp::Single,
+                        5 | 6 => PoolOp::Release(rng.range_usize(MODEL_CAP)),
+                        _ => PoolOp::ReleaseBatch(rng.next_u16()),
+                    };
+                }
+                len
+            },
+            |ops| run_pool_model(&mut map, ops),
+        )
+        .map_err(|_| 349)?;
+
+    map.unmap().map_err(|_| 350)
 }
 
 /// Multi-subsystem swarm & structure-aware fuzz test: randomizes pool capacities, scratch sizes,
@@ -1077,6 +1381,27 @@ fn test_arena_zero_sized_and_layout_bounds(args: &ProcessArgs) -> Result<(), i32
     {
         let mut root = map.arena();
 
+        // An empty raw span must cost exactly what preflight budgeted, even between bytes.
+        let mut pair = root.split(2, Align::CACHE_LINE).map_err(|_| 303)?;
+        let chunks = [(1, Align::BYTE), (0, Align::CACHE_LINE), (1, Align::BYTE)];
+        pair.ensure_chunks_fit(&chunks).map_err(|_| 304)?;
+        for (len, align) in chunks {
+            let (span, virgin) = pair.split_raw(len, align).map_err(|_| 305)?;
+            check(span.len() == len && virgin, 306)?;
+            check(span.as_ptr().addr().is_multiple_of(align.as_usize()), 307)?;
+        }
+        check(pair.remaining() == 0, 308)?;
+        let (empty, virgin) = pair
+            .checkpoint()
+            .split_raw(0, Align::PAGE_4K)
+            .map_err(|_| 309)?;
+        check(empty.is_empty() && virgin, 310)?;
+        check(!pair.split_raw(0, Align::PAGE_4K).map_err(|_| 311)?.1, 312)?;
+        check(
+            pair.split_raw(0, Align::HUGE_2M).err() == Some(AllocError::AlignmentExceedsBase),
+            313,
+        )?;
+
         // Zero-length and ZST allocations must succeed even on a misaligned exhausted arena.
         let mut tight = root.split(1, Align::BYTE).map_err(|_| 266)?;
         let _ = tight.alloc_uninit::<u8>(1).map_err(|_| 266)?;
@@ -1161,6 +1486,35 @@ fn test_pool_batch_and_lease_equality(args: &ProcessArgs) -> Result<(), i32> {
     let mut map = MemoryMap::new(16_384, args).map_err(|_| 279)?;
     {
         let mut root = map.arena();
+        // A partial batch drains returned slots in reverse order before bumping fresh slots.
+        let aligned = root
+            .carve_pool_aligned::<u32>(5, Align::CACHE_LINE)
+            .map_err(|_| 314)?;
+        let mut batch = [const { None }; 5];
+        check(aligned.acquire_copied(&mut batch[..3], 42) == 3, 315)?;
+        let held = batch[1].take().ok_or(316)?;
+        let base = (&raw const **batch[0].as_ref().ok_or(317)?).addr();
+        check(aligned.acquire_zeroed(&mut batch) == 4, 318)?;
+        for (slot, index) in batch.iter().zip([2, 0, 3, 4]) {
+            let value = slot.as_deref().ok_or(319)?;
+            check(
+                *value == 0 && core::ptr::from_ref(value).addr() == base + index * 64,
+                320,
+            )?;
+        }
+        check(
+            batch[4].is_none() && *held == 42 && aligned.available() == 0,
+            321,
+        )?;
+        check(
+            aligned.try_acquire_copied(&mut batch, 7) == Err(AllocError::OutOfMemory),
+            322,
+        )?;
+        check(
+            batch.iter().all(Option::is_none) && aligned.available() == 4,
+            323,
+        )?;
+
         let pool = root.carve_pool::<u64>(6).map_err(|_| 279)?;
 
         let l1 = pool.acquire_one_with(|| 0x1234_5678).ok_or(280)?;
@@ -1254,6 +1608,8 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_e2e_engine_simulation(args)?;
     let mut runner = carbyne_prop::PropRunner::new(*args, "carbyne-alloc", "alloc_suite");
     test_property_invariants(args, &mut runner)?;
+    test_arena_preflight_matches_alloc(args, &mut runner)?;
+    test_pool_batch_model(args, &mut runner)?;
     test_swarm_fuzzer(args, &mut runner)?;
     Ok(())
 }

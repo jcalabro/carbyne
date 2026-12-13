@@ -363,7 +363,18 @@ fn verify_mem_routines() -> Result<(), i32> {
 
     check(carbyne_sys::mem::copy_within(&mut buf, 0, 0, 64), 83)?;
     check(buf[0] == 5 && buf[99] == 104, 83)?;
-    check(!carbyne_sys::mem::copy_within(&mut buf, 100, 0, 64), 83)?;
+    let before = buf;
+    check(carbyne_sys::mem::copy_within(&mut buf, 128, 128, 0), 83)?;
+    for (from, to, len) in [
+        (100, 0, 64),
+        (0, 65, 64),
+        (129, 0, 0),
+        (0, usize::MAX, 1),
+        (1, 0, usize::MAX),
+    ] {
+        check(!carbyne_sys::mem::copy_within(&mut buf, from, to, len), 83)?;
+    }
+    check(buf == before, 83)?;
 
     // `fill` truncates negative and >255 integers to low 8 bits.
     carbyne_sys::mem::fill(&mut buf[2..70], -1);

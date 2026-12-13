@@ -180,8 +180,8 @@ impl core::error::Error for AllocError {}
 #[inline]
 #[allow(unsafe_code)]
 pub fn zero_init_slice<T: Zeroable>(dst: &mut [MaybeUninit<T>]) -> &mut [T] {
-    if size_of::<T>() > 0 && !dst.is_empty() {
-        let byte_len = dst.len().wrapping_mul(size_of::<T>());
+    let byte_len = size_of_val(dst);
+    if byte_len != 0 {
         // SAFETY: `dst` is valid for writes of `byte_len` bytes, and `T: Zeroable` permits all-zeros.
         let _ = unsafe { carbyne_sys::mem::fill_bytes(dst.as_mut_ptr().cast::<u8>(), 0, byte_len) };
     }
@@ -223,18 +223,14 @@ where
         initialized: 0,
     };
 
-    for idx in 0..guard.dst.len() {
-        let val = init(idx);
-        if let Some(slot) = guard.dst.get_mut(idx) {
-            let _ = slot.write(val);
-            guard.initialized = idx.wrapping_add(1);
-        }
+    for (idx, slot) in guard.dst.iter_mut().enumerate() {
+        let _ = slot.write(init(idx));
+        guard.initialized = idx.wrapping_add(1);
     }
 
-    let dst_out = mem::take(&mut guard.dst);
     mem::forget(guard);
-    // SAFETY: All `dst_out.len()` elements were initialized in the loop above.
-    unsafe { dst_out.assume_init_mut() }
+    // SAFETY: The loop wrote every slot and the guard no longer owns the prefix.
+    unsafe { dst.assume_init_mut() }
 }
 
 #[must_use]

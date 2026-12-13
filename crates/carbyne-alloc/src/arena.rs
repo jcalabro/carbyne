@@ -11,6 +11,9 @@ use super::{Align, AllocError, MAX_ALLOC_BYTES, Pool, Zeroable, round_up_pow2};
 /// Allocations permanently split off disjoint sub-slices tied to lifetime `'a`, so callers can
 /// hold arbitrarily many non-aliasing slices, sub-arenas, [`Scratch`]es, and [`Pool`]s alive
 /// simultaneously without interior mutability or atomic synchronization.
+///
+/// Reclaiming an arena, checkpoint, or scratch scope does not run destructors for values
+/// stored in it. Use a [`Pool`] when values need to be dropped as their slots are released.
 pub struct Arena<'a> {
     rest: &'a mut [MaybeUninit<u8>],
     base_align: Align,
@@ -288,26 +291,13 @@ impl<'a> Arena<'a> {
         count: usize,
         align: Align,
     ) -> Result<&'a mut [T], AllocError> {
-        let eff_align = Align::of::<T>().max(align);
-        if eff_align > self.base_align {
-            return Err(AllocError::AlignmentExceedsBase);
+        let (slots, was_zeroed) = self.alloc_slots::<T>(count, align)?;
+        if was_zeroed {
+            // SAFETY: The entire span is already zero and `T: Zeroable` permits that representation.
+            Ok(unsafe { slots.assume_init_mut() })
+        } else {
+            Ok(super::zero_init_slice(slots))
         }
-
-        if size_of::<T>() == 0 || count == 0 {
-            let dangling = ptr::without_provenance_mut::<T>(eff_align.as_usize());
-            // SAFETY: Zero total bytes (`size_of::<T>() * count == 0`) and `dangling` is non-null & aligned.
-            return Ok(unsafe { slice::from_raw_parts_mut(dangling, count) });
-        }
-
-        let byte_len = checked_slice_bytes::<T>(count)?;
-        let (raw, was_virgin_zeroed) = self.split_raw(byte_len, eff_align)?;
-        if !was_virgin_zeroed {
-            let _ = carbyne_sys::mem::fill_uninit(raw, 0);
-        }
-
-        let ptr = raw.as_mut_ptr().cast::<T>();
-        // SAFETY: `ptr` is aligned to `eff_align >= align_of::<T>()` and `count` elements are zeroed (`T: Zeroable`).
-        Ok(unsafe { slice::from_raw_parts_mut(ptr, count) })
     }
 
     /// Batch-allocates `count` copies of `value`.
@@ -374,42 +364,54 @@ impl<'a> Arena<'a> {
 
     /// Batch-allocates `count` uninitialized `MaybeUninit<T>` slots aligned to `max(align_of::<T>(), align)`.
     #[inline]
-    #[allow(unsafe_code)]
     pub fn alloc_uninit_aligned<T>(
         &mut self,
         count: usize,
         align: Align,
     ) -> Result<&'a mut [MaybeUninit<T>], AllocError> {
-        let eff_align = Align::of::<T>().max(align);
-        if eff_align > self.base_align {
-            return Err(AllocError::AlignmentExceedsBase);
-        }
-
-        if size_of::<T>() == 0 || count == 0 {
-            let dangling = ptr::without_provenance_mut::<MaybeUninit<T>>(eff_align.as_usize());
-            // SAFETY: Zero total bytes (`size_of::<MaybeUninit<T>>() * count == 0`) and aligned `dangling`.
-            return Ok(unsafe { slice::from_raw_parts_mut(dangling, count) });
-        }
-
-        let byte_len = checked_slice_bytes::<T>(count)?;
-        let (raw, _) = self.split_raw(byte_len, eff_align)?;
-        let ptr = raw.as_mut_ptr().cast::<MaybeUninit<T>>();
-
-        // SAFETY: `raw` is aligned to `eff_align >= align_of::<MaybeUninit<T>>()` and has `byte_len` bytes.
-        Ok(unsafe { slice::from_raw_parts_mut(ptr, count) })
+        let (slots, _) = self.alloc_slots(count, align)?;
+        Ok(slots)
     }
 
     /// Splits an aligned `byte_len` raw slice from this arena, returning `(slice, was_virgin_zeroed)`.
-    /// Leaves `self` unchanged on `Err`.
+    /// A zero-length slice is aligned but consumes no padding. Leaves `self` unchanged on `Err`.
     #[inline]
     pub fn split_raw(
         &mut self,
         byte_len: usize,
         align: Align,
     ) -> Result<(&'a mut [MaybeUninit<u8>], bool), AllocError> {
-        let (chunk, was_zeroed, pad) = self.carve(byte_len, align)?;
-        self.track.alloc(byte_len, pad);
-        Ok((chunk, was_zeroed))
+        self.alloc_slots::<u8>(byte_len, align)
+    }
+
+    #[inline]
+    #[allow(unsafe_code)]
+    fn alloc_slots<T>(
+        &mut self,
+        count: usize,
+        align: Align,
+    ) -> Result<(&'a mut [MaybeUninit<T>], bool), AllocError> {
+        let align = Align::of::<T>().max(align);
+        if align > self.base_align {
+            return Err(AllocError::AlignmentExceedsBase);
+        }
+
+        let byte_len = checked_slice_bytes::<T>(count)?;
+        let (ptr, was_zeroed) = if byte_len == 0 {
+            (
+                ptr::without_provenance_mut(align.as_usize()),
+                self.is_virgin_zeroed,
+            )
+        } else {
+            let (chunk, was_zeroed, pad) = self.carve(byte_len, align)?;
+            self.track.alloc(byte_len, pad);
+            (chunk.as_mut_ptr().cast::<MaybeUninit<T>>(), was_zeroed)
+        };
+
+        // SAFETY: `carve` split off exactly `count` aligned slots for `'a`. For zero bytes
+        // only a non-null, aligned pointer is required, even for a nonempty slice of ZSTs.
+        let slots = unsafe { slice::from_raw_parts_mut(ptr, count) };
+        Ok((slots, was_zeroed))
     }
 
     /// Bumps the cursor and returns `(slice, was_virgin_zeroed, alignment_pad)`. Callers decide
@@ -484,8 +486,8 @@ impl<'a> Arena<'a> {
         self.track
     }
 
-    /// Checks whether sequential allocations `chunks` fit in `self` without mutating `self`.
     /// Pre-checks whether all `(byte_len, align)` chunks fit sequentially without mutating `self`.
+    /// Empty chunks still require supported alignment, but consume no padding.
     pub fn ensure_chunks_fit(&self, chunks: &[(usize, Align)]) -> Result<(), AllocError> {
         let base = self.rest.as_ptr().addr();
         let rem = self.rest.len();
@@ -518,7 +520,6 @@ impl<'a> Arena<'a> {
     /// Checks whether two sequential allocations `(len1, align1)` followed by `(len2, align2)`
     /// fit in `self` without mutating `self`. Uses relative byte offsets so mappings near the top
     /// of the address space return `OutOfMemory` rather than overflowing `usize::MAX`.
-    /// Pre-checks whether two sequential `(len, align)` chunks fit without mutating `self`.
     pub fn ensure_two_chunks_fit(
         &self,
         len1: usize,

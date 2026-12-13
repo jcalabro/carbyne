@@ -56,7 +56,7 @@ fn run() -> Result<(), i32> {
 mod on {
     use core::mem::MaybeUninit;
 
-    use carbyne_alloc::{Align, Lease, Ledger};
+    use carbyne_alloc::{Align, Arena, Gauge, Lease, Ledger};
 
     use super::{check, small_map};
 
@@ -311,6 +311,7 @@ mod on {
         let _ = second.carve_pool::<[u8; 3]>(2).map_err(|_| 202)?;
         // Zero-sized carves own no region.
         let _ = arena.split(0, Align::BYTE).map_err(|_| 203)?;
+        let _ = arena.split_raw(0, Align::CACHE_LINE).map_err(|_| 203)?;
         let _ = arena.carve_pool::<u64>(0).map_err(|_| 204)?;
 
         let dump = Dump::take(arena.ledger(), "m", 0, 0);
@@ -429,11 +430,56 @@ mod on {
         map.unmap().map_err(|_| 403)
     }
 
+    fn gauge_keeps_peak_and_failures() -> Result<(), i32> {
+        let mut map = small_map(1 << 16)?;
+        let mut arena = map.arena().tagged("root");
+        let gauge = arena.gauge("slab", 48, 10);
+        let _ = arena.alloc_uninit::<u8>(480).map_err(|_| 500)?;
+        for in_use in [3, 7, 2] {
+            gauge.observe(in_use);
+        }
+        gauge.failed(4);
+        gauge.failed(1);
+
+        let dump = Dump::take(arena.ledger(), "m", 0, 0);
+        check(dump.well_formed && dump.lines == 2, 501)?;
+        check(
+            dump.has(
+                "root/slab",
+                &[
+                    "\"kind\":\"gauge\"",
+                    "\"len_bytes\":480,",
+                    "\"peak_bytes\":336,",
+                    "\"unused_bytes\":144,",
+                    "\"peak_util_pct\":70,",
+                    "\"slot_bytes\":48,",
+                    "\"capacity\":10,",
+                    "\"peak_in_use\":7,",
+                    "\"failed_acquires\":5}",
+                ],
+            ),
+            502,
+        )
+    }
+
+    /// Handles with no `MemoryMap` behind them record and report nothing.
+    fn unbacked_handles_are_inert() -> Result<(), i32> {
+        Gauge::NONE.observe(1);
+        Gauge::NONE.failed(1);
+
+        let ledger = Arena::empty(Align::BYTE).ledger();
+        let mut lines = 0usize;
+        ledger.write_jsonl("m", 0, 0, &mut |_| lines += 1);
+        check(!ledger.is_enabled() && lines == 0, 510)
+    }
+
     pub(super) fn run() -> Result<(), i32> {
         regions_and_counters()?;
         split_array_and_untagged()?;
         text_limits_and_table_overflow()?;
-        root_reuse_accumulates()
+        root_reuse_accumulates()?;
+        gauge_keeps_peak_and_failures()?;
+        unbacked_handles_are_inert()
     }
 }
 

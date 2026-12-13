@@ -183,6 +183,8 @@ mutants crate *args="":
     # and `cargo test` (run) skip compiling/linking unrelated binaries, examples, and OS suites.
     cargo_test_target=(-C --tests)
     case "{{crate}}" in
+        # `ledger.rs` is only compiled with `mem-ledger`.
+        carbyne-alloc) cargo_test_target+=(-C --features -C mem-ledger) ;;
         carbyne-collections) extra_pkgs=(--test-package carbyne-collections --test-package carbyne-bytes) ;;
         carbyne-time) extra_pkgs=(--test-package carbyne-rand) ;;
         carbyne-crypto) cargo_test_target=(-C --test -C crypto_suite) ;;
@@ -204,19 +206,29 @@ mutants crate *args="":
 mutants-diff base="HEAD" *args="":
     #!/usr/bin/env bash
     set -euo pipefail
-    diff_file="$(mktemp)"
-    trap 'rm -f "$diff_file"' EXIT
-    git diff {{base}} -- crates/ > "$diff_file"
-    if [[ ! -s "$diff_file" ]]; then
+    if git diff --quiet {{base}} -- crates/; then
         echo "No changes in crates/ against {{base}}."
         exit 0
     fi
-    exec bash ./scripts/with-nix-env.sh default cargo-mutants \
-        env RUSTC_WRAPPER={{justfile_directory()}}/scripts/rustc_cap_lints.sh \
-        CARGO_MUTANTS_JOBS="${CARGO_MUTANTS_JOBS:-8}" \
-        cargo mutants --in-diff "$diff_file" -C --tests \
-        -C --target -C {{host_target}} \
-        --build-timeout 30 --minimum-test-timeout 3 --timeout-multiplier 4 {{args}}
+    diff_file="$(mktemp)"
+    trap 'rm -f "$diff_file"' EXIT
+    status=0
+    # carbyne-alloc runs on its own so that `ledger.rs`, which needs `mem-ledger`, is compiled.
+    for pass in alloc rest; do
+        case "$pass" in
+            alloc) paths=(crates/carbyne-alloc); extra=(-p carbyne-alloc -C --features -C mem-ledger) ;;
+            rest) paths=(crates/ ':(exclude)crates/carbyne-alloc'); extra=() ;;
+        esac
+        git diff {{base}} -- "${paths[@]}" > "$diff_file"
+        [[ -s "$diff_file" ]] || continue
+        bash ./scripts/with-nix-env.sh default cargo-mutants \
+            env RUSTC_WRAPPER={{justfile_directory()}}/scripts/rustc_cap_lints.sh \
+            CARGO_MUTANTS_JOBS="${CARGO_MUTANTS_JOBS:-8}" \
+            cargo mutants --in-diff "$diff_file" -C --tests "${extra[@]}" \
+            -C --target -C {{host_target}} \
+            --build-timeout 30 --minimum-test-timeout 3 --timeout-multiplier 4 {{args}} || status=$?
+    done
+    exit "$status"
 
 # Explore the runtime's lock-free code under every schedule (SC and weak memory), after testing the explorer itself
 explore *args="":

@@ -617,9 +617,7 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
             }
 
             let _ = probe.alloc_uninit::<AtomicBool>(1)?;
-            if total_slot_bytes > 0 {
-                let _ = probe.split_raw(total_slot_bytes, slot_align)?;
-            }
+            let _ = probe.split_raw(total_slot_bytes, slot_align)?;
         }
 
         let producers = arena.alloc_with(chan_count, |_| ProducerLine {
@@ -666,12 +664,9 @@ impl<'a, M: Send + 'a> SmpMesh<'a, M> {
 
         let shutdown_flag = arena.alloc_val(AtomicBool::new(false))?;
 
-        let slots_bytes = if total_slot_bytes == 0 {
-            NonNull::dangling()
-        } else {
-            let (raw_slab, _) = arena.split_raw(total_slot_bytes, slot_align)?;
-            NonNull::from(raw_slab).cast::<u8>()
-        };
+        // Zero-sized messages get an empty slab that is still aligned to `slot_align`.
+        let (raw_slab, _) = arena.split_raw(total_slot_bytes, slot_align)?;
+        let slots_bytes = NonNull::from(raw_slab).cast::<u8>();
 
         Ok(Self {
             num_shards,

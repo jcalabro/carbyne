@@ -323,6 +323,31 @@ fn verify_portable_smp_mesh_multithread(args: &ProcessArgs) {
     }
 }
 
+/// A zero-sized message still needs ring slots aligned to its type.
+fn verify_smp_mesh_aligned_zst(args: &ProcessArgs) {
+    let Ok(mut map) = MemoryMap::new(1024 * 1024, args) else {
+        fail(79, b"MemoryMap for ZST SmpMesh failed");
+    };
+    let mut arena = map.arena();
+
+    let Ok(mesh) = SmpMesh::<[u64; 0]>::new_in(&mut arena, 2, 4) else {
+        fail(80, b"ZST SmpMesh::new_in failed");
+    };
+    let (Some(ep0), Some(ep1)) = (
+        mesh.claim_endpoint(ShardId::new(0)),
+        mesh.claim_endpoint(ShardId::new(1)),
+    ) else {
+        fail(81, b"ZST SmpMesh endpoints unavailable");
+    };
+
+    if ep0.local().try_send(ep1.shard_id(), []).is_err() {
+        fail(82, b"ZST SmpMesh send failed");
+    }
+    if ep1.local().try_recv(ep0.shard_id()) != Some([]) {
+        fail(83, b"ZST SmpMesh lost its message");
+    }
+}
+
 #[cfg(all(target_vendor = "apple", not(miri)))]
 #[allow(clippy::too_many_lines)]
 fn verify_sharded_runtime_smp_and_accept_balance(args: &ProcessArgs) {
@@ -683,6 +708,7 @@ fn main(args: ProcessArgs) -> i32 {
     verify_portable_topology();
     verify_portable_threads_and_wait();
     verify_portable_smp_mesh_multithread(&args);
+    verify_smp_mesh_aligned_zst(&args);
 
     #[cfg(all(target_vendor = "apple", not(miri)))]
     verify_sharded_runtime_smp_and_accept_balance(&args);

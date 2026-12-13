@@ -335,7 +335,7 @@
       <div class="table-wrap">
         <table>
           <tr><th>Crate</th><th>Status</th><th>Mutants</th><th>Notes</th></tr>
-          <tr><td><code>carbyne-alloc</code></td><td>Done</td><td>290 tested in 14s (186 caught, 0 missed, 1 timeout, 103 unviable)</td><td>Added arena/pool/error-formatting tests; excluded Miri-only, unwind-only, hugetlb, and OS-hint paths.</td></tr>
+          <tr><td><code>carbyne-alloc</code></td><td>Done</td><td>390 tested in 18s (216 caught, 0 missed, 174 unviable)</td><td>Added arena/pool/error-formatting tests; excluded Miri-only, unwind-only, hugetlb, and OS-hint paths. Runs with <code>mem-ledger</code> on so <code>ledger.rs</code> is mutated too.</td></tr>
           <tr><td><code>carbyne-bytes</code></td><td>Done</td><td>1355 tested in 85s (1006 caught, 160 unviable, 9 timeouts, 180 excluded)</td><td>Added string/byte-buf trait, <code>str_from_utf8_fast</code> 0..=17B, and bit-IO/columnar tests (+149 caught); excluded equivalent fast-path/disjoint-bitfield/RLE-heuristic mutants.</td></tr>
           <tr><td><code>carbyne-collections</code></td><td>Done</td><td>2932 (1449+ caught, 475 unviable, 74 timeouts)</td><td>Wired <code>--test-package carbyne-bytes</code>; added bitset/hasher/batch-op tests; excluded unwind/Miri guards and hash mixing constants.</td></tr>
           <tr><td><code>carbyne-encoding</code></td><td>Scanned</td><td>4134/4138 (2604 caught, 1258 missed, 161 unviable, 111 timeouts)</td><td>Exposed CTFE infinite-loop build hang; fixed via <code>--build-timeout 30</code>.</td></tr>
