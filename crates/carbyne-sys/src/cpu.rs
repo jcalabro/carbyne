@@ -226,6 +226,11 @@ fn detect_and_cache(hwcap: usize, hwcap2: usize) -> CpuFeatures {
 /// Hints that the cache line at `ptr` is about to be read. Never faults, whatever `ptr` is.
 #[inline(always)]
 #[allow(clippy::inline_always)]
+// The prefetches cannot be const; only the no-op fallback could be, and constness must not vary by target.
+#[cfg_attr(
+    any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))),
+    expect(clippy::missing_const_for_fn)
+)]
 pub fn prefetch_read<T>(ptr: *const T) {
     #[cfg(all(not(miri), target_arch = "x86_64"))]
     // SAFETY: SSE is part of the `x86_64` baseline, and a prefetch reads no memory.
