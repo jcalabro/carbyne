@@ -47,7 +47,18 @@ pub enum ErrorType {
 
     /// Any other error of the operating system.
     Io,
+
+    /// The name of the server did not resolve.
     Dns,
+
+    /// DNS knows no such name.
+    HostNotFound,
+
+    /// The name has no DNS record of the type asked for.
+    NoData,
+
+    /// A nameserver replied that it cannot answer.
+    ServerFailure,
     Certificate,
 
     /// The other side broke the protocol, or says that this side did.
@@ -67,7 +78,7 @@ pub enum ErrorType {
 }
 
 impl ErrorType {
-    pub(crate) const NAMES: [&'static str; 14] = [
+    pub(crate) const NAMES: [&'static str; 17] = [
         "",
         "aborted",
         "timeout",
@@ -76,6 +87,9 @@ impl ErrorType {
         "unreachable",
         "io",
         "dns",
+        "host_not_found",
+        "no_data",
+        "server_failure",
         "certificate",
         "protocol",
         "capacity",
@@ -133,6 +147,13 @@ pub const BUFFER_STATES: [&str; 2] = ["idle", "used"];
 /// Values of `carbyne.io.operation`, by index.
 pub const FILE_OPERATIONS: [&str; 5] = ["read", "write", "sync", "open", "_OTHER"];
 
+/// Values of `network.transport` for DNS queries, by index.
+pub const DNS_TRANSPORTS: [&str; 2] = ["udp", "tcp"];
+
+/// Values of `carbyne.dns.cache.result`, by index. A negative hit says that there is no such name
+/// or record, and a merged lookup waited for an identical one.
+pub const DNS_CACHE_RESULTS: [&str; 4] = ["miss", "hit", "negative_hit", "merged"];
+
 /// Values of `otel.component.type` for exporters, by index.
 pub const EXPORTERS: [&str; 3] = [
     "otlp_http_span_exporter",
@@ -173,7 +194,7 @@ const DIRECTION: Label = Label::one_of("network.io.direction", &IO_DIRECTIONS);
 const EXPORTER: Label = Label::one_of("otel.component.type", &EXPORTERS);
 const EXPORT_ERROR: Label = Label::one_of_or_code("error.type", &ErrorType::NAMES, 999);
 
-pub(crate) const BUILTIN: [Builtin; 29] = [
+pub(crate) const BUILTIN: [Builtin; 33] = [
     Builtin {
         name: "http.server.request.duration",
         unit: "s",
@@ -398,6 +419,42 @@ pub(crate) const BUILTIN: [Builtin; 29] = [
         kind: Kind::Counter,
         labels: &[EXPORTER, EXPORT_ERROR],
     },
+    Builtin {
+        name: "dns.lookup.duration",
+        unit: "s",
+        help: "Time taken to look a name up.",
+        kind: Kind::Histogram,
+        labels: &[Label::text("dns.question.name"), ERROR],
+    },
+    Builtin {
+        name: "carbyne.dns.query.duration",
+        unit: "s",
+        help: "Time until a nameserver answered one query, or did not.",
+        kind: Kind::Histogram,
+        labels: &[
+            SERVER,
+            PORT,
+            Label::one_of("network.transport", &DNS_TRANSPORTS),
+            ERROR,
+        ],
+    },
+    Builtin {
+        name: "carbyne.dns.cache.lookups",
+        unit: "{lookup}",
+        help: "Searches of the DNS cache, one per name and record type.",
+        kind: Kind::Counter,
+        labels: &[Label::one_of(
+            "carbyne.dns.cache.result",
+            &DNS_CACHE_RESULTS,
+        )],
+    },
+    Builtin {
+        name: "carbyne.dns.dropped_replies",
+        unit: "{reply}",
+        help: "DNS replies that do not match the query: late, corrupt, or forged.",
+        kind: Kind::Counter,
+        labels: &[],
+    },
 ];
 
 /// Labels: method, scheme, version, status code, route, error.
@@ -489,6 +546,19 @@ pub const LOG_PROCESSOR_PROCESSED: CounterId<2> = CounterId::at(index_of(27, Kin
 
 /// Labels: exporter, error.
 pub const LOG_EXPORTER_EXPORTED: CounterId<2> = CounterId::at(index_of(28, Kind::Counter, 2));
+
+/// Labels: name, error.
+pub const DNS_LOOKUP_DURATION: HistogramId<Duration, 2> =
+    HistogramId::at(index_of(29, Kind::Histogram, 2));
+
+/// Labels: server address, server port, transport, error.
+pub const DNS_QUERY_DURATION: HistogramId<Duration, 4> =
+    HistogramId::at(index_of(30, Kind::Histogram, 4));
+
+/// Labels: result.
+pub const DNS_CACHE_LOOKUPS: CounterId<1> = CounterId::at(index_of(31, Kind::Counter, 1));
+
+pub const DNS_DROPPED_REPLIES: CounterId = CounterId::at(index_of(32, Kind::Counter, 0));
 
 /// `index` as a metric number. Fails the build if its entry in [`BUILTIN`] differs from the
 /// type of the constant that names it.

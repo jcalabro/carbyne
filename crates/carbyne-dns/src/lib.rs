@@ -26,6 +26,7 @@
 //!   type of its name (RFC 2308). Identical lookups that overlap share one query.
 //! - System configuration: `/etc/resolv.conf` and `/etc/hosts` on Linux, `mDNSResponder` on Darwin.
 //! - `localhost`, `.invalid`, and `.onion` never reach a nameserver (RFC 6761, RFC 7686).
+//! - Metrics: [`DnsResolver::observe`] reports lookups, queries per nameserver, and the cache.
 //!
 //! It does not validate DNSSEC. [`ResolverConfig`] holds every tunable.
 
@@ -39,7 +40,7 @@ pub use cache::{CachedOutcome, DnsCache, DnsCacheHit, DnsCacheKey, MAX_CACHED_IP
 #[allow(unused_imports, unreachable_pub)]
 pub use platform::*;
 pub use resolver::{
-    ArenaDnsExt, DnsError, DnsIo, DnsResolver, DnsSocketFactory, DnsStats, DnsStatsSnapshot,
-    MAX_CNAME_DEPTH, MAX_TCP_DNS_RESPONSE_BYTES, ResolverConfig, ResolverMode,
+    ArenaDnsExt, DnsError, DnsIo, DnsResolver, DnsSocketFactory, DnsStats, MAX_CNAME_DEPTH,
+    MAX_TCP_DNS_RESPONSE_BYTES, ResolverConfig, ResolverMode,
 };
 pub use server::{StaticDnsZone, StaticZoneRdata};

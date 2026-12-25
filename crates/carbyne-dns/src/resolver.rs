@@ -7,8 +7,8 @@
 // An `async fn` keeps its arguments twice, and a task that looks a name up must stay small.
 #![allow(clippy::manual_async_fn)]
 
-use core::cell::{Cell, RefCell};
-use core::fmt;
+use core::cell::{Cell, OnceCell, RefCell};
+use core::fmt::{self, Write};
 use core::future::{Future, poll_fn};
 use core::mem::MaybeUninit;
 use core::pin::pin;
@@ -24,7 +24,10 @@ use carbyne_net::{
     Ipv6Addr, MAX_DNS_TEXT_NAME_LEN, ResolvConfig, SockAddrStorage, SocketAddr, SocketAddrV4,
     decode_dns_tcp_frame, encode_dns_query, encode_dns_tcp_frame, lookup_hosts,
 };
-use carbyne_ops::{Backoff, BackoffConfig, JitterMode};
+use carbyne_ops::semconv::{
+    DNS_CACHE_LOOKUPS, DNS_DROPPED_REPLIES, DNS_LOOKUP_DURATION, DNS_QUERY_DURATION, ErrorType,
+};
+use carbyne_ops::{Backoff, BackoffConfig, JitterMode, ShardTelemetry};
 use carbyne_rand::SecureRng;
 use carbyne_runtime::{ShardCtx, send_all_on_conn, with_deadline};
 use carbyne_sys::{ErrorKind, OsError};
@@ -90,40 +93,28 @@ impl fmt::Display for DnsError {
 
 impl core::error::Error for DnsError {}
 
-/// Number of events seen by one [`DnsResolver`].
-#[derive(Debug, Default)]
-pub struct Counter(u64);
-
-impl Counter {
-    #[inline]
-    const fn inc(&mut self) {
-        self.0 = self.0.wrapping_add(1);
-    }
-
+impl DnsError {
+    /// Kind of error to report in a metric.
     #[must_use]
-    #[inline]
-    pub const fn get(&self) -> u64 {
-        self.0
+    pub const fn error_type(&self) -> ErrorType {
+        match self {
+            Self::NxDomain => ErrorType::HostNotFound,
+            Self::NoRecords => ErrorType::NoData,
+            Self::ServerFailure(_) => ErrorType::ServerFailure,
+            Self::Timeout => ErrorType::Timeout,
+            Self::Io(err) => ErrorType::from_os(err.kind()),
+            Self::PoolExhausted => ErrorType::Capacity,
+            Self::MismatchedResponse | Self::CnameLoop | Self::Wire(_) => ErrorType::Protocol,
+            Self::InvalidName(_) | Self::NoNameservers | Self::UnsupportedType(_) => {
+                ErrorType::Other
+            }
+        }
     }
 }
 
 /// Events counted by a [`DnsResolver`].
-#[derive(Debug, Default)]
-pub struct DnsStats {
-    pub hosts_hits: Counter,
-    pub cache_hits: Counter,
-    pub cache_neg_hits: Counter,
-    pub cache_misses: Counter,
-    pub merged_lookups: Counter,
-    pub udp_queries: Counter,
-    pub tcp_fallbacks: Counter,
-    pub retries: Counter,
-    pub spoofed_or_corrupt_dropped: Counter,
-}
-
-/// Snapshot of [`DnsStats`] values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct DnsStatsSnapshot {
+pub struct DnsStats {
     pub hosts_hits: u64,
     pub cache_hits: u64,
     pub cache_neg_hits: u64,
@@ -136,21 +127,13 @@ pub struct DnsStatsSnapshot {
     pub spoofed_or_corrupt_dropped: u64,
 }
 
-impl DnsStats {
-    #[must_use]
-    pub const fn snapshot(&self) -> DnsStatsSnapshot {
-        DnsStatsSnapshot {
-            hosts_hits: self.hosts_hits.get(),
-            cache_hits: self.cache_hits.get(),
-            cache_neg_hits: self.cache_neg_hits.get(),
-            cache_misses: self.cache_misses.get(),
-            merged_lookups: self.merged_lookups.get(),
-            udp_queries: self.udp_queries.get(),
-            tcp_fallbacks: self.tcp_fallbacks.get(),
-            retries: self.retries.get(),
-            spoofed_or_corrupt_dropped: self.spoofed_or_corrupt_dropped.get(),
-        }
-    }
+/// Places in [`carbyne_ops::semconv::DNS_CACHE_RESULTS`].
+#[derive(Clone, Copy)]
+enum CacheResult {
+    Miss,
+    Hit,
+    NegativeHit,
+    Merged,
 }
 
 /// Opens the sockets that lookups need.
@@ -287,9 +270,32 @@ struct Request<'q, 'rt, 'c, F: DnsSocketFactory + ?Sized> {
     candidate: usize,
     /// When the whole lookup must end.
     deadline: Option<Deadline>,
+    /// `None` if nobody observes the lookup.
+    tel: Option<&'q ShardTelemetry<'q>>,
+    started: Instant,
+    /// Why the lookup fails, if it ends now.
+    error: ErrorType,
+    /// Whether queries still under way no longer matter.
+    settled: Cell<bool>,
 }
 
-impl<F: DnsSocketFactory + ?Sized> Request<'_, '_, '_, F> {
+impl<'q, 'rt, 'c, F: DnsSocketFactory + ?Sized> Request<'q, 'rt, 'c, F> {
+    fn time_query(&self, server: SocketAddr, tcp: bool) -> QueryTimer<'_, 'q, 'rt, 'c, F> {
+        let host = self.tel.map_or(0, |tel| {
+            let mut ip = InlineStr::<48>::new();
+            let _ = write!(ip, "{}", server.ip());
+            tel.text(ip.as_str())
+        });
+        QueryTimer {
+            req: self,
+            started: self.io.ctx.now(),
+            host: u32::try_from(host).unwrap_or(u32::MAX),
+            port: server.port(),
+            tcp,
+            error: ErrorType::Aborted,
+        }
+    }
+
     fn is_expired(&self) -> bool {
         self.deadline
             .is_some_and(|dl| dl.is_expired(self.io.ctx.now()))
@@ -300,6 +306,59 @@ impl<F: DnsSocketFactory + ?Sized> Request<'_, '_, '_, F> {
         self.deadline
             .map_or(duration, |dl| dl.remaining(self.io.ctx.now()).min(duration))
     }
+}
+
+impl<F: DnsSocketFactory + ?Sized> Drop for Request<'_, '_, '_, F> {
+    fn drop(&mut self) {
+        if let Some(tel) = self.tel {
+            let labels = [tel.text(self.hostname), self.error as u64];
+            tel.histogram(DNS_LOOKUP_DURATION, labels)
+                .record(self.io.ctx.now().saturating_duration_since(self.started));
+        }
+    }
+}
+
+/// One query under way. Reports it when dropped.
+struct QueryTimer<'r, 'q, 'rt, 'c, F: DnsSocketFactory + ?Sized> {
+    req: &'r Request<'q, 'rt, 'c, F>,
+    started: Instant,
+    /// Address of the nameserver as the value of a text label.
+    host: u32,
+    port: u16,
+    tcp: bool,
+    error: ErrorType,
+}
+
+impl<F: DnsSocketFactory + ?Sized> QueryTimer<'_, '_, '_, '_, F> {
+    fn end(mut self, err: Option<DnsError>) {
+        self.error = error_type(err);
+    }
+}
+
+impl<F: DnsSocketFactory + ?Sized> Drop for QueryTimer<'_, '_, '_, '_, F> {
+    fn drop(&mut self) {
+        if let Some(tel) = self.req.tel
+            && !self.req.settled.get()
+        {
+            let labels = [
+                u64::from(self.host),
+                u64::from(self.port),
+                u64::from(self.tcp),
+                self.error as u64,
+            ];
+            tel.histogram(DNS_QUERY_DURATION, labels).record(
+                self.req
+                    .io
+                    .ctx
+                    .now()
+                    .saturating_duration_since(self.started),
+            );
+        }
+    }
+}
+
+fn error_type(err: Option<DnsError>) -> ErrorType {
+    err.map_or(ErrorType::None, |err| err.error_type())
 }
 
 /// State of one lookup. It lives in the arena to keep lookup futures small.
@@ -499,6 +558,7 @@ pub struct DnsResolver<'a> {
     query_pool: &'a Pool<'a, QueryScratch>,
     flights: Flights<'a>,
     stats: RefCell<DnsStats>,
+    tel: OnceCell<ShardTelemetry<'a>>,
     ns_cursor: Cell<usize>,
 }
 
@@ -610,8 +670,33 @@ impl<'a> DnsResolver<'a> {
             query_pool,
             flights,
             stats: RefCell::new(DnsStats::default()),
+            tel: OnceCell::new(),
             ns_cursor: Cell::new(0),
         })
+    }
+
+    /// Reports lookups as `dns.lookup.duration`, and queries and the cache as further metrics of
+    /// [`carbyne_ops::semconv`]. Call it before the first lookup; a second call does nothing.
+    ///
+    /// Each name looked up becomes the value of a label. `RegistryConfig::max_series` limits how
+    /// many of those all metrics keep together, so if strangers choose the names, they can crowd
+    /// out other metrics' labels.
+    pub fn observe(&self, tel: ShardTelemetry<'a>) {
+        let _ = self.tel.set(tel);
+    }
+
+    fn count_search(&self, result: CacheResult) {
+        let mut stats = self.stats.borrow_mut();
+        let count = match result {
+            CacheResult::Miss => &mut stats.cache_misses,
+            CacheResult::Hit => &mut stats.cache_hits,
+            CacheResult::NegativeHit => &mut stats.cache_neg_hits,
+            CacheResult::Merged => &mut stats.merged_lookups,
+        };
+        *count += 1;
+        if let Some(tel) = self.tel.get() {
+            tel.counter(DNS_CACHE_LOOKUPS, [result as u64]).inc();
+        }
     }
 
     #[must_use]
@@ -622,8 +707,8 @@ impl<'a> DnsResolver<'a> {
 
     #[must_use]
     #[inline]
-    pub fn stats(&self) -> DnsStatsSnapshot {
-        self.stats.borrow().snapshot()
+    pub fn stats(&self) -> DnsStats {
+        *self.stats.borrow()
     }
 
     #[must_use]
@@ -673,19 +758,22 @@ impl<'a> DnsResolver<'a> {
         out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
     ) -> impl Future<Output = Result<usize, DnsError>> {
         async move {
-            if let Some(added) = self.answer_locally(hostname, None, out)? {
-                return Ok(added);
-            }
-
             let mut req = self.request(io, rng, hostname);
-            while req.candidate < self.search_candidate_count(hostname) {
-                match self.lookup_both(&req, out).await {
-                    Err(DnsError::NxDomain) => req.candidate += 1,
-                    res => return res,
-                }
-            }
-
-            Err(DnsError::NxDomain)
+            let res = match self.answer_locally(hostname, None, out).transpose() {
+                Some(res) => res,
+                None => loop {
+                    match self.lookup_both(&req, out).await {
+                        Err(DnsError::NxDomain)
+                            if req.candidate + 1 < self.search_candidate_count(hostname) =>
+                        {
+                            req.candidate += 1;
+                        }
+                        res => break res,
+                    }
+                },
+            };
+            req.error = error_type(res.err());
+            res
         }
     }
 
@@ -703,19 +791,22 @@ impl<'a> DnsResolver<'a> {
                 return Err(DnsError::UnsupportedType(qtype));
             }
 
-            if let Some(added) = self.answer_locally(hostname, Some(qtype), out)? {
-                return Ok(added);
-            }
-
             let mut req = self.request(io, rng, hostname);
-            while req.candidate < self.search_candidate_count(hostname) {
-                match self.lookup(&req, qtype, out).await {
-                    Err(DnsError::NxDomain) => req.candidate += 1,
-                    res => return res,
-                }
-            }
-
-            Err(DnsError::NxDomain)
+            let res = match self.answer_locally(hostname, Some(qtype), out).transpose() {
+                Some(res) => res,
+                None => loop {
+                    match self.lookup(&req, qtype, out).await {
+                        Err(DnsError::NxDomain)
+                            if req.candidate + 1 < self.search_candidate_count(hostname) =>
+                        {
+                            req.candidate += 1;
+                        }
+                        res => break res,
+                    }
+                },
+            };
+            req.error = error_type(res.err());
+            res
         }
     }
 
@@ -760,7 +851,7 @@ impl<'a> DnsResolver<'a> {
     }
 
     fn request<'q, 'rt, 'c, F: DnsSocketFactory + ?Sized>(
-        &self,
+        &'q self,
         io: &'q DnsIo<'rt, 'c, F>,
         rng: &'q mut SecureRng,
         hostname: &'q str,
@@ -772,6 +863,14 @@ impl<'a> DnsResolver<'a> {
             hostname,
             candidate: 0,
             deadline: limit.map(|limit| io.ctx.deadline_in(limit)),
+            // An IP address is no name to look up.
+            tel: self
+                .tel
+                .get()
+                .filter(|_| parse_ip_literal(hostname).is_none()),
+            started: io.ctx.now(),
+            error: ErrorType::Aborted,
+            settled: Cell::new(false),
         }
     }
 
@@ -798,7 +897,7 @@ impl<'a> DnsResolver<'a> {
         }
 
         if added.is_some() {
-            self.stats.borrow_mut().hosts_hits.inc();
+            self.stats.borrow_mut().hosts_hits += 1;
         }
 
         added
@@ -817,6 +916,7 @@ impl<'a> DnsResolver<'a> {
             const A: DnsRecordType = DnsRecordType::A;
             const AAAA: DnsRecordType = DnsRecordType::Aaaa;
 
+            req.settled.set(false);
             let mut v6_ips = IpList::new();
             let (v4, v6) = if self.cfg.resolv.single_request {
                 (None, None)
@@ -833,6 +933,7 @@ impl<'a> DnsResolver<'a> {
 
                     // A name that does not exist has no AAAA records either.
                     if v4 == Some(Err(DnsError::NxDomain)) {
+                        req.settled.set(true);
                         return Poll::Ready((v4, v6));
                     }
 
@@ -912,7 +1013,7 @@ impl<'a> DnsResolver<'a> {
                 }
             };
 
-            self.stats.borrow_mut().cache_misses.inc();
+            self.count_search(CacheResult::Miss);
             let answer = if let Some(mut scratch) = slot {
                 self.query_name_with_cname_chase(&mut scratch, req)
                     .await
@@ -954,7 +1055,7 @@ impl<'a> DnsResolver<'a> {
                 let until = deadline.map_or(patience, |dl| dl.min(patience));
                 match with_deadline(ctx, Some(until), follow).await {
                     Ok(Some(answer)) => {
-                        self.stats.borrow_mut().merged_lookups.inc();
+                        self.count_search(CacheResult::Merged);
                         return Shared::Answered(settle(answer, out));
                     }
                     // The leader was dropped, so look again.
@@ -1003,21 +1104,13 @@ impl<'a> DnsResolver<'a> {
         out: &mut IpList,
     ) -> Option<Result<usize, DnsError>> {
         let hit = self.cache.borrow_mut().lookup_into(name, qtype, now, out)?;
-        let mut stats = self.stats.borrow_mut();
-        Some(match hit {
-            DnsCacheHit::Addresses(added) => {
-                stats.cache_hits.inc();
-                Ok(added)
-            }
-            DnsCacheHit::NxDomain => {
-                stats.cache_neg_hits.inc();
-                Err(DnsError::NxDomain)
-            }
-            DnsCacheHit::NoData => {
-                stats.cache_neg_hits.inc();
-                Err(DnsError::NoRecords)
-            }
-        })
+        let (result, answer) = match hit {
+            DnsCacheHit::Addresses(added) => (CacheResult::Hit, Ok(added)),
+            DnsCacheHit::NxDomain => (CacheResult::NegativeHit, Err(DnsError::NxDomain)),
+            DnsCacheHit::NoData => (CacheResult::NegativeHit, Err(DnsError::NoRecords)),
+        };
+        self.count_search(result);
+        Some(answer)
     }
 
     /// Caches what the OS answered.
@@ -1212,7 +1305,7 @@ impl<'a> DnsResolver<'a> {
                 }
 
                 if turn > 0 {
-                    self.stats.borrow_mut().retries.inc();
+                    self.stats.borrow_mut().retries += 1;
                 }
 
                 let servers = self.cfg.resolv.nameservers.as_slice();
@@ -1227,19 +1320,23 @@ impl<'a> DnsResolver<'a> {
                     let mut res = Err(DnsError::Timeout);
                     if !need_tcp {
                         self.start_exchange(scratch, req);
+                        let timer = req.time_query(scratch.exchange.server, false);
                         match self.exchange_udp(scratch, req.io).await {
                             Ok(ExchangeOutcome::Parsed(parsed)) => res = Ok(parsed),
                             Ok(ExchangeOutcome::NeedsTcp) => {
-                                self.stats.borrow_mut().tcp_fallbacks.inc();
+                                self.stats.borrow_mut().tcp_fallbacks += 1;
                                 need_tcp = true;
                             }
                             Err(err) => res = Err(err),
                         }
+                        timer.end(if need_tcp { None } else { failure_of(res) });
                     }
 
                     if need_tcp {
                         self.start_exchange(scratch, req);
+                        let timer = req.time_query(scratch.exchange.server, true);
                         res = self.exchange_tcp(scratch, req.io).await;
+                        timer.end(failure_of(res));
                     }
 
                     match res {
@@ -1306,7 +1403,7 @@ impl<'a> DnsResolver<'a> {
         io: &DnsIo<'_, '_, F>,
     ) -> impl Future<Output = Result<ExchangeOutcome, DnsError>> {
         async move {
-            self.stats.borrow_mut().udp_queries.inc();
+            self.stats.borrow_mut().udp_queries += 1;
             let sock = io.sockets.open_udp(scratch.exchange.server);
             let own = ExchangeSock::udp(io.ctx, sock.map_err(DnsError::Io)?);
             let mut buf = io.pool.acquire_one().ok_or(DnsError::PoolExhausted)?;
@@ -1331,7 +1428,11 @@ impl<'a> DnsResolver<'a> {
                     && peer.ip().to_canonical() == server.ip().to_canonical();
                 let msg = DnsMessage::parse(payload).ok();
                 let Some(msg) = msg.filter(|msg| is_server && scratch.is_answered_by(msg)) else {
-                    self.stats.borrow_mut().spoofed_or_corrupt_dropped.inc();
+                    self.stats.borrow_mut().spoofed_or_corrupt_dropped += 1;
+                    if let Some(tel) = self.tel.get() {
+                        tel.counter(DNS_DROPPED_REPLIES, []).inc();
+                    }
+
                     continue;
                 };
 
@@ -1477,6 +1578,14 @@ fn parse_query_name(hostname: &str) -> Result<DnsName, DnsError> {
     }
 
     Ok(name)
+}
+
+/// Why the nameserver that was asked is of no use.
+fn failure_of(res: Result<ParsedAnswer, DnsError>) -> Option<DnsError> {
+    match res {
+        Ok(parsed) => parsed.failure(),
+        Err(err) => Some(err),
+    }
 }
 
 enum ExchangeOutcome {

@@ -5,10 +5,12 @@
 #![allow(
     clippy::future_not_send,
     clippy::large_futures,
+    clippy::large_stack_arrays,
     clippy::large_types_passed_by_value
 )]
 
 use core::cell::{Cell, RefCell};
+use core::fmt::Write;
 use core::future::{Future, poll_fn};
 use core::mem::MaybeUninit;
 use core::pin::pin;
@@ -17,7 +19,7 @@ use core::task::Poll;
 use carbyne_bytes::{ByteBuf, InlineStr};
 use carbyne_collections::InlineVec;
 use carbyne_dns::{
-    ArenaDnsExt, DnsError, DnsIo, DnsResolver, DnsStatsSnapshot, MAX_CACHED_IPS, MAX_CNAME_DEPTH,
+    ArenaDnsExt, DnsError, DnsIo, DnsResolver, DnsStats, MAX_CACHED_IPS, MAX_CNAME_DEPTH,
     ResolverConfig,
 };
 use carbyne_io::ShardId;
@@ -26,6 +28,8 @@ use carbyne_net::{
     DnsRecord, DnsRecordType, IpAddr, Ipv4Addr, Ipv6Addr, ResolvConfig, decode_dns_tcp_frame,
     encode_dns_message, encode_dns_tcp_frame,
 };
+use carbyne_ops::semconv::{DNS_CACHE_LOOKUPS, DNS_DROPPED_REPLIES};
+use carbyne_ops::{Registry, RegistryConfig, Telemetry, TextFormat};
 use carbyne_prop::{PropRng, PropRunner};
 use carbyne_rand::{SecureRng, Seed};
 use carbyne_runtime::{ArenaRuntimeExt, Either, race};
@@ -72,6 +76,7 @@ struct Client<'r, 'a> {
     resolver: &'r DnsResolver<'a>,
     io: &'r DnsIo<'a, 'r, SimSocketFactory<'a>>,
     rng: RefCell<SecureRng>,
+    telemetry: &'r Telemetry<'a>,
 }
 
 impl Client<'_, '_> {
@@ -110,8 +115,26 @@ impl Client<'_, '_> {
             .map(|_| out)
     }
 
-    fn stats(&self) -> DnsStatsSnapshot {
+    fn stats(&self) -> DnsStats {
         self.resolver.stats()
+    }
+
+    /// Adds up the Prometheus samples of `metric` whose labels start with `labels`.
+    fn sample(&self, metric: &str, labels: &str) -> f64 {
+        let mut raw = [MaybeUninit::<u8>::uninit(); 64 * 1024];
+        let mut page = ByteBuf::from_uninit_slice(&mut raw);
+        let done = self
+            .telemetry
+            .scrape(TextFormat::Prometheus)
+            .fill(&mut page);
+        assert_eq!(done, Ok(true));
+        core::str::from_utf8(page.as_bytes())
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix(metric)?.strip_prefix('{'))
+            .filter(|line| line.starts_with(labels))
+            .map(|line| line.rsplit(' ').next().unwrap().parse::<f64>().unwrap())
+            .sum()
     }
 }
 
@@ -386,6 +409,11 @@ where
         .carve_dns_resolver(rcfg, b"", 32, &mut rng)
         .map_err(|_| "resolver")?;
     let resolver: &_ = arena.alloc_val(resolver).map_err(|_| "arena")?;
+    let registry = Registry::new_in(&mut arena, RegistryConfig::new("dns", 1));
+    let telemetry = registry
+        .and_then(Registry::finish)
+        .map_err(|_| "registry")?;
+    resolver.observe(telemetry.claim(ShardId::new(0)).ok_or("claim")?);
     let sockets = sim.socket_factory(CLIENT);
     let (ctx, pool) = sim
         .shard_handles(CLIENT, ShardId::new(0))
@@ -398,6 +426,7 @@ where
             resolver,
             io: &io,
             rng: RefCell::new(rng),
+            telemetry,
         })
         .await;
         done.set(Some(res));
@@ -410,6 +439,18 @@ where
 
     let _ = sim.run_until(Instant::from_nanos(60_000_000_000), 2_000_000);
     done.get().unwrap_or(Err("client never finished"))?;
+    let stats = resolver.stats();
+    let results = [
+        stats.cache_misses,
+        stats.cache_hits,
+        stats.cache_neg_hits,
+        stats.merged_lookups,
+    ];
+    ensure(
+        [0, 1, 2, 3].map(|result| telemetry.total(DNS_CACHE_LOOKUPS, [result])) == results
+            && telemetry.total(DNS_DROPPED_REPLIES, []) == stats.spoofed_or_corrupt_dropped,
+        "metrics differ from the resolver's own counts",
+    )?;
     ensure(
         pool.available() == pool.capacity(),
         "lookup leaked an I/O buffer",
@@ -992,6 +1033,7 @@ fn rounds_are_spaced_out(prop: &mut PropRng) -> Outcome {
             )?;
             let took_ms = (c.io.ctx.now().as_nanos() - begin) / 1_000_000;
             ensure(c.stats().udp_queries == 6, "wrong number of queries")?;
+            ensure(c.stats().retries == 5, "wrong number of retries")?;
             // Six queries take 200 ms each, with two delays of up to 400 ms between rounds.
             ensure(took_ms > 1_200, "no delay between rounds")?;
             ensure(took_ms <= 2_000, "delay is too long")
@@ -1430,10 +1472,125 @@ fn both_families_share_a_search_domain(prop: &mut PropRng) -> Outcome {
     )
 }
 
+/// Each lookup is reported under the name given, and each query under the nameserver asked.
+fn lookups_and_queries_are_reported(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&["corp.test"]),
+        |cfg| cfg.resolv.attempts = 1,
+        |q, out| {
+            let is_a = q.question.qtype == DnsRecordType::A;
+            match q.question.name.as_str() {
+                "app.test" if q.server == 0 => {}
+                "late.corp.test" | "gone.test" if is_a => {
+                    reply(q, DnsRcode::NxDomain, &[], &[soa("test", 60)], out);
+                }
+                "late.corp.test" | "gone.test" | "silent.test" => {}
+                "empty.test" => reply(q, DnsRcode::NoError, &[], &[soa("test", 60)], out),
+                "bad.test" => reply(q, DnsRcode::ServFail, &[], &[], out),
+                "big.test" if !q.tcp => {
+                    let mut hdr = header(q, DnsRcode::NoError);
+                    hdr.truncated = true;
+                    let _ = encode_dns_message(hdr, &[q.question], &[], &[], &[], out).unwrap();
+                }
+                _ => reply_app(q, 60, out),
+            }
+        },
+        async |c| {
+            for _ in 0..2 {
+                ensure(only(&c.a("app.test").await, APP_IP), "lookup failed")?;
+            }
+
+            // Nobody answers for the AAAA record of `late.corp.test`, but its A record settles
+            // that the next name must be tried. That query does not count, and later ones do.
+            ensure(both_families(&c.both("late").await), "search failed")?;
+            ensure(
+                c.both("gone.test.").await == Err(DnsError::NxDomain),
+                "expected NXDOMAIN",
+            )?;
+            let _ = c.a("empty.test").await;
+            let _ = c.a("bad.test").await;
+            let _ = c.a("big.test").await;
+            let _ = c.a("10.9.8.7").await;
+            let _ = c.a("localhost").await;
+            let wait = c.io.ctx.sleep(Duration::from_millis_saturating(50));
+            let _ = race(c.both("silent.test"), wait).await;
+
+            for (labels, count) in [
+                ("dns_question_name=\"app.test\",otel", 2.0),
+                ("dns_question_name=\"late\",otel", 1.0),
+                (
+                    "dns_question_name=\"gone.test.\",error_type=\"host_not_found\"",
+                    1.0,
+                ),
+                (
+                    "dns_question_name=\"empty.test\",error_type=\"no_data\"",
+                    1.0,
+                ),
+                (
+                    "dns_question_name=\"bad.test\",error_type=\"server_failure\"",
+                    1.0,
+                ),
+                ("dns_question_name=\"big.test\",otel", 1.0),
+                ("dns_question_name=\"localhost\",otel", 1.0),
+                (
+                    "dns_question_name=\"silent.test\",error_type=\"aborted\"",
+                    1.0,
+                ),
+                ("", 9.0),
+            ] {
+                let got = c.sample("dns_lookup_duration_seconds_count", labels);
+                ensure((count..=count).contains(&got), "wrong count of lookups")?;
+            }
+
+            for (server, labels, count) in [
+                (1, "\"udp\",otel", 6.0),
+                (1, "\"tcp\",otel", 1.0),
+                (1, "\"udp\",error_type=\"timeout\"", 1.0),
+                (1, "\"udp\",error_type=\"server_failure\"", 1.0),
+                (1, "\"udp\",error_type=\"aborted\"", 2.0),
+                (2, "\"udp\",otel", 1.0),
+                (2, "\"udp\",error_type=\"server_failure\"", 1.0),
+                (0, "", 13.0),
+            ] {
+                let mut start = InlineStr::<128>::new();
+                if server > 0 {
+                    write!(
+                        start,
+                        "server_address=\"10.0.0.{server}\",server_port=\"53\",network_transport={labels}"
+                    )
+                    .unwrap();
+                }
+
+                let got = c.sample("carbyne_dns_query_duration_seconds_count", start.as_str());
+                ensure((count..=count).contains(&got), "wrong count of queries")?;
+            }
+
+            // The first lookup waited 200 ms for the first server, and the last was dropped.
+            for (metric, labels, seconds) in [
+                ("dns_lookup_duration", "dns_question_name=\"app.test\"", 0.2),
+                (
+                    "dns_lookup_duration",
+                    "dns_question_name=\"silent.test\"",
+                    0.05,
+                ),
+                ("carbyne_dns_query_duration", "", 0.3),
+            ] {
+                let mut name = InlineStr::<64>::new();
+                write!(name, "{metric}_seconds_sum").unwrap();
+                let got = c.sample(name.as_str(), labels);
+                ensure((seconds..seconds + 0.02).contains(&got), "wrong duration")?;
+            }
+
+            Ok(())
+        },
+    )
+}
+
 type Scenario = fn(&mut PropRng) -> Outcome;
 
 pub(crate) fn run_all(runner: &mut PropRunner) -> bool {
-    let scenarios: [(&str, Scenario); 34] = [
+    let scenarios: [(&str, Scenario); 35] = [
         ("concurrent_lookups", concurrent_lookups),
         ("cname_nodata_is_cached", cname_nodata_is_cached),
         (
@@ -1509,6 +1666,10 @@ pub(crate) fn run_all(runner: &mut PropRunner) -> bool {
         (
             "both_families_share_a_search_domain",
             both_families_share_a_search_domain,
+        ),
+        (
+            "lookups_and_queries_are_reported",
+            lookups_and_queries_are_reported,
         ),
     ];
 

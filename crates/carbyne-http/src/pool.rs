@@ -382,6 +382,8 @@ impl<'a> ConnPool<'a> {
     ///
     /// A request that is sent again on a new connection counts as two. Both end when the whole
     /// response is here.
+    ///
+    /// The resolver in [`PoolIo`] is observed on its own, with [`DnsResolver::observe`].
     pub fn observe(&self, tel: ShardTelemetry<'a>) {
         let _ = self.tel.set(tel);
     }

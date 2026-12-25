@@ -445,6 +445,7 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64) {
             dg = dg.wrapping_mul(0x100_0000_01B3) ^ 0x58;
 
             let snap = resolver_slot.stats();
+            check(snap.hosts_hits == 1, 38);
             stats_hits.set(snap.cache_hits + snap.cache_neg_hits);
             stats_tcp.set(snap.tcp_fallbacks);
             result_digest.set(dg);
