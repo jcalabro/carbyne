@@ -194,6 +194,12 @@ CONST_MANIFEST: Final[tuple[ConstEntry, ...]] = (
         (2, 0),
     ),
     ConstEntry(
+        "DNS_SERVICE_ERR_TIMEOUT",
+        "(int64_t)kDNSServiceErr_Timeout",
+        (10, 7),
+        (5, 0),
+    ),
+    ConstEntry(
         "DNS_SERVICE_FLAGS_MORE_COMING",
         "(int64_t)kDNSServiceFlagsMoreComing",
         (10, 3),

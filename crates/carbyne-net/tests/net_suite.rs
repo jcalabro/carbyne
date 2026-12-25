@@ -12,7 +12,7 @@ use carbyne_net::{
     DnsOpcode, DnsRcode, DnsRdata, DnsRecord, DnsRecordType, DnsWireError, Host, IpAddr, IpNet,
     Ipv4Addr, Ipv4Net, Ipv6Addr, Ipv6Net, ResolvConfig, SocketAddr, SocketAddrV4, SocketAddrV6,
     TxtIter, Uri, UriError, decode_dns_tcp_frame, encode_dns_message, encode_dns_query,
-    encode_dns_tcp_frame, lookup_hosts,
+    encode_dns_tcp_frame, lookup_hosts, lookup_hosts_with,
 };
 use carbyne_prop::PropRunner;
 
@@ -791,8 +791,91 @@ options ndots:3 timeout:2 attempts:4 rotate edns0 tcp
 
     check(cfg.rotate && cfg.edns0 && cfg.use_vc, 84);
 
+    let zoned = b"nameserver fe80::1%eth0\nnameserver fe80::1%9\nnameserver fe80::1%nope\n";
+    let zone_index = |name: &str| (name == "eth0").then_some(3);
+    let zoned = ResolvConfig::parse_with_zones(zoned, zone_index);
+    let scopes = zoned.nameservers.as_slice().iter().map(|ns| match ns {
+        SocketAddr::V6(v6) => v6.scope_id(),
+        SocketAddr::V4(_) => u32::MAX,
+    });
+    check(scopes.eq([3, 9, 0]), 86);
+
     let empty = ResolvConfig::parse(b"").with_default_nameserver();
     check(empty.nameservers.len() == 1, 85);
+}
+
+fn test_dns_name_zones() {
+    let within = |name: &str, zone: &str| {
+        let zone = DnsName::parse(zone).unwrap();
+        DnsName::parse(name).unwrap().is_within(&zone)
+    };
+
+    check(within("example.com", "example.com"), 91);
+    check(within("a.b.Example.COM", "eXample.com."), 91);
+    check(within("com", "."), 91);
+    check(!within("badexample.com", "example.com"), 92);
+    check(!within("com", "example.com"), 92);
+    check(!within("example.com.evil", "example.com"), 92);
+
+    let is_query = |name: &str| DnsName::parse(name).unwrap().is_query_domain();
+    check(is_query("my_service") && is_query("_sip._tcp.test"), 93);
+    check(!is_query("host.my_tld") && !is_query("10.0.0.300"), 93);
+}
+
+/// Reading a hosts file in pieces finds what a scan of each line that fits the buffer finds.
+fn test_hosts_in_pieces(runner: &mut PropRunner) {
+    let res = runner.check("hosts_in_pieces", 2_000, 0, |rng| {
+        let mut file = [0u8; 600];
+        let mut len = 0usize;
+        let mut buf = [0u8; 80];
+        let buf = &mut buf[..24 + rng.range_usize(57)];
+
+        // Padding puts lines on both sides of the buffer size, with the text at either end.
+        while len < 480 {
+            let line: &[u8] = match rng.range_u32(5) {
+                0 => b"10.0.0.1 app",
+                1 => b"10.0.0.2\tother app",
+                2 => b"::1 app # app",
+                3 => b"10.0.0.3 other",
+                _ => b"",
+            };
+            let pad = if rng.next_bool() {
+                rng.range_usize(90)
+            } else {
+                0
+            };
+            let end = len + pad + line.len();
+            file[len..end].fill(b' ');
+            let at = if rng.next_bool() { len } else { len + pad };
+            file[at..at + line.len()].copy_from_slice(line);
+            file[end] = b'\n';
+            len = end + 1;
+        }
+
+        // Sometimes the last line has no newline.
+        let file = &file[..len - rng.range_usize(2)];
+        let mut want: InlineVec<IpAddr, 8> = InlineVec::new();
+        for line in file.split(|&b| b == b'\n').filter(|l| l.len() < buf.len()) {
+            let _ = lookup_hosts(line, "app", &mut want);
+        }
+
+        let mut rest = file;
+        let mut got: InlineVec<IpAddr, 8> = InlineVec::new();
+        let read = |out: &mut [u8]| {
+            let n = rest.len().min(out.len()).min(1 + rng.range_usize(100));
+            let (now, later) = rest.split_at(n);
+            out[..n].copy_from_slice(now);
+            rest = later;
+            n
+        };
+        let added = lookup_hosts_with(read, buf, "app", &mut got);
+        if got.as_slice() == want.as_slice() && added == want.len() {
+            Ok(())
+        } else {
+            Err(94i32)
+        }
+    });
+    check(res.is_ok(), 94);
 }
 
 fn test_fuzz_dns_and_guard_pages(page_size: usize, runner: &mut PropRunner) {
@@ -865,6 +948,8 @@ fn main(args: carbyne_sys::ProcessArgs) -> i32 {
     test_lpm_ipv6_and_dual_stack(page_size, &mut runner);
     test_dns_wire_roundtrip_and_hostile();
     test_hosts_and_resolv_parsers();
+    test_dns_name_zones();
+    test_hosts_in_pieces(&mut runner);
     test_fuzz_dns_and_guard_pages(page_size, &mut runner);
     let _ = carbyne_sys::write_stdout_all(b"net_suite ok\n");
     0

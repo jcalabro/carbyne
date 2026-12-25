@@ -151,6 +151,55 @@ pub fn lookup_hosts<const N: usize>(
     out.len().saturating_sub(start_len)
 }
 
+/// [`lookup_hosts`] over a file of any size, read through `buf`.
+///
+/// `read` fills a prefix of the slice it is given and returns its length, or 0 at the end of the
+/// file. Lines longer than `buf` are skipped.
+pub fn lookup_hosts_with<const N: usize>(
+    mut read: impl FnMut(&mut [u8]) -> usize,
+    buf: &mut [u8],
+    hostname: &str,
+    out: &mut InlineVec<IpAddr, N>,
+) -> usize {
+    let mut added = 0usize;
+    // Bytes of an unfinished line at the front of `buf`.
+    let mut held = 0usize;
+    let mut skipping = false;
+
+    loop {
+        let free = buf.get_mut(held..).unwrap_or(&mut []);
+        let n = read(free).min(free.len());
+        let filled = held + n;
+        let at_end = n == 0;
+
+        let text = buf.get(..filled).unwrap_or(&[]);
+        let last_newline = text.iter().rposition(|&b| b == b'\n');
+        let complete = if at_end {
+            filled
+        } else {
+            last_newline.map_or(0, |pos| pos + 1)
+        };
+
+        let mut lines = text.get(..complete).unwrap_or(&[]);
+        if skipping && complete > 0 {
+            let _ = next_line(&mut lines);
+            skipping = false;
+        }
+
+        added += lookup_hosts(lines, hostname, out);
+        if at_end {
+            return added;
+        }
+
+        buf.copy_within(complete..filled, 0);
+        held = filled - complete;
+        if skipping || held == buf.len() {
+            skipping = true;
+            held = 0;
+        }
+    }
+}
+
 /// Parsed `/etc/resolv.conf` stub resolver configuration (zero heap allocation).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvConfig {
@@ -187,8 +236,16 @@ impl ResolvConfig {
     }
 
     /// Parses `/etc/resolv.conf` content from caller-supplied bytes with zero syscalls.
+    ///
+    /// A named zone, as in `fe80::1%eth0`, gets scope 0. [`Self::parse_with_zones`] resolves it.
     #[must_use]
     pub fn parse(content: &[u8]) -> Self {
+        Self::parse_with_zones(content, |_| None)
+    }
+
+    /// [`Self::parse`], with `zone_index` giving the index of a named network interface.
+    #[must_use]
+    pub fn parse_with_zones(content: &[u8], zone_index: impl Fn(&str) -> Option<u32>) -> Self {
         let mut cfg = Self::new();
         let mut rem = content;
         while !rem.is_empty() {
@@ -217,7 +274,7 @@ impl ResolvConfig {
             match directive {
                 "nameserver" => {
                     let tok = args.split([' ', '\t']).next().unwrap_or("");
-                    if let Some(addr) = parse_nameserver_token(tok) {
+                    if let Some(addr) = parse_nameserver_token(tok, &zone_index) {
                         let _ = cfg.nameservers.try_push(addr);
                     }
                 }
@@ -290,7 +347,10 @@ impl ResolvConfig {
     }
 }
 
-fn parse_nameserver_token(tok: &str) -> Option<SocketAddr> {
+fn parse_nameserver_token(
+    tok: &str,
+    zone_index: impl Fn(&str) -> Option<u32>,
+) -> Option<SocketAddr> {
     if tok.is_empty() {
         return None;
     }
@@ -305,7 +365,9 @@ fn parse_nameserver_token(tok: &str) -> Option<SocketAddr> {
         }
 
         let v6 = Ipv6Addr::parse_str(ip_part).ok()?;
-        let scope_id = parse_u32_ascii(zone_part).unwrap_or(0);
+        let scope_id = parse_u32_ascii(zone_part)
+            .or_else(|| zone_index(zone_part))
+            .unwrap_or(0);
         return Some(SocketAddr::V6(SocketAddrV6::new(v6, DNS_PORT, 0, scope_id)));
     }
 

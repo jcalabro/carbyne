@@ -2773,6 +2773,7 @@ pub struct SystemDnsResult {
     pub min_ttl: u32,
     pub done: bool,
     pub saw_no_such_record: bool,
+    pub timed_out: bool,
     pub error_code: i32,
 }
 
@@ -2786,6 +2787,7 @@ impl SystemDnsResult {
             min_ttl: u32::MAX,
             done: false,
             saw_no_such_record: false,
+            timed_out: false,
             error_code: 0,
         }
     }
@@ -2848,13 +2850,13 @@ unsafe extern "C" fn dns_getaddrinfo_reply(
                     *slot = Some(addr);
                     out.count += 1;
                 }
-                if ttl > 0 && ttl < out.min_ttl {
-                    out.min_ttl = ttl;
-                }
+                out.min_ttl = out.min_ttl.min(ttl);
             }
         }
     } else if error_code == ffi::DNS_SERVICE_ERR_NO_SUCH_RECORD {
         out.saw_no_such_record = true;
+    } else if error_code == ffi::DNS_SERVICE_ERR_TIMEOUT {
+        out.timed_out = true;
     } else if out.error_code == 0 {
         out.error_code = error_code;
     }

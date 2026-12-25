@@ -46,8 +46,9 @@ pub use op::{
     Interest, IoRole, OpCode, OpDescriptor, STAT_PATH_OFFSET, SendAllError, Submission,
 };
 pub use os::{
-    bind_tcp_listener, bind_udp_socket, mkdir_at_sync, open_dir_sync, open_tcp_socket,
-    socket_local_addr, socket_peer_addr, symlink_at_sync, tcp_peer_addr, unlink_at_sync,
+    bind_tcp_listener, bind_udp_socket, connect_udp_socket, mkdir_at_sync, open_dir_sync,
+    open_tcp_socket, socket_local_addr, socket_peer_addr, symlink_at_sync, tcp_peer_addr,
+    unlink_at_sync,
 };
 pub use stream::{DecodeOutcome, FrameDecoder, FrameEncoder, FrameStatus, StreamBuf, WriteBuf};
 pub use table::{

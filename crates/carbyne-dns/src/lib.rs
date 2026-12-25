@@ -16,9 +16,18 @@
 
 //! Zero-allocation async cached DNS stub resolver (`carbyne-dns`).
 //!
-//! Runs identically over Linux `io_uring` and `carbyne-sim` (`SimEngine`), enforcing RFC 5452
-//! source-address + TXID + question verification, automatic TC-bit TCP fallback, CNAME chain
-//! loop detection, `/etc/hosts` & `/etc/resolv.conf` support, and bounded SipHash-1-3 LRU caching.
+//! Runs identically over Linux `io_uring`, Darwin `kqueue`, and `carbyne-sim` (`SimEngine`).
+//!
+//! - Forged replies: a connected socket and source port per query, and checks of the sender, TXID,
+//!   and question. A query that keeps drawing mismatched replies moves to TCP (RFC 5452).
+//! - Transport: EDNS with a fallback to plain DNS (RFC 6891), TCP when a reply is truncated, and
+//!   failover across nameservers with jittered backoff.
+//! - Cache: a bounded SipHash-1-3 LRU. Negative answers need an SOA, and an NXDOMAIN covers every
+//!   type of its name (RFC 2308).
+//! - System configuration: `/etc/resolv.conf` and `/etc/hosts` on Linux, `mDNSResponder` on Darwin.
+//! - `localhost`, `.invalid`, and `.onion` never reach a nameserver (RFC 6761, RFC 7686).
+//!
+//! It does not validate DNSSEC. [`ResolverConfig`] holds every tunable.
 
 pub mod cache;
 pub mod platform;

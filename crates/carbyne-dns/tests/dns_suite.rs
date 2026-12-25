@@ -3,6 +3,9 @@
 #![allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
 
 #[cfg(not(miri))]
+mod scenarios;
+
+#[cfg(not(miri))]
 use core::cell::Cell;
 use core::mem::MaybeUninit;
 
@@ -17,6 +20,7 @@ use carbyne_io::ShardId;
 use carbyne_net::{DnsMessage, DnsName, DnsRecordType, IpAddr, Ipv4Addr, encode_dns_query};
 #[cfg(not(miri))]
 use carbyne_net::{Ipv6Addr, ResolvConfig};
+use carbyne_prop::PropRunner;
 #[cfg(not(miri))]
 use carbyne_rand::{Rng, Seed};
 #[cfg(not(miri))]
@@ -529,11 +533,96 @@ fn test_dns_sim_swarm_and_determinism() {
     }
 }
 
+/// Checks the cache against a search through everything that was ever put into it.
+fn test_cache_against_log(page_size: usize, runner: &mut PropRunner) {
+    const TYPES: [DnsRecordType; 2] = [DnsRecordType::A, DnsRecordType::Aaaa];
+    const SEC: u64 = 1_000_000_000;
+
+    struct Put {
+        name: usize,
+        qtype: DnsRecordType,
+        outcome: CachedOutcome,
+        expires_at: u64,
+    }
+
+    let names = ["App.test", "app.TEST", "api.test"].map(|s| DnsName::parse(s).unwrap());
+    let mut map = map_mem(256 * 1024, page_size);
+    let res = runner.check("cache_against_log", 500, 4, |rng| {
+        let mut arena = map.arena();
+        let mut cache = arena.carve_dns_cache(8, rng.next_u64(), 1).unwrap();
+        let [min, max, neg_max] = [6, 20, 20].map(|bound| rng.range_u64(bound));
+        cache.set_ttl_bounds(
+            Duration::from_secs_saturating(min),
+            Duration::from_secs_saturating(max),
+            Duration::from_secs_saturating(neg_max),
+        );
+
+        let mut log: InlineVec<Put, 40> = InlineVec::new();
+        let mut now = SEC;
+        for step in 0..40u8 {
+            now += rng.range_u64(4) * SEC;
+            let at = Instant::from_nanos(now);
+            let name = rng.range_usize(names.len());
+            let qtype = TYPES[rng.range_usize(2)];
+            let (outcome, cap) = match rng.range_u32(3) {
+                0 => (CachedOutcome::NxDomain, neg_max),
+                1 => (CachedOutcome::NoData, neg_max),
+                _ => {
+                    let mut ips = InlineVec::new();
+                    let _ = ips.try_push(IpAddr::V4(Ipv4Addr::new(10, 0, 0, step)));
+                    (CachedOutcome::Addresses(ips), max)
+                }
+            };
+            let ttl = rng.range_u32(25);
+            cache.put(&names[name], qtype, outcome.clone(), ttl, at);
+            let lives = match u64::from(ttl) {
+                0 => 0,
+                ttl if ttl < min => min.min(cap),
+                ttl => ttl.min(cap),
+            };
+            let _ = log.try_push(Put {
+                name,
+                qtype,
+                outcome,
+                expires_at: now + lives * SEC,
+            });
+
+            for (name, dns_name) in names.iter().enumerate() {
+                for qtype in TYPES {
+                    // The first two names are the same but for their case.
+                    let about_name = |p: &&Put| (p.name < 2) == (name < 2);
+                    let mut puts = log.as_slice().iter().rev().filter(about_name).peekable();
+                    // An NXDOMAIN speaks for the name until an answer shows that the name exists.
+                    let nx = puts.peek().is_some_and(|p| {
+                        p.outcome == CachedOutcome::NxDomain && now < p.expires_at
+                    });
+                    let own = puts
+                        .find(|p| p.qtype == qtype)
+                        .filter(|p| p.outcome != CachedOutcome::NxDomain && now < p.expires_at);
+                    let want = own
+                        .map(|p| p.outcome.clone())
+                        .or_else(|| nx.then_some(CachedOutcome::NxDomain));
+                    if cache.get(dns_name, qtype, at) != want {
+                        return Err(15i32);
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    });
+    check(res.is_ok(), 15);
+}
+
 fn main(args: ProcessArgs) -> i32 {
-    test_dns_cache_ttl_and_eviction(args.page_size());
+    let page_size = args.page_size();
+    let mut runner = PropRunner::new(args, "carbyne-dns", "dns_suite");
+    test_dns_cache_ttl_and_eviction(page_size);
+    test_cache_against_log(page_size, &mut runner);
     #[cfg(not(miri))]
     {
         test_dns_sim_swarm_and_determinism();
+        check(scenarios::run_all(&mut runner), 50);
     }
 
     let _ = carbyne_sys::write_stdout_all(b"dns_suite ok\n");

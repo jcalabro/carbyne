@@ -133,6 +133,7 @@ pub(super) const SIG_IGN: usize = 1;
 
 pub(super) const DNS_SERVICE_ERR_NO_ERROR: i32 = 0;
 pub(super) const DNS_SERVICE_ERR_NO_SUCH_RECORD: i32 = -65554;
+pub(super) const DNS_SERVICE_ERR_TIMEOUT: i32 = -65568;
 pub(super) const DNS_SERVICE_FLAGS_MORE_COMING: u32 = 0x1;
 pub(super) const DNS_SERVICE_FLAGS_ADD: u32 = 0x2;
 pub(super) const DNS_SERVICE_FLAGS_TIMEOUT: u32 = 0x1_0000;
@@ -737,6 +738,10 @@ pub(crate) const fn abi_probe_entries() -> &'static [(&'static str, i64)] {
         (
             "const:DNS_SERVICE_ERR_NO_SUCH_RECORD",
             DNS_SERVICE_ERR_NO_SUCH_RECORD as i64,
+        ),
+        (
+            "const:DNS_SERVICE_ERR_TIMEOUT",
+            DNS_SERVICE_ERR_TIMEOUT as i64,
         ),
         (
             "const:DNS_SERVICE_FLAGS_MORE_COMING",

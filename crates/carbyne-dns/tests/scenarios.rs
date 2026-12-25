@@ -1,0 +1,980 @@
+//! Resolver behavior against scripted nameservers in `SimEngine`.
+//!
+//! Each scenario runs once per property case, so the simulator's latencies differ every time.
+
+#![allow(
+    clippy::future_not_send,
+    clippy::large_futures,
+    clippy::large_types_passed_by_value
+)]
+
+use core::cell::Cell;
+use core::future::{Future, poll_fn};
+use core::mem::MaybeUninit;
+use core::pin::pin;
+use core::task::Poll;
+
+use carbyne_bytes::{ByteBuf, InlineStr};
+use carbyne_collections::InlineVec;
+use carbyne_dns::{
+    ArenaDnsExt, DnsError, DnsIo, DnsResolver, DnsStatsSnapshot, MAX_CACHED_IPS, MAX_CNAME_DEPTH,
+    PreopenedTcpPool, ResolverConfig,
+};
+use carbyne_io::ShardId;
+use carbyne_net::{
+    DnsClass, DnsHeader, DnsMessage, DnsName, DnsOpcode, DnsQuestion, DnsRcode, DnsRdata,
+    DnsRecord, DnsRecordType, IpAddr, Ipv4Addr, Ipv6Addr, ResolvConfig, decode_dns_tcp_frame,
+    encode_dns_message, encode_dns_tcp_frame,
+};
+use carbyne_prop::{PropRng, PropRunner};
+use carbyne_rand::{Rng, Seed};
+use carbyne_runtime::ArenaRuntimeExt;
+use carbyne_sim::{SimConfig, SimEngine, SwarmProfile, map_sim_memory};
+use carbyne_time::{Duration, Instant};
+
+type Outcome = Result<(), &'static str>;
+type Ips = InlineVec<IpAddr, MAX_CACHED_IPS>;
+type TcpPool = PreopenedTcpPool<32>;
+
+const SERVERS: u16 = 2;
+const CLIENT: u16 = 2;
+const APP_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 77);
+
+/// One query as a scripted nameserver sees it.
+struct Query<'q> {
+    server: u16,
+    tcp: bool,
+    msg: DnsMessage<'q>,
+    question: DnsQuestion,
+    /// How many times to send the UDP reply.
+    copies: Cell<u32>,
+}
+
+impl Query<'_> {
+    fn is(&self, name: &str) -> bool {
+        self.question.name.as_str() == name
+    }
+
+    fn edns_size(&self) -> Option<u16> {
+        match self.msg.opt()?.rdata {
+            DnsRdata::Opt {
+                udp_payload_size, ..
+            } => Some(udp_payload_size),
+            _ => None,
+        }
+    }
+}
+
+/// Everything a scenario's client code needs.
+struct Client<'r, 'a> {
+    resolver: &'r DnsResolver<'a>,
+    io: &'r DnsIo<'a, 'r, TcpPool>,
+    rng: Rng,
+}
+
+impl Client<'_, '_> {
+    async fn a(&self, host: &str) -> Result<Ips, DnsError> {
+        let mut rng = self.rng.clone();
+        let mut out = Ips::new();
+        self.resolver
+            .resolve_a(self.io, &mut rng, host, &mut out)
+            .await
+            .map(|_| out)
+    }
+
+    async fn aaaa(&self, host: &str) -> Result<Ips, DnsError> {
+        let mut rng = self.rng.clone();
+        let mut out = Ips::new();
+        self.resolver
+            .resolve_aaaa(self.io, &mut rng, host, &mut out)
+            .await
+            .map(|_| out)
+    }
+
+    async fn both(&self, host: &str) -> Result<Ips, DnsError> {
+        let mut rng = self.rng.clone();
+        let mut out = Ips::new();
+        self.resolver
+            .resolve_ips(self.io, &mut rng, host, &mut out)
+            .await
+            .map(|_| out)
+    }
+
+    fn stats(&self) -> DnsStatsSnapshot {
+        self.resolver.stats()
+    }
+}
+
+const fn ensure(cond: bool, msg: &'static str) -> Outcome {
+    if cond { Ok(()) } else { Err(msg) }
+}
+
+fn only(res: &Result<Ips, DnsError>, ip: Ipv4Addr) -> bool {
+    res.as_ref()
+        .is_ok_and(|ips| ips.as_slice() == [IpAddr::V4(ip)])
+}
+
+fn name(text: &str) -> DnsName {
+    DnsName::parse(text).unwrap()
+}
+
+fn record(owner: &str, ttl: u32, rdata: DnsRdata<'static>) -> DnsRecord<'static> {
+    let rtype = match rdata {
+        DnsRdata::A(_) => DnsRecordType::A,
+        DnsRdata::Aaaa(_) => DnsRecordType::Aaaa,
+        DnsRdata::Cname(_) => DnsRecordType::Cname,
+        DnsRdata::Ns(_) => DnsRecordType::Ns,
+        DnsRdata::Soa { .. } => DnsRecordType::Soa,
+        _ => panic!("unscripted record type"),
+    };
+
+    DnsRecord {
+        name: name(owner),
+        rtype,
+        class: DnsClass::In,
+        ttl,
+        rdata,
+    }
+}
+
+fn soa(zone: &str, ttl: u32) -> DnsRecord<'static> {
+    let rdata = DnsRdata::Soa {
+        mname: name("ns.test"),
+        rname: name("admin.test"),
+        serial: 1,
+        refresh: 3_600,
+        retry: 600,
+        expire: 86_400,
+        minimum: ttl,
+    };
+
+    record(zone, ttl, rdata)
+}
+
+/// Header of an ordinary recursive answer to `q`.
+const fn header(q: &Query<'_>, rcode: DnsRcode) -> DnsHeader {
+    DnsHeader {
+        id: q.msg.header().id,
+        is_response: true,
+        opcode: DnsOpcode::Query,
+        authoritative: false,
+        truncated: false,
+        recursion_desired: true,
+        recursion_available: true,
+        authentic_data: false,
+        checking_disabled: false,
+        rcode,
+        qdcount: 0,
+        ancount: 0,
+        nscount: 0,
+        arcount: 0,
+    }
+}
+
+fn reply(
+    q: &Query<'_>,
+    rcode: DnsRcode,
+    answers: &[DnsRecord<'_>],
+    authorities: &[DnsRecord<'_>],
+    out: &mut ByteBuf<'_>,
+) {
+    let _ = encode_dns_message(
+        header(q, rcode),
+        &[q.question],
+        answers,
+        authorities,
+        &[],
+        out,
+    )
+    .unwrap();
+}
+
+fn resolv(search: &[&str]) -> ResolvConfig {
+    let mut cfg = ResolvConfig::new();
+    for &domain in search {
+        let mut text = InlineStr::new();
+        text.try_push_str(domain).unwrap();
+        let _ = cfg.search.try_push(text).unwrap();
+    }
+
+    cfg
+}
+
+async fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+    let mut a = pin!(a);
+    let mut b = pin!(b);
+    let (mut ra, mut rb) = (None, None);
+    poll_fn(move |cx| {
+        if ra.is_none()
+            && let Poll::Ready(v) = a.as_mut().poll(cx)
+        {
+            ra = Some(v);
+        }
+
+        if rb.is_none()
+            && let Poll::Ready(v) = b.as_mut().poll(cx)
+        {
+            rb = Some(v);
+        }
+
+        if ra.is_some() && rb.is_some() {
+            Poll::Ready((ra.take().unwrap(), rb.take().unwrap()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+fn parse_query(packet: &[u8], server: u16, tcp: bool) -> Option<Query<'_>> {
+    let msg = DnsMessage::parse(packet).ok()?;
+    let question = msg.questions().next()?;
+    Some(Query {
+        server,
+        tcp,
+        msg,
+        question,
+        copies: Cell::new(1),
+    })
+}
+
+/// Runs `client` against `SERVERS` nameservers that answer with whatever `respond` writes.
+/// Nothing is sent when `respond` writes nothing.
+fn run<R, C>(
+    prop: &mut PropRng,
+    resolv: ResolvConfig,
+    tune: impl FnOnce(&mut ResolverConfig),
+    respond: R,
+    client: C,
+) -> Outcome
+where
+    R: Fn(&Query<'_>, &mut ByteBuf<'_>) + 'static,
+    C: for<'r, 'a> AsyncFnOnce(Client<'r, 'a>) -> Outcome + 'static,
+{
+    let mut map = map_sim_memory(8 * 1024 * 1024).map_err(|_| "map")?;
+    let mut arena = map.arena();
+    let mut cfg = SimConfig::new(Seed::from_u64(prop.next_u64()), SERVERS + 1, 1);
+    cfg.profile = SwarmProfile::healthy();
+    cfg.io_bufs_per_shard = 16;
+    cfg.net.max_sockets = 64;
+    let mut sim = SimEngine::new_in(&mut arena, cfg).map_err(|_| "sim")?;
+
+    let respond: &R = arena.alloc_val(respond).map_err(|_| "arena")?;
+    let done: &Cell<Option<Outcome>> = arena.alloc_val(Cell::new(None)).map_err(|_| "arena")?;
+    let mut resolv = resolv;
+    for server in 0..SERVERS {
+        let (udp, addr) = sim.bind_udp_socket(server, 53).map_err(|_| "udp")?;
+        let (tcp, _) = sim.bind_tcp_listener(server, 53).map_err(|_| "tcp")?;
+        let _ = resolv.nameservers.try_push(addr);
+        let (ctx, pool) = sim
+            .shard_handles(server, ShardId::new(0))
+            .ok_or("handles")?;
+
+        let _ = sim.spawn_on(server, ShardId::new(0), async move {
+            while done.get().is_none() {
+                let rx = pool.acquire_one().unwrap();
+                let dl = ctx.deadline_in(Duration::from_millis_saturating(10));
+                let (res, rx) = ctx.recv_from_peer(&udp, rx, Some(dl)).await;
+                let Ok((_, peer)) = res else { continue };
+                let Some(q) = parse_query(rx.as_slice(), server, false) else {
+                    continue;
+                };
+
+                let mut tx = pool.acquire_one().unwrap();
+                tx.clear();
+                tx.write_with(|out| respond(&q, out));
+                if tx.as_slice().is_empty() {
+                    continue;
+                }
+
+                for _ in 0..q.copies.get() {
+                    tx = ctx.send_to(&udp, peer, tx, None).await.1;
+                }
+            }
+
+            let _ = ctx.close_raw(udp.into_raw(), None).await;
+        });
+
+        let _ = sim.spawn_on(server, ShardId::new(0), async move {
+            while done.get().is_none() {
+                let dl = ctx.deadline_in(Duration::from_millis_saturating(10));
+                let Ok(conn) = ctx.accept(&tcp, Some(dl)).await else {
+                    continue;
+                };
+
+                let dl = Some(ctx.deadline_in(Duration::from_millis_saturating(500)));
+                let mut stream = carbyne_io::StreamBuf::new(pool.acquire_one().unwrap());
+                while matches!(decode_dns_tcp_frame(stream.readable()), Ok(None)) {
+                    if !matches!(ctx.recv_into_stream(&conn, &mut stream, dl).await, Ok(n) if n > 0)
+                    {
+                        break;
+                    }
+                }
+
+                if let Ok(Some((frame, _))) = decode_dns_tcp_frame(stream.readable())
+                    && let Some(q) = parse_query(frame, server, true)
+                {
+                    let mut raw = [MaybeUninit::<u8>::uninit(); 2_048];
+                    let mut body = ByteBuf::from_uninit_slice(&mut raw);
+                    respond(&q, &mut body);
+                    let mut tx = pool.acquire_one().unwrap();
+                    tx.clear();
+                    let _ = tx
+                        .write_with(|out| encode_dns_tcp_frame(body.as_bytes(), out))
+                        .unwrap();
+                    let _ = ctx.send_all(&conn, tx, dl).await;
+                }
+
+                let _ = ctx.close_raw(conn.into_raw(), None).await;
+            }
+
+            let _ = ctx.close_raw(tcp.into_raw(), None).await;
+        });
+    }
+
+    let mut rcfg = ResolverConfig::from_resolv(resolv);
+    rcfg.per_attempt_timeout = Duration::from_millis_saturating(200);
+    tune(&mut rcfg);
+    let mut rng = Rng::from_seed(Seed::from_u64(prop.next_u64()));
+    let resolver = arena
+        .carve_dns_resolver(rcfg, b"", 32, &mut rng)
+        .map_err(|_| "resolver")?;
+    let resolver: &_ = arena.alloc_val(resolver).map_err(|_| "arena")?;
+    let tcp_pool: &TcpPool = arena
+        .alloc_val(PreopenedTcpPool::new())
+        .map_err(|_| "arena")?;
+    for _ in 0..24 {
+        let sock = sim.open_tcp_socket(CLIENT).map_err(|_| "tcp socket")?;
+        tcp_pool.push(sock).map_err(|_| "tcp pool")?;
+    }
+
+    let (udp, _) = sim.bind_udp_socket(CLIENT, 0).map_err(|_| "client udp")?;
+    let (ctx, pool) = sim
+        .shard_handles(CLIENT, ShardId::new(0))
+        .ok_or("handles")?;
+    // Scenarios that run several lookups at once outgrow the inline task slab.
+    let tasks = arena.carve_task_pool(1).map_err(|_| "arena")?;
+    let task = async move {
+        let io = DnsIo::new(ctx, &udp, tcp_pool, pool);
+        let res = client(Client {
+            resolver,
+            io: &io,
+            rng,
+        })
+        .await;
+        done.set(Some(res));
+        let _ = ctx.close_raw(udp.into_raw(), None).await;
+    };
+    ctx.spawn_from_pool(&tasks, task)
+        .map_err(|_| "spawn")?
+        .detach();
+    // `spawn_on` is what schedules the shard's first poll.
+    let _ = sim.spawn_on(CLIENT, ShardId::new(0), async {});
+
+    let _ = sim.run_until(Instant::from_nanos(60_000_000_000), 2_000_000);
+    done.get().unwrap_or(Err("client never finished"))?;
+    ensure(
+        pool.available() == pool.capacity(),
+        "lookup leaked an I/O buffer",
+    )
+}
+
+/// Lookups that share a socket must not consume each other's replies.
+fn concurrent_lookups(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&[]),
+        |_| {},
+        |q, out| {
+            let host = q.question.name.as_str().as_bytes()[1] - b'0';
+            let ip = Ipv4Addr::new(10, 0, 0, host);
+            let answer = record(q.question.name.as_str(), 60, DnsRdata::A(ip));
+            reply(q, DnsRcode::NoError, &[answer], &[], out);
+        },
+        async |c| {
+            let ((a, b), (d, e)) = join2(
+                join2(c.a("h1.test"), c.a("h2.test")),
+                join2(c.a("h3.test"), c.a("h4.test")),
+            )
+            .await;
+            for (res, host) in [(&a, 1), (&b, 2), (&d, 3), (&e, 4)] {
+                ensure(only(res, Ipv4Addr::new(10, 0, 0, host)), "wrong answer")?;
+            }
+
+            ensure(c.stats().retries == 0, "a reply went to the wrong lookup")
+        },
+    )
+}
+
+/// RFC 2308 §2.2: CNAME plus SOA is NODATA for the alias, and is cached under the alias.
+fn cname_nodata_is_cached(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&[]),
+        |_| {},
+        |q, out| {
+            let cname = record("www.test", 60, DnsRdata::Cname(name("app.test")));
+            let answers = if q.is("www.test") { &[cname][..] } else { &[] };
+            reply(q, DnsRcode::NoError, answers, &[soa("test", 60)], out);
+        },
+        async |c| {
+            for _ in 0..3 {
+                ensure(
+                    c.aaaa("www.test").await == Err(DnsError::NoRecords),
+                    "expected NODATA",
+                )?;
+            }
+
+            ensure(c.stats().udp_queries == 1, "NODATA was not cached")
+        },
+    )
+}
+
+/// An alias whose target the server left out is chased, then cached under the alias.
+fn chased_cname_negative_is_cached(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&[]),
+        |_| {},
+        |q, out| {
+            if q.is("www.test") {
+                let cname = record("www.test", 60, DnsRdata::Cname(name("gone.test")));
+                reply(q, DnsRcode::NoError, &[cname], &[], out);
+            } else {
+                reply(q, DnsRcode::NxDomain, &[], &[soa("test", 60)], out);
+            }
+        },
+        async |c| {
+            for _ in 0..3 {
+                ensure(
+                    c.a("www.test").await == Err(DnsError::NxDomain),
+                    "expected NXDOMAIN",
+                )?;
+            }
+
+            ensure(c.stats().udp_queries == 2, "alias was not cached")
+        },
+    )
+}
+
+/// RFC 6891 §7: a server without EDNS answers FORMERR, often with no question section.
+fn formerr_without_question(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&[]),
+        |cfg| cfg.edns_udp_size = Some(1_232),
+        |q, out| {
+            if q.edns_size().is_some() {
+                header(q, DnsRcode::FormErr).encode(out).unwrap();
+            } else {
+                let answer = record("app.test", 60, DnsRdata::A(APP_IP));
+                reply(q, DnsRcode::NoError, &[answer], &[], out);
+            }
+        },
+        async |c| {
+            ensure(only(&c.a("app.test").await, APP_IP), "lookup failed")?;
+            ensure(c.stats().udp_queries == 2, "expected one plain-DNS retry")
+        },
+    )
+}
+
+/// The advertised EDNS size must fit the receive buffer.
+fn edns_size_fits_buffer(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&[]),
+        |cfg| cfg.edns_udp_size = Some(4_096),
+        |q, out| {
+            // Fill the reply to the advertised size, padding with a TXT record.
+            let answer = record("app.test", 60, DnsRdata::A(APP_IP));
+            let pad = [0u8; 4_096];
+            let limit = usize::from(q.edns_size().unwrap()).min(out.capacity());
+            let fixed = 12 + 14 + 24 + 20;
+            let filler = DnsRecord {
+                name: name("app.test"),
+                rtype: DnsRecordType::Other(999),
+                class: DnsClass::In,
+                ttl: 60,
+                rdata: DnsRdata::Unknown {
+                    rtype: 999,
+                    data: &pad[..limit - fixed],
+                },
+            };
+            let _ = encode_dns_message(
+                header(q, DnsRcode::NoError),
+                &[q.question],
+                &[answer, filler],
+                &[],
+                &[],
+                out,
+            )
+            .unwrap();
+        },
+        async |c| {
+            ensure(only(&c.a("app.test").await, APP_IP), "reply was cut short")?;
+            ensure(c.stats().retries == 0, "reply was cut short")
+        },
+    )
+}
+
+/// RFC 5452 §9.3: a burst of forged replies moves the query to TCP instead of failing it.
+fn forged_replies_move_to_tcp(prop: &mut PropRng) -> Outcome {
+    for forgery in 0..5 {
+        let mut cfg = resolv(&[]);
+        cfg.attempts = 1;
+        run(
+            prop,
+            cfg,
+            |_| {},
+            move |q, out| {
+                let mut hdr = header(q, DnsRcode::NoError);
+                let mut question = q.question;
+                let mut ip = APP_IP;
+                if !q.tcp {
+                    match forgery {
+                        0 => hdr.id ^= 1,
+                        1 => hdr.is_response = false,
+                        2 => hdr.opcode = DnsOpcode::Status,
+                        3 => question.name = name("other.test"),
+                        _ => question.qtype = DnsRecordType::Aaaa,
+                    }
+
+                    ip = Ipv4Addr::new(6, 6, 6, 6);
+                    q.copies.set(20);
+                }
+
+                let answer = record("app.test", 60, DnsRdata::A(ip));
+                let _ = encode_dns_message(hdr, &[question], &[answer], &[], &[], out).unwrap();
+            },
+            async |c| {
+                ensure(
+                    only(&c.a("app.test").await, APP_IP),
+                    "a forged reply was believed or failed the lookup",
+                )
+            },
+        )?;
+    }
+
+    Ok(())
+}
+
+/// A cached answer needs no query slot.
+fn cache_hit_while_slots_are_full(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&[]),
+        |cfg| cfg.max_concurrent_queries = 1,
+        |q, out| {
+            if q.is("app.test") {
+                let answer = record("app.test", 60, DnsRdata::A(APP_IP));
+                reply(q, DnsRcode::NoError, &[answer], &[], out);
+            }
+        },
+        async |c| {
+            ensure(only(&c.a("app.test").await, APP_IP), "first lookup failed")?;
+            let (slow, cached) = join2(c.a("silent.test"), c.a("app.test")).await;
+            ensure(slow == Err(DnsError::Timeout), "expected a timeout")?;
+            ensure(only(&cached, APP_IP), "cache hit needed a query slot")
+        },
+    )
+}
+
+/// RFC 2308 §5: NXDOMAIN covers every type of the name.
+fn nxdomain_covers_all_types(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&["corp.test"]),
+        |_| {},
+        |q, out| reply(q, DnsRcode::NxDomain, &[], &[soa("test", 60)], out),
+        async |c| {
+            ensure(
+                c.a("gone.test.").await == Err(DnsError::NxDomain)
+                    && c.aaaa("gone.test.").await == Err(DnsError::NxDomain),
+                "expected NXDOMAIN",
+            )?;
+            ensure(c.stats().udp_queries == 1, "AAAA was asked again")
+        },
+    )
+}
+
+/// RFC 6761 §6.3/§6.4 and RFC 7686 §2: these names never reach a nameserver.
+fn special_use_names_stay_local(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&["corp.test"]),
+        |_| {},
+        |q, out| {
+            let answer = record(q.question.name.as_str(), 60, DnsRdata::A(APP_IP));
+            reply(q, DnsRcode::NoError, &[answer], &[], out);
+        },
+        async |c| {
+            let loopback = [
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ];
+            for host in ["localhost", "LocalHost.", "db.localhost"] {
+                ensure(
+                    c.both(host)
+                        .await
+                        .is_ok_and(|ips| ips.as_slice() == loopback),
+                    "localhost is not loopback",
+                )?;
+            }
+
+            for host in ["x.onion", "x.invalid", "a.b.onion."] {
+                ensure(
+                    c.a(host).await == Err(DnsError::NxDomain),
+                    "special-use name resolved",
+                )?;
+            }
+
+            ensure(c.stats().udp_queries == 0, "special-use name was sent")
+        },
+    )
+}
+
+/// Docker Compose service names are single labels that may contain `_`.
+fn underscore_service_names(prop: &mut PropRng) -> Outcome {
+    let zone = |q: &Query<'_>, out: &mut ByteBuf<'_>| {
+        let owner = q.question.name;
+        let answer = record(owner.as_str(), 60, DnsRdata::A(APP_IP));
+        reply(q, DnsRcode::NoError, &[answer], &[], out);
+    };
+    run(
+        prop,
+        resolv(&[]),
+        |_| {},
+        zone,
+        async |c| ensure(only(&c.a("my_service").await, APP_IP), "bare name failed"),
+    )?;
+    run(
+        prop,
+        resolv(&["corp.test"]),
+        |_| {},
+        zone,
+        async |c| {
+            ensure(
+                only(&c.a("my_service").await, APP_IP),
+                "searched name failed",
+            )
+        },
+    )
+}
+
+/// A referral from a server that does not recurse says nothing about the name.
+fn lame_referral_fails_over(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&[]),
+        |_| {},
+        |q, out| {
+            if q.server == 0 {
+                let mut hdr = header(q, DnsRcode::NoError);
+                hdr.recursion_available = false;
+                let ns = record("test", 60, DnsRdata::Ns(name("ns.test")));
+                let _ = encode_dns_message(hdr, &[q.question], &[], &[ns], &[], out).unwrap();
+            } else {
+                let answer = record("app.test", 60, DnsRdata::A(APP_IP));
+                reply(q, DnsRcode::NoError, &[answer], &[], out);
+            }
+        },
+        async |c| {
+            ensure(
+                only(&c.a("app.test").await, APP_IP),
+                "referral was believed",
+            )
+        },
+    )
+}
+
+/// An empty answer from a server that recurses, or that owns the name, is NODATA.
+fn empty_answer_is_believed(prop: &mut PropRng) -> Outcome {
+    for authoritative in [false, true] {
+        run(
+            prop,
+            resolv(&[]),
+            |_| {},
+            move |q, out| {
+                let mut hdr = header(q, DnsRcode::NoError);
+                hdr.authoritative = authoritative;
+                hdr.recursion_available = !authoritative;
+                let _ = encode_dns_message(hdr, &[q.question], &[], &[], &[], out).unwrap();
+            },
+            async |c| {
+                let res = c.a("app.test").await;
+                ensure(res == Err(DnsError::NoRecords), "expected NODATA")?;
+                ensure(c.stats().udp_queries == 1, "NODATA was not believed")
+            },
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Short names go through the search list first, and only NXDOMAIN moves on to the next domain.
+fn search_list_order(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&["one.test", "two.test"]),
+        |_| {},
+        |q, out| {
+            if ["app.two.test", "half.two.test", "db.host"].map(|h| q.is(h)) != [false; 3] {
+                let answer = record(q.question.name.as_str(), 60, DnsRdata::A(APP_IP));
+                reply(q, DnsRcode::NoError, &[answer], &[], out);
+            } else if q.is("half.one.test") {
+                reply(q, DnsRcode::NoError, &[], &[soa("test", 60)], out);
+            } else {
+                reply(q, DnsRcode::NxDomain, &[], &[soa(".", 60)], out);
+            }
+        },
+        async |c| {
+            ensure(only(&c.a("app").await, APP_IP), "second domain not tried")?;
+            ensure(c.stats().udp_queries == 2, "wrong candidates for app")?;
+            ensure(only(&c.a("db.host").await, APP_IP), "dotted name failed")?;
+            ensure(c.stats().udp_queries == 3, "dotted name was searched first")?;
+            ensure(
+                c.a("app.").await == Err(DnsError::NxDomain),
+                "absolute name was searched",
+            )?;
+            ensure(c.stats().udp_queries == 4, "wrong candidates for app.")?;
+            ensure(
+                c.a("half").await == Err(DnsError::NoRecords),
+                "NODATA did not end the search",
+            )?;
+            ensure(c.stats().udp_queries == 5, "wrong candidates for half")
+        },
+    )
+}
+
+/// Aliases that arrive one reply at a time are followed up to a limit, using the cache.
+fn alias_chains_end(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&[]),
+        |_| {},
+        |q, out| {
+            // x and y point at each other, w points at the address, and a starts a long chain.
+            let mut next = *b"_.test";
+            next[0] = match q.question.name.as_str().as_bytes()[0] {
+                b'x' => b'y',
+                b'y' => b'x',
+                b'w' => b'v',
+                other => other + 1,
+            };
+            let rdata = if q.is("v.test") {
+                DnsRdata::A(APP_IP)
+            } else {
+                DnsRdata::Cname(name(core::str::from_utf8(&next).unwrap()))
+            };
+            let answer = record(q.question.name.as_str(), 60, rdata);
+            reply(q, DnsRcode::NoError, &[answer], &[], out);
+        },
+        async |c| {
+            ensure(
+                c.a("x.test").await == Err(DnsError::CnameLoop),
+                "loop not reported",
+            )?;
+            ensure(c.stats().udp_queries == 2, "loop was followed again")?;
+            ensure(
+                c.a("a.test").await == Err(DnsError::CnameLoop),
+                "long chain not reported",
+            )?;
+            let sent = 2 + 1 + MAX_CNAME_DEPTH as u64;
+            ensure(c.stats().udp_queries == sent, "wrong chain limit")?;
+            ensure(only(&c.a("v.test").await, APP_IP), "address failed")?;
+            ensure(only(&c.a("w.test").await, APP_IP), "alias failed")?;
+            ensure(
+                c.stats().udp_queries == sent + 2,
+                "alias target was not taken from the cache",
+            )
+        },
+    )
+}
+
+/// `options use-vc` keeps every query on TCP.
+fn use_vc_sends_no_udp(prop: &mut PropRng) -> Outcome {
+    let mut cfg = resolv(&[]);
+    cfg.use_vc = true;
+    run(
+        prop,
+        cfg,
+        |_| {},
+        |q, out| {
+            let answer = record("app.test", 60, DnsRdata::A(APP_IP));
+            reply(q, DnsRcode::NoError, &[answer], &[], out);
+        },
+        async |c| {
+            ensure(only(&c.a("app.test").await, APP_IP), "TCP lookup failed")?;
+            ensure(c.stats().udp_queries == 0, "query was sent over UDP")
+        },
+    )
+}
+
+/// RFC 6891 §6.1.3: BADVERS is split between the header and the OPT record, so a reader of the
+/// header alone sees success.
+fn badvers_retries_without_edns(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&[]),
+        |cfg| cfg.edns_udp_size = Some(1_232),
+        |q, out| {
+            let opt = DnsRecord {
+                name: DnsName::root(),
+                rtype: DnsRecordType::Opt,
+                class: DnsClass::In,
+                ttl: 0,
+                rdata: DnsRdata::Opt {
+                    udp_payload_size: 1_232,
+                    extended_rcode: 1,
+                    version: 0,
+                    dnssec_ok: false,
+                    data: &[],
+                },
+            };
+            let refused = q.edns_size().is_some() || q.is("never.test");
+            let extra = if refused { &[opt][..] } else { &[] };
+            let ip = if refused {
+                Ipv4Addr::new(6, 6, 6, 6)
+            } else {
+                APP_IP
+            };
+            let answer = record(q.question.name.as_str(), 60, DnsRdata::A(ip));
+            let hdr = header(q, DnsRcode::NoError);
+            let _ = encode_dns_message(hdr, &[q.question], &[answer], &[], extra, out).unwrap();
+        },
+        async |c| {
+            ensure(only(&c.a("app.test").await, APP_IP), "lookup failed")?;
+            ensure(c.stats().udp_queries == 2, "expected one plain-DNS retry")?;
+            ensure(
+                c.a("never.test").await == Err(DnsError::ServerFailure(DnsRcode::Other(16))),
+                "BADVERS was believed",
+            )
+        },
+    )
+}
+
+/// An address given as text answers only lookups of its own family.
+fn ip_literals_match_their_family(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&[]),
+        |_| {},
+        |_, _| {},
+        async |c| {
+            let v6 = [IpAddr::V6(Ipv6Addr::LOCALHOST)];
+            for host in ["::1", "[::1]"] {
+                ensure(
+                    c.aaaa(host).await.is_ok_and(|ips| ips.as_slice() == v6),
+                    "IPv6 literal failed",
+                )?;
+                ensure(
+                    c.a(host).await == Err(DnsError::NoRecords),
+                    "IPv6 literal answered an A lookup",
+                )?;
+            }
+
+            ensure(only(&c.both("10.0.0.77").await, APP_IP), "IPv4 literal")
+        },
+    )
+}
+
+/// Only address types can be written to an IP list.
+fn other_types_are_rejected(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&[]),
+        |_| {},
+        |q, out| reply(q, DnsRcode::NoError, &[], &[soa("test", 60)], out),
+        async |c| {
+            let mut rng = c.rng.clone();
+            let mut out = Ips::new();
+            let res = c
+                .resolver
+                .resolve_typed(c.io, &mut rng, "app.test", DnsRecordType::Txt, &mut out)
+                .await;
+            ensure(
+                res.is_err() && res != Err(DnsError::NoRecords),
+                "TXT lookup claimed there are no records",
+            )?;
+            ensure(c.stats().udp_queries == 0, "TXT query was sent")
+        },
+    )
+}
+
+/// No lookup outlives `total_timeout`, however many retries are left or lookups queue ahead.
+fn total_timeout_bounds_lookups(prop: &mut PropRng) -> Outcome {
+    const LIMIT_MS: u64 = 300;
+    let starts = [(); 4].map(|()| u64::from(prop.next_u32() % 300));
+    run(
+        prop,
+        resolv(&["corp.test"]),
+        |cfg| {
+            cfg.total_timeout = Some(Duration::from_millis_saturating(LIMIT_MS));
+            cfg.resolv.attempts = 5;
+        },
+        |_, _| {},
+        async move |c| {
+            let lookup = async |start: u64| {
+                let _ =
+                    c.io.ctx
+                        .sleep(Duration::from_millis_saturating(start))
+                        .await;
+                let begin = c.io.ctx.now().as_nanos();
+                let res = c.both("app.test").await;
+                let took_ms = (c.io.ctx.now().as_nanos() - begin) / 1_000_000;
+                ensure(res == Err(DnsError::Timeout), "lookup did not time out")?;
+                ensure(took_ms >= LIMIT_MS, "lookup gave up early")?;
+                ensure(took_ms <= LIMIT_MS + 5, "lookup outlived total_timeout")
+            };
+
+            let ((a, b), (d, e)) = join2(
+                join2(lookup(starts[0]), lookup(starts[1])),
+                join2(lookup(starts[2]), lookup(starts[3])),
+            )
+            .await;
+            a.and(b).and(d).and(e)
+        },
+    )
+}
+
+type Scenario = fn(&mut PropRng) -> Outcome;
+
+pub(crate) fn run_all(runner: &mut PropRunner) -> bool {
+    let scenarios: [(&str, Scenario); 19] = [
+        ("concurrent_lookups", concurrent_lookups),
+        ("cname_nodata_is_cached", cname_nodata_is_cached),
+        (
+            "chased_cname_negative_is_cached",
+            chased_cname_negative_is_cached,
+        ),
+        ("formerr_without_question", formerr_without_question),
+        ("edns_size_fits_buffer", edns_size_fits_buffer),
+        ("forged_replies_move_to_tcp", forged_replies_move_to_tcp),
+        (
+            "cache_hit_while_slots_are_full",
+            cache_hit_while_slots_are_full,
+        ),
+        ("nxdomain_covers_all_types", nxdomain_covers_all_types),
+        ("special_use_names_stay_local", special_use_names_stay_local),
+        ("underscore_service_names", underscore_service_names),
+        ("lame_referral_fails_over", lame_referral_fails_over),
+        ("other_types_are_rejected", other_types_are_rejected),
+        ("total_timeout_bounds_lookups", total_timeout_bounds_lookups),
+        ("empty_answer_is_believed", empty_answer_is_believed),
+        ("search_list_order", search_list_order),
+        ("alias_chains_end", alias_chains_end),
+        ("use_vc_sends_no_udp", use_vc_sends_no_udp),
+        ("badvers_retries_without_edns", badvers_retries_without_edns),
+        (
+            "ip_literals_match_their_family",
+            ip_literals_match_their_family,
+        ),
+    ];
+
+    let mut ok = true;
+    for (label, scenario) in scenarios {
+        ok &= runner.check(label, 4, 0, scenario).is_ok();
+    }
+
+    ok
+}

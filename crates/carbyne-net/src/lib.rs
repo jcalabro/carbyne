@@ -36,7 +36,7 @@ pub use dns::{
 };
 pub use hosts::{
     DNS_PORT, HostsIter, HostsLine, HostsNameIter, MAX_RESOLV_NAMESERVERS,
-    MAX_RESOLV_SEARCH_DOMAINS, ResolvConfig, lookup_hosts,
+    MAX_RESOLV_SEARCH_DOMAINS, ResolvConfig, lookup_hosts, lookup_hosts_with,
 };
 pub use ip::{AddrParseError, IpAddr, IpVersion, Ipv4Addr, Ipv6Addr};
 pub use lpm::{ArenaNetExt, IpPrefixTrie, Ipv4PrefixTrie, Ipv6PrefixTrie};

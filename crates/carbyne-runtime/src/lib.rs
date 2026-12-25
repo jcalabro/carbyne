@@ -3322,6 +3322,26 @@ impl<'a> ShardCtx<'a> {
         (res.map(|n| n as usize), out_buf)
     }
 
+    /// Sends a datagram to the peer that `sock` is connected to. Darwin rejects [`Self::send_to`]
+    /// on a connected socket.
+    pub async fn send_connected(
+        self,
+        sock: &UdpSock,
+        buf: IoBuf<'a>,
+        deadline: Option<Deadline>,
+    ) -> (Result<usize, OsError>, IoBuf<'a>) {
+        #[allow(clippy::cast_possible_truncation)]
+        let sub = Submission::send_connected(sock, buf.len() as u32, 0);
+        let (res, dma) = self
+            .submit_io(sub, DmaResource::WriteBuf(buf), deadline)
+            .await;
+        let Some(out_buf) = dma.into_io_buf() else {
+            carbyne_sys::exit(134);
+        };
+
+        (res.map(|n| n as usize), out_buf)
+    }
+
     /// Receives a datagram on `sock` into `buf`.
     pub async fn recv_from(
         self,

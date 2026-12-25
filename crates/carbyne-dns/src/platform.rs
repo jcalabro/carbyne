@@ -3,7 +3,7 @@
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 mod os_sock {
     use carbyne_io::{TcpConn, UdpSock};
-    use carbyne_net::{IpAddr, IpVersion, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use carbyne_net::{IpVersion, SocketAddr};
     use carbyne_sys::OsError;
 
     use crate::resolver::DnsSocketFactory;
@@ -19,13 +19,8 @@ mod os_sock {
         }
 
         #[inline]
-        fn open_udp(&self, version: IpVersion) -> Result<UdpSock, OsError> {
-            let bind_addr = match version {
-                IpVersion::V6 => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-                IpVersion::V4 => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            };
-
-            carbyne_io::bind_udp_socket(bind_addr, false).map(|(sock, _)| sock)
+        fn open_udp(&self, server: SocketAddr) -> Result<UdpSock, OsError> {
+            carbyne_io::connect_udp_socket(server)
         }
     }
 }
@@ -90,9 +85,8 @@ pub(crate) mod sys_dns {
     fn finish_system_dns_result(
         final_snap: &SystemDnsResult,
         qtype: DnsRecordType,
-        out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
-    ) -> Result<(usize, u32), DnsError> {
-        let mut added = 0usize;
+    ) -> Result<(InlineVec<IpAddr, MAX_CACHED_IPS>, u32), DnsError> {
+        let mut ips = InlineVec::new();
         for &addr in final_snap.addrs.iter().take(final_snap.count).flatten() {
             let ip = match (addr, qtype) {
                 (SystemDnsAddr::V4(octets), DnsRecordType::A) => {
@@ -104,25 +98,26 @@ pub(crate) mod sys_dns {
                 _ => None,
             };
 
-            if let Some(ip) = ip
-                && !out.as_slice().contains(&ip)
-                && out.try_push(ip).is_ok()
-            {
-                added += 1;
+            if let Some(ip) = ip {
+                let _ = ips.try_push(ip);
             }
         }
 
-        if added > 0 {
+        if !ips.is_empty() {
             let ttl = if final_snap.min_ttl == u32::MAX {
                 DEFAULT_SYSTEM_TTL_SECS
             } else {
                 final_snap.min_ttl
             };
-            return Ok((added, ttl));
+            return Ok((ips, ttl));
         }
 
         if final_snap.saw_no_such_record {
             return Err(DnsError::NoRecords);
+        }
+
+        if final_snap.timed_out {
+            return Err(DnsError::Timeout);
         }
 
         if final_snap.error_code != 0 {
@@ -139,8 +134,7 @@ pub(crate) mod sys_dns {
         hostname: &str,
         qtype: DnsRecordType,
         timeout: Duration,
-        out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
-    ) -> Result<(usize, u32), DnsError> {
+    ) -> Result<(InlineVec<IpAddr, MAX_CACHED_IPS>, u32), DnsError> {
         let (want_v4, want_v6) = match qtype {
             DnsRecordType::A => (true, false),
             DnsRecordType::Aaaa => (false, true),
@@ -165,7 +159,7 @@ pub(crate) mod sys_dns {
             let snap = query.process_result().map_err(DnsError::Io)?;
             if snap.done {
                 drop(query);
-                return finish_system_dns_result(&snap, qtype, out);
+                return finish_system_dns_result(&snap, qtype);
             }
         }
     }
@@ -188,8 +182,7 @@ pub(crate) mod sys_dns {
         _hostname: &str,
         _qtype: DnsRecordType,
         _timeout: Duration,
-        _out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
-    ) -> Result<(usize, u32), DnsError> {
+    ) -> Result<(InlineVec<IpAddr, MAX_CACHED_IPS>, u32), DnsError> {
         Err(DnsError::Io(OsError::unsupported()))
     }
 }
@@ -198,13 +191,16 @@ pub(crate) mod sys_dns {
 pub(crate) mod linux_sys_dns {
     use core::ffi::CStr;
 
+    use carbyne_bytes::InlineStr;
     use carbyne_collections::InlineVec;
-    use carbyne_net::{IpAddr, ResolvConfig, lookup_hosts};
+    use carbyne_net::{IpAddr, ResolvConfig, lookup_hosts_with};
     use carbyne_sys::os::fs as os_fs;
 
     use crate::cache::MAX_CACHED_IPS;
 
-    fn read_small_file(path: &CStr, buf: &mut [u8]) -> usize {
+    /// Opens `path` and hands `scan` a function that reads the next bytes, returning 0 at the end
+    /// of the file or on an error. A missing file reads as empty.
+    fn with_file<R>(path: &CStr, scan: impl FnOnce(&mut dyn FnMut(&mut [u8]) -> usize) -> R) -> R {
         let Ok(fd) = os_fs::open_at(
             None,
             path,
@@ -212,39 +208,58 @@ pub(crate) mod linux_sys_dns {
             os_fs::ResolveMode::NONE,
             0,
         ) else {
-            return 0;
+            return scan(&mut |_| 0);
         };
 
-        let mut total = 0usize;
-        while total < buf.len() {
-            let Some(tail) = buf.get_mut(total..) else {
-                break;
-            };
-            match os_fs::read(fd, tail) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => total = total.saturating_add(n),
+        let res = scan(&mut |buf| os_fs::read(fd, buf).unwrap_or(0));
+        let _ = os_fs::close(fd);
+        res
+    }
+
+    /// Reads `/etc/resolv.conf`. Without a `nameserver` line it names the local host, as
+    /// resolv.conf(5) specifies.
+    pub(crate) fn load_system_resolv_config() -> ResolvConfig {
+        let mut buf = [0u8; 8192];
+        let mut len = 0usize;
+        with_file(c"/etc/resolv.conf", |read| {
+            while let Some(free) = buf.get_mut(len..).filter(|b| !b.is_empty()) {
+                match read(free) {
+                    0 => return,
+                    n => len += n,
+                }
             }
+
+            // The file may go on, so the last line may be cut short.
+            len = buf.iter().rposition(|&b| b == b'\n').unwrap_or(0);
+        });
+
+        ResolvConfig::parse_with_zones(buf.get(..len).unwrap_or(&[]), interface_index)
+            .with_default_nameserver()
+    }
+
+    /// Index of the network interface called `name`, which link-local nameservers need.
+    fn interface_index(name: &str) -> Option<u32> {
+        if name.contains(['/', '\0']) {
+            return None;
         }
 
-        let _ = os_fs::close(fd);
-        total
+        let mut path = InlineStr::<48>::new();
+        for part in ["/sys/class/net/", name, "/ifindex\0"] {
+            path.try_push_str(part).ok()?;
+        }
+
+        let mut buf = [0u8; 16];
+        let path = CStr::from_bytes_with_nul(path.as_bytes()).ok()?;
+        let len = with_file(path, |read| read(&mut buf));
+        let text = core::str::from_utf8(buf.get(..len)?).ok()?;
+        text.trim_end().parse().ok()
     }
 
-    pub(crate) fn load_system_resolv_config() -> ResolvConfig {
-        let mut buf = [0u8; 4096];
-        let n = read_small_file(c"/etc/resolv.conf", &mut buf);
-        buf.get(..n)
-            .map_or_else(ResolvConfig::new, ResolvConfig::parse)
-    }
-
-    pub(crate) fn lookup_system_hosts(
-        hostname: &str,
-        out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
-    ) -> usize {
+    pub(crate) fn lookup_system_hosts(hostname: &str, out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>) {
         let mut buf = [0u8; 8192];
-        let n = read_small_file(c"/etc/hosts", &mut buf);
-        buf.get(..n)
-            .map_or(0, |content| lookup_hosts(content, hostname, out))
+        let _ = with_file(c"/etc/hosts", |read| {
+            lookup_hosts_with(read, &mut buf, hostname, out)
+        });
     }
 }
 
@@ -262,7 +277,6 @@ pub(crate) mod linux_sys_dns {
     pub(crate) const fn lookup_system_hosts(
         _hostname: &str,
         _out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
-    ) -> usize {
-        0
+    ) {
     }
 }

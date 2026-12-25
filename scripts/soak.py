@@ -38,6 +38,7 @@ PROP_SUITES: Final[tuple[tuple[str, str], ...]] = (
     ("carbyne-path", "path_suite"),
     ("carbyne-debug", "debug_suite"),
     ("carbyne-net", "net_suite"),
+    ("carbyne-dns", "dns_suite"),
     ("carbyne-io", "io_suite"),
     ("carbyne-runtime", "rt_executor_suite"),
 )

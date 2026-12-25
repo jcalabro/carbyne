@@ -194,8 +194,9 @@ impl DnsName {
         self.check_host_syntax(false)
     }
 
-    /// Returns `true` if this domain name is a valid DNS query domain (RFC 1123 LDH labels, plus
-    /// optional `_` on non-TLD labels for service records, non-numeric rightmost label).
+    /// Returns `true` if this domain name is a valid DNS query domain: RFC 1123 LDH labels with a
+    /// non-numeric rightmost label, plus `_` anywhere but a top-level domain. A lone label is a
+    /// local name, not a top-level domain, so container names such as `my_service` are valid.
     #[must_use]
     pub fn is_query_domain(&self) -> bool {
         self.check_host_syntax(true)
@@ -227,7 +228,8 @@ impl DnsName {
             last_label = label;
         }
 
-        if allow_underscore && last_label.as_bytes().contains(&b'_') {
+        let is_tld = last_label.len() < self.as_str().len();
+        if is_tld && last_label.as_bytes().contains(&b'_') {
             return false;
         }
 
@@ -244,6 +246,22 @@ impl DnsName {
     #[inline]
     pub const fn is_root(&self) -> bool {
         self.text.is_empty()
+    }
+
+    /// Returns `true` if this name is `zone` or lies below it. Every name is within the root.
+    #[must_use]
+    pub fn is_within(&self, zone: &Self) -> bool {
+        let (name, zone) = (self.text.as_bytes(), zone.text.as_bytes());
+        let Some((below, tail)) = name
+            .len()
+            .checked_sub(zone.len())
+            .and_then(|at| name.split_at_checked(at))
+        else {
+            return false;
+        };
+
+        tail.eq_ignore_ascii_case(zone)
+            && (zone.is_empty() || below.is_empty() || below.last() == Some(&b'.'))
     }
 
     /// Returns a lowercased canonical copy suitable for deterministic cache keys.

@@ -165,6 +165,26 @@ pub fn open_tcp_socket(version: IpVersion) -> Result<TcpConn, OsError> {
     Ok(TcpConn::from_raw(RawIoHandle::OsFd(fd)))
 }
 
+/// Opens a non-blocking, close-on-exec UDP socket connected to `peer`, on a port the OS picks.
+///
+/// The OS drops datagrams from anyone else and reports an unreachable `peer` as an I/O error.
+/// Connecting only records the address, so it never blocks.
+pub fn connect_udp_socket(peer: SocketAddr) -> Result<UdpSock, OsError> {
+    let domain = match peer {
+        SocketAddr::V4(_) => SocketDomain::Ipv4,
+        SocketAddr::V6(_) => SocketDomain::Ipv6,
+    };
+    let flags = SocketFlags::NONBLOCK.union(SocketFlags::CLOEXEC);
+    let fd = os_net::socket(domain, SocketType::Datagram, SocketProtocol::Default, flags)?;
+
+    if let Err(err) = os_net::connect(fd, socket_addr_to_os(peer)) {
+        let _ = os_fs::close(fd);
+        return Err(err);
+    }
+
+    Ok(UdpSock::from_raw(RawIoHandle::OsFd(fd)))
+}
+
 /// Binds and listens on a non-blocking close-on-exec TCP socket, returning `(TcpListenerCap, bound_addr)`.
 pub fn bind_tcp_listener(
     addr: SocketAddr,

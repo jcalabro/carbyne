@@ -607,6 +607,18 @@ impl Submission {
         })
     }
 
+    /// Sends a datagram to the peer that `sock` is connected to.
+    #[must_use]
+    #[inline]
+    pub const fn send_connected(sock: &UdpSock, len: u32, flags: u32) -> Self {
+        Self::new(OpDescriptor::Send {
+            sock: sock.raw_handle(),
+            len,
+            flags,
+            zero_copy: false,
+        })
+    }
+
     #[must_use]
     #[inline]
     pub const fn recv_from(sock: &UdpSock, len: u32, flags: u32) -> Self {

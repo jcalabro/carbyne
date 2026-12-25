@@ -12,6 +12,10 @@ use carbyne_time::{Duration, Instant};
 /// Maximum IP addresses cached per `(name, qtype)` entry.
 pub const MAX_CACHED_IPS: usize = 16;
 
+/// Type under which NXDOMAIN is stored, because it covers every type of a name (RFC 2308 §5).
+/// Type 0 is reserved, so no query uses it.
+const ANY_TYPE: DnsRecordType = DnsRecordType::Other(0);
+
 /// Canonical lowercased DNS cache key `(name, qtype)`.
 #[derive(Debug, Clone, Copy, Eq)]
 pub struct DnsCacheKey {
@@ -204,6 +208,8 @@ impl<'a> DnsCache<'a> {
         self.lru.is_empty()
     }
 
+    /// Bounds how long entries live. A maximum wins over a larger `min_ttl`, and a maximum of zero
+    /// turns that kind of caching off.
     #[inline]
     pub const fn set_ttl_bounds(
         &mut self,
@@ -221,6 +227,40 @@ impl<'a> DnsCache<'a> {
         self.lru.clear();
     }
 
+    /// Reads the entry stored under exactly `(name, qtype)`, evicting it if it has expired.
+    #[inline]
+    fn read<R>(
+        &mut self,
+        name: &DnsName,
+        qtype: DnsRecordType,
+        now: Instant,
+        read: impl FnOnce(&CachedOutcome) -> R,
+    ) -> Option<R> {
+        let hash = compute_dns_key_hash(self.lru.hasher(), name, qtype);
+        let is_key = |k: &DnsCacheKey| k.qtype == qtype && k.name == *name;
+        match self.lru.get_by_hash(hash, is_key) {
+            Some(entry) if now < entry.expires_at => return Some(read(&entry.outcome)),
+            Some(_) => {}
+            None => return None,
+        }
+
+        let _ = self.lru.remove_by_hash(hash, is_key);
+        None
+    }
+
+    /// Whether a live NXDOMAIN covers every type of `name`. Kept out of line so that hits stay fast.
+    #[inline(never)]
+    fn covering_nxdomain(&mut self, name: &DnsName, now: Instant) -> bool {
+        self.read(name, ANY_TYPE, now, |_| ()).is_some()
+    }
+
+    fn remove(&mut self, name: &DnsName, qtype: DnsRecordType) {
+        let hash = compute_dns_key_hash(self.lru.hasher(), name, qtype);
+        let _ = self
+            .lru
+            .remove_by_hash(hash, |k| k.qtype == qtype && k.name == *name);
+    }
+
     /// Looks up `(name, qtype)` at explicit monotonic time `now`, writing positive IPs directly
     /// into `out` without copying the 256-byte key or full [`CachedOutcome`] container.
     #[inline]
@@ -231,36 +271,26 @@ impl<'a> DnsCache<'a> {
         now: Instant,
         out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
     ) -> Option<DnsCacheHit> {
-        let hash = compute_dns_key_hash(self.lru.hasher(), name, qtype);
-        let name_str = name.as_str();
-        let expired = match self.lru.get_by_hash(hash, |k| {
-            k.qtype == qtype && k.name.as_str().eq_ignore_ascii_case(name_str)
-        }) {
-            Some(entry) if now < entry.expires_at => match &entry.outcome {
-                CachedOutcome::Addresses(ips) => {
-                    let mut added = 0usize;
-                    for &ip in ips.as_slice() {
-                        if !out.as_slice().contains(&ip) && out.try_push(ip).is_ok() {
-                            added += 1;
-                        }
+        let hit = self.read(name, qtype, now, |outcome| match outcome {
+            CachedOutcome::Addresses(ips) => {
+                let mut added = 0usize;
+                for &ip in ips.as_slice() {
+                    if !out.as_slice().contains(&ip) && out.try_push(ip).is_ok() {
+                        added += 1;
                     }
-
-                    return Some(DnsCacheHit::Addresses(added));
                 }
-                CachedOutcome::NxDomain => return Some(DnsCacheHit::NxDomain),
-                CachedOutcome::NoData => return Some(DnsCacheHit::NoData),
-            },
-            Some(_) => true,
-            None => false,
-        };
 
-        if expired {
-            let _ = self.lru.remove_by_hash(hash, |k| {
-                k.qtype == qtype && k.name.as_str().eq_ignore_ascii_case(name_str)
-            });
+                DnsCacheHit::Addresses(added)
+            }
+            CachedOutcome::NxDomain => DnsCacheHit::NxDomain,
+            CachedOutcome::NoData => DnsCacheHit::NoData,
+        });
+        if hit.is_some() {
+            return hit;
         }
 
-        None
+        self.covering_nxdomain(name, now)
+            .then_some(DnsCacheHit::NxDomain)
     }
 
     /// Looks up `(name, qtype)` at explicit monotonic time `now`. Expired entries are evicted.
@@ -270,29 +300,20 @@ impl<'a> DnsCache<'a> {
         qtype: DnsRecordType,
         now: Instant,
     ) -> Option<CachedOutcome> {
-        let hash = compute_dns_key_hash(self.lru.hasher(), name, qtype);
-        let name_str = name.as_str();
-        let expired = match self.lru.get_by_hash(hash, |k| {
-            k.qtype == qtype && k.name.as_str().eq_ignore_ascii_case(name_str)
-        }) {
-            Some(entry) if now < entry.expires_at => return Some(entry.outcome.clone()),
-            Some(_) => true,
-            None => return None,
-        };
-
-        if expired {
-            let _ = self.lru.remove_by_hash(hash, |k| {
-                k.qtype == qtype && k.name.as_str().eq_ignore_ascii_case(name_str)
-            });
+        let hit = self.read(name, qtype, now, CachedOutcome::clone);
+        if hit.is_some() {
+            return hit;
         }
 
-        None
+        self.covering_nxdomain(name, now)
+            .then_some(CachedOutcome::NxDomain)
     }
 
-    /// Inserts a positive or negative DNS entry with explicit monotonic time `now` and wire TTL seconds.
+    /// Inserts a positive or negative DNS entry with explicit monotonic time `now` and wire TTL
+    /// seconds, replacing what was known about `(name, qtype)`. NXDOMAIN answers for every type
+    /// that has no live entry of its own (RFC 2308 §5).
     ///
-    /// Per RFC 1035 §3.2.1, RFC 2181 §8, and RFC 2308 §5, `ttl_secs == 0` is never cached (and
-    /// evicts any prior stale entry for `(name, qtype)`).
+    /// Per RFC 1035 §3.2.1, RFC 2181 §8, and RFC 2308 §5, `ttl_secs == 0` is never cached.
     pub fn put(
         &mut self,
         name: &DnsName,
@@ -305,34 +326,24 @@ impl<'a> DnsCache<'a> {
             return;
         }
 
-        if ttl_secs == 0 {
-            let hash = compute_dns_key_hash(self.lru.hasher(), name, qtype);
-            let name_str = name.as_str();
-            let _ = self.lru.remove_by_hash(hash, |k| {
-                k.qtype == qtype && k.name.as_str().eq_ignore_ascii_case(name_str)
-            });
+        let (stored_type, replaced_type, cap_ttl) = match outcome {
+            CachedOutcome::Addresses(_) => (qtype, ANY_TYPE, self.max_ttl),
+            CachedOutcome::NoData => (qtype, ANY_TYPE, self.neg_max_ttl),
+            CachedOutcome::NxDomain => (ANY_TYPE, qtype, self.neg_max_ttl),
+        };
 
+        self.remove(name, replaced_type);
+        let ttl = Duration::from_secs_saturating(u64::from(ttl_secs))
+            .max(self.min_ttl)
+            .min(cap_ttl);
+        if ttl_secs == 0 || ttl.is_zero() {
+            self.remove(name, stored_type);
             return;
         }
 
-        let raw_ttl = Duration::from_secs_saturating(u64::from(ttl_secs));
-        let cap_ttl = match outcome {
-            CachedOutcome::Addresses(_) => self.max_ttl,
-            CachedOutcome::NxDomain | CachedOutcome::NoData => self.neg_max_ttl,
-        };
-
-        let clamped = if raw_ttl < self.min_ttl {
-            self.min_ttl
-        } else if raw_ttl > cap_ttl {
-            cap_ttl
-        } else {
-            raw_ttl
-        };
-
-        let expires_at = Instant::from_nanos(now.as_nanos().saturating_add(clamped.as_nanos()));
-        let key = DnsCacheKey::new(name, qtype);
+        let expires_at = Instant::from_nanos(now.as_nanos().saturating_add(ttl.as_nanos()));
         let _ = self.lru.put(
-            key,
+            DnsCacheKey::new(name, stored_type),
             CacheEntry {
                 outcome,
                 expires_at,
