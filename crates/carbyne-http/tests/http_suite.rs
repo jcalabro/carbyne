@@ -2151,7 +2151,7 @@ fn test_ws_rfc6455_and_fuzz() -> Result<(), i32> {
 #[allow(clippy::too_many_lines, clippy::large_stack_arrays)]
 fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
     use carbyne_crypto::mldsa::MlDsa65SigningKey;
-    use carbyne_dns::{ArenaDnsExt, DnsIo, PreopenedTcpPool, ResolverConfig, StaticDnsZone};
+    use carbyne_dns::{ArenaDnsExt, DnsIo, ResolverConfig, StaticDnsZone};
     use carbyne_http::{
         ConnPool, ConnPoolConfig, HttpTransport, Origin, PoolIo, WsCloseCode, WsLimits,
         WsMessageKind, WsOpcode, WsStream, https_request,
@@ -2204,16 +2204,8 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
         let (dns_udp, dns_addr) = sim.bind_udp_socket(0, 53).map_err(|_| 752)?;
         let (https_ln, https_addr) = sim.bind_tcp_listener(1, 8443).map_err(|_| 753)?;
         let (wss_ln, wss_addr) = sim.bind_tcp_listener(1, 8444).map_err(|_| 754)?;
-        let (cli_udp, _) = sim.bind_udp_socket(2, 0).map_err(|_| 755)?;
+        let sockets = sim.socket_factory(2);
         let wss_sock = sim.open_tcp_socket(2).map_err(|_| 756)?;
-
-        let tcp_pool: &PreopenedTcpPool<16> =
-            arena.alloc_val(PreopenedTcpPool::new()).map_err(|_| 757)?;
-        for _ in 0..16 {
-            if let Ok(s) = sim.open_tcp_socket(2) {
-                let _ = tcp_pool.push(s);
-            }
-        }
 
         // Mint PQ ML-DSA-65 Root CA -> Leaf cert for `api.carbyne.internal`!
         let mut krng = Rng::from_seed(Seed::from_u64(seed ^ 0xA11CE));
@@ -2490,8 +2482,8 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
 
             let _ = sim.spawn_on(2, ShardId::ZERO, async move {
                 let mut crng = Rng::from_seed(Seed::from_u64(seed ^ 0xC11E));
-                let dns_io = DnsIo::new(ctx2, &cli_udp, tcp_pool, pool2);
-                let pool_io = PoolIo::new(ctx2, pool2, tcp_pool, cli_clock)
+                let dns_io = DnsIo::new(ctx2, &sockets, pool2);
+                let pool_io = PoolIo::new(ctx2, pool2, &sockets, cli_clock)
                     .with_dns(resolver, &dns_io)
                     .with_tls(tls_cli_h2);
                 let origin = Origin::https("api.carbyne.internal", 8443);
@@ -2536,7 +2528,6 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                 }
 
                 conn_pool.close_all_idle(ctx2, pool2).await;
-                let _ = ctx2.close_raw(cli_udp.into_raw(), None).await;
                 pool_ok.set(true);
 
                 if wss_ok.get() {
@@ -2684,7 +2675,6 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
 #[allow(clippy::too_many_lines)]
 fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
     use carbyne_crypto::Ed25519SigningKey;
-    use carbyne_dns::PreopenedTcpPool;
     use carbyne_http::{
         ClientError, ConnPool, ConnPoolConfig, HttpTransport, Origin, PoolIo, WsCloseCode,
         WsLimits, WsMessageKind, WsStream,
@@ -2728,13 +2718,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
 
     let h2c_cli_sock = sim.open_tcp_socket(1).map_err(|_| 818)?;
     let ws_cli_sock = sim.open_tcp_socket(1).map_err(|_| 819)?;
-    let tcp_pool: &PreopenedTcpPool<8> =
-        arena.alloc_val(PreopenedTcpPool::new()).map_err(|_| 820)?;
-
-    for _ in 0..6 {
-        let s = sim.open_tcp_socket(1).map_err(|_| 821)?;
-        let _ = tcp_pool.push(s);
-    }
+    let sockets = sim.socket_factory(1);
 
     // Mint Ed25519 Root CA -> Leaf cert for `h1.carbyne.local`.
     let mut krng = Rng::from_seed(Seed::from_u64(0xCAFE_1111));
@@ -2969,9 +2953,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
             let _ = ctx1.close_raw(tcp_done.into_raw(), None).await;
 
             // Attempt `h2c` prior-knowledge preface over TLS ALPN `http/1.1` -> MUST be rejected (400)!
-            let Ok(h2c_sock2) =
-                carbyne_dns::DnsSocketFactory::open_tcp(tcp_pool, carbyne_net::IpVersion::V4)
-            else {
+            let Ok(h2c_sock2) = sockets.open_tcp(carbyne_net::IpVersion::V4) else {
                 return;
             };
 
@@ -3023,7 +3005,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
             let mut host_s = carbyne_bytes::InlineStr::<32>::new();
             let _ = core::fmt::Write::write_fmt(&mut host_s, format_args!("{stale_ip}"));
             let stale_origin = Origin::http(host_s.as_str(), 8081);
-            let pool_io = PoolIo::new(ctx1, pool1, tcp_pool, cli_clock);
+            let pool_io = PoolIo::new(ctx1, pool1, &sockets, cli_clock);
             let stale_req = ClientRequest::get("/stale").host(host_s.as_str());
 
             for step in 0..2u8 {
@@ -3505,21 +3487,6 @@ fn test_m6_audit_async_ws_h2_and_server_dst(args: &ProcessArgs) -> Result<(), i3
         }
     }
 
-    struct PreTcp<const N: usize> {
-        q: core::cell::RefCell<carbyne_collections::InlineVec<carbyne_io::TcpConn, N>>,
-    }
-
-    impl<const N: usize> carbyne_dns::DnsSocketFactory for PreTcp<N> {
-        fn open_tcp(
-            &self,
-            _version: carbyne_net::IpVersion,
-        ) -> Result<carbyne_io::TcpConn, carbyne_sys::OsError> {
-            self.q.borrow_mut().pop().ok_or_else(|| {
-                carbyne_sys::OsError::from_carbyne(carbyne_sys::ErrorKind::TooManyOpenFiles)
-            })
-        }
-    }
-
     let mut map = MemoryMap::new(24 * 1024 * 1024, args).map_err(|_| 950)?;
     let mut arena = map.arena();
 
@@ -3539,17 +3506,7 @@ fn test_m6_audit_async_ws_h2_and_server_dst(args: &ProcessArgs) -> Result<(), i3
     let done_bits: &_ = arena.alloc_val(Cell::new(0u32)).map_err(|_| 954)?;
     let mono_ns: &_ = arena.alloc_val(Cell::new(0u64)).map_err(|_| 954)?;
     let clk: &_ = arena.alloc_val(SimClk { ns: mono_ns }).map_err(|_| 955)?;
-    let tcp_factory: &PreTcp<8> = arena
-        .alloc_val(PreTcp {
-            q: core::cell::RefCell::new(carbyne_collections::InlineVec::new()),
-        })
-        .map_err(|_| 956)?;
-
-    for _ in 0..4 {
-        let s = sim.open_tcp_socket(1).map_err(|_| 956)?;
-        let _ = tcp_factory.q.borrow_mut().try_push(s);
-    }
-
+    let sockets = sim.socket_factory(1);
     let h2_big_sock = sim.open_tcp_socket(1).map_err(|_| 957)?;
     let ws_cli_sock = sim.open_tcp_socket(1).map_err(|_| 957)?;
 
@@ -3656,7 +3613,7 @@ fn test_m6_audit_async_ws_h2_and_server_dst(args: &ProcessArgs) -> Result<(), i3
             let _ = core::fmt::Write::write_fmt(&mut ip_str, format_args!("{http_ip}"));
             let mut exp_body = carbyne_bytes::InlineStr::<64>::new();
             let _ = core::fmt::Write::write_fmt(&mut exp_body, format_args!("http:{http_ip}:8080"));
-            let pool_io = PoolIo::new(ctx1, pool1, tcp_factory, clk);
+            let pool_io = PoolIo::new(ctx1, pool1, &sockets, clk);
             let origin = Origin::http(ip_str.as_str(), 8080);
             let r1 = cp
                 .send(
@@ -3694,7 +3651,7 @@ fn test_m6_audit_async_ws_h2_and_server_dst(args: &ProcessArgs) -> Result<(), i3
             let _ = core::fmt::Write::write_fmt(&mut ip_str, format_args!("{http_ip}"));
             let mut exp_body = carbyne_bytes::InlineStr::<64>::new();
             let _ = core::fmt::Write::write_fmt(&mut exp_body, format_args!("http:{http_ip}:8080"));
-            let pool_io = PoolIo::new(ctx1, pool1, tcp_factory, clk);
+            let pool_io = PoolIo::new(ctx1, pool1, &sockets, clk);
             let origin = Origin::http(ip_str.as_str(), 8080);
             let r = cp
                 .send(

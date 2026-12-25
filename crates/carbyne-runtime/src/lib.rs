@@ -2927,6 +2927,32 @@ impl<'a> ShardCtx<'a> {
         res.map(|_| ())
     }
 
+    /// Closes `handle` without waiting for the result, so that `Drop` can use it. OS descriptors
+    /// close at once, and the reactor closes the others at the end of its tick.
+    pub fn close_detached(self, handle: RawIoHandle) {
+        #[allow(clippy::cast_possible_truncation)]
+        let (allocate_direct_slot, raw_val) = match handle {
+            RawIoHandle::OsFd(fd) => {
+                let _ = carbyne_sys::os::fs::close(fd);
+                return;
+            }
+            RawIoHandle::DirectSlot { slot, .. } => (true, slot),
+            RawIoHandle::Virtual { id, generation } => (
+                false,
+                RawIoHandle::pack_virtual_u32(id as u16, generation as u16),
+            ),
+        };
+
+        let queued = self.state.with_io(|table| {
+            table.push_orphaned_open(carbyne_io::OrphanedOpen {
+                opcode: carbyne_io::OpCode::Close,
+                allocate_direct_slot,
+                raw_val,
+            })
+        });
+        debug_assert!(queued, "close queue is full");
+    }
+
     /// Receives `0..=buf.capacity()` bytes on `conn`, setting `buf.len()` to bytes read on `Ok(n)`.
     pub async fn recv_some(
         self,

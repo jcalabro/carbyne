@@ -39,6 +39,6 @@ pub use cache::{CachedOutcome, DnsCache, DnsCacheHit, DnsCacheKey, MAX_CACHED_IP
 pub use platform::*;
 pub use resolver::{
     ArenaDnsExt, DnsError, DnsIo, DnsResolver, DnsSocketFactory, DnsStats, DnsStatsSnapshot,
-    MAX_CNAME_DEPTH, MAX_TCP_DNS_RESPONSE_BYTES, PreopenedTcpPool, ResolverConfig, ResolverMode,
+    MAX_CNAME_DEPTH, MAX_TCP_DNS_RESPONSE_BYTES, ResolverConfig, ResolverMode,
 };
 pub use server::{StaticDnsZone, StaticZoneRdata};

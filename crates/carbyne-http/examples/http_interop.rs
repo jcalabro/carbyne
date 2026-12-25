@@ -29,7 +29,7 @@ mod os_driver {
         ArenaHttpExt, ClientRequest, ConnPoolConfig, Origin, PoolIo, StatusCode, WsCloseCode,
         WsLimits, WsMessageKind, WsStream,
     };
-    use carbyne_io::{IoPool, IoPoolConfig, bind_udp_socket, open_tcp_socket};
+    use carbyne_io::{IoPool, IoPoolConfig, open_tcp_socket};
     use carbyne_net::{IpAddr, Ipv4Addr, ResolvConfig, SocketAddr};
     use carbyne_rand::{Rng, Seed};
     use carbyne_runtime::{OsReactor, OsReactorConfig, ShardConfig, TimerPrecision};
@@ -193,9 +193,6 @@ mod os_driver {
         let cp_val = arena.carve_conn_pool(ConnPoolConfig::default()).unwrap();
         let conn_pool = arena.alloc_val(cp_val).unwrap();
 
-        let (udp_sock, _) =
-            bind_udp_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), false).unwrap();
-        let udp_ref = arena.alloc_val(udp_sock).unwrap();
         let sock_factory = arena.alloc_val(OsSocketFactory).unwrap();
 
         let io_pool_val = IoPool::new_in(&mut arena, IoPoolConfig::page_4k(64, 4096)).unwrap();
@@ -243,7 +240,7 @@ mod os_driver {
         if is_h2 {
             let _ = reactor.spawn(async move {
                 let mut crng = os_rng();
-                let dns_io = DnsIo::new(ctx, udp_ref, sock_factory, io_pool);
+                let dns_io = DnsIo::new(ctx, sock_factory, io_pool);
                 let mut pool_io =
                     PoolIo::new(ctx, io_pool, sock_factory, clock).with_dns(resolver, &dns_io);
                 if let Some(tcfg) = tls_cfg_opt {
@@ -306,7 +303,7 @@ mod os_driver {
         } else {
             let _ = reactor.spawn(async move {
                 let mut crng = os_rng();
-                let dns_io = DnsIo::new(ctx, udp_ref, sock_factory, io_pool);
+                let dns_io = DnsIo::new(ctx, sock_factory, io_pool);
                 let mut pool_io =
                     PoolIo::new(ctx, io_pool, sock_factory, clock).with_dns(resolver, &dns_io);
                 if let Some(tcfg) = tls_cfg_opt {

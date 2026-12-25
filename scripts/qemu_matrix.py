@@ -143,8 +143,8 @@ echo "GUEST_INFO kernel=$UNAME_R cpu=$CPU_MODEL"
 [ "$(/opt/carbyne/sim_suite)" = "sim_suite ok" ]
 [ "$(/opt/carbyne/sim_nemesis_gauntlet)" = "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]
 [ "$(/opt/carbyne/golden_digests --quick-vm)" = "golden_digests ok" ]
-[ "$(/opt/carbyne/rt_conformance_suite)" = "rt_conformance_suite ok (76/76 scenarios)" ]
-[ "$(/opt/carbyne/rt_conformance_os_suite)" = "rt_conformance_os_suite ok (76/76 scenarios)" ]
+[ "$(/opt/carbyne/rt_conformance_suite)" = "rt_conformance_suite ok (79/79 scenarios)" ]
+[ "$(/opt/carbyne/rt_conformance_os_suite)" = "rt_conformance_os_suite ok (79/79 scenarios)" ]
 [ "$(/opt/carbyne/smp_suite)" = "smp_suite ok" ]
 [ "$(/opt/carbyne/process_signal_cli_suite)" = "process_signal_cli_suite ok" ]
 CMDLINE="$(cat /proc/cmdline)"
@@ -274,8 +274,8 @@ echo "GNU_OS bash=$BASH_VERSION kernel=$(/bin/uname -r)"
 [[ "$(/opt/carbyne/sim_suite)" == "sim_suite ok" ]]
 [[ "$(/opt/carbyne/sim_nemesis_gauntlet)" == "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]]
 [[ "$(/opt/carbyne/golden_digests --quick-vm)" == "golden_digests ok" ]]
-[[ "$(/opt/carbyne/rt_conformance_suite)" == "rt_conformance_suite ok (76/76 scenarios)" ]]
-[[ "$(/opt/carbyne/rt_conformance_os_suite)" == "rt_conformance_os_suite ok (76/76 scenarios)" ]]
+[[ "$(/opt/carbyne/rt_conformance_suite)" == "rt_conformance_suite ok (79/79 scenarios)" ]]
+[[ "$(/opt/carbyne/rt_conformance_os_suite)" == "rt_conformance_os_suite ok (79/79 scenarios)" ]]
 [[ "$(/opt/carbyne/uring_torture_suite --quick-vm)" == "uring_torture_suite ok" ]]
 [[ "$(/opt/carbyne/smp_suite)" == "smp_suite ok" ]]
 [[ "$(/opt/carbyne/smp_linux_suite --quick-vm)" == "smp_linux_suite ok" ]]
@@ -348,8 +348,8 @@ echo "ARM64_GUEST kernel=$(uname -r) arch=$(uname -m)"
 [ "$(/opt/carbyne/sim_suite)" = "sim_suite ok" ]
 [ "$(/opt/carbyne/sim_nemesis_gauntlet)" = "sim_nemesis_gauntlet ok (8/8 mutants killed)" ]
 [ "$(/opt/carbyne/golden_digests --quick-vm)" = "golden_digests ok" ]
-[ "$(/opt/carbyne/rt_conformance_suite)" = "rt_conformance_suite ok (76/76 scenarios)" ]
-[ "$(/opt/carbyne/rt_conformance_os_suite)" = "rt_conformance_os_suite ok (76/76 scenarios)" ]
+[ "$(/opt/carbyne/rt_conformance_suite)" = "rt_conformance_suite ok (79/79 scenarios)" ]
+[ "$(/opt/carbyne/rt_conformance_os_suite)" = "rt_conformance_os_suite ok (79/79 scenarios)" ]
 [ "$(/opt/carbyne/uring_torture_suite --quick-vm)" = "uring_torture_suite ok" ]
 [ "$(/opt/carbyne/smp_suite)" = "smp_suite ok" ]
 [ "$(/opt/carbyne/smp_linux_suite --quick-vm)" = "smp_linux_suite ok" ]
@@ -1323,7 +1323,7 @@ def _run_user_arm64_check(
         ),
         (
             require_binary(bins.rel_arm64, "rt_conformance_os_suite", context="aarch64 release"),
-            "rt_conformance_os_suite ok (76/76 scenarios)",
+            "rt_conformance_os_suite ok (79/79 scenarios)",
         ),
         (
             require_binary(bins.rel_arm64, "smp_linux_suite", context="aarch64 release"),
@@ -1412,7 +1412,7 @@ def _run_user_arm64_check(
         ),
         (
             require_binary(bins.rel_arm64, "rt_conformance_suite", context="aarch64 release"),
-            "rt_conformance_suite ok (76/76 scenarios)",
+            "rt_conformance_suite ok (79/79 scenarios)",
         ),
         (
             require_binary(bins.rel_arm64, "sim_nemesis_gauntlet", context="aarch64 release"),

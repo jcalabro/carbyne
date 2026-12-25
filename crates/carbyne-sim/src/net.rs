@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 
+use core::cell::RefCell;
+
 use carbyne_alloc::{AllocError, Arena};
 use carbyne_collections::SlotKey;
 use carbyne_io::{
     CompletionFlags, OpDescriptor, RawIoHandle, ShutdownHow, TcpConn, TcpListenerCap, UdpSock,
 };
 use carbyne_net::{
-    IpAddr, Ipv4Addr, Ipv6Addr, SockAddrStorage, SocketAddr, SocketAddrV4, SocketAddrV6,
+    IpAddr, IpVersion, Ipv4Addr, Ipv6Addr, SockAddrStorage, SocketAddr, SocketAddrV4, SocketAddrV6,
 };
 use carbyne_sys::{ErrorKind, OsError};
 
@@ -110,6 +112,12 @@ pub enum NetWireEvent {
         dst_port: u16,
         pkt_idx: u32,
     },
+
+    /// Nobody listens on the port that connected socket `dst_sock` sent to (ICMP port unreachable).
+    UdpRefused {
+        dst_sock: u16,
+        dst_gen: u16,
+    },
 }
 
 /// Deferred completion emitted by [`SimNet`] for `SimEngine` to deliver into `(node_id, shard_id)`.
@@ -172,6 +180,8 @@ struct SocketEntry {
     peer_sock: u16,
     peer_gen: u16,
     peer_node: u16,
+    /// The only address a connected UDP socket exchanges datagrams with.
+    udp_peer: Option<SocketAddr>,
     ipv6_only: Option<bool>,
     peer_is_ipv6: bool,
     coalesce_next_read: bool,
@@ -209,6 +219,7 @@ impl SocketEntry {
             peer_sock: NONE_SOCK,
             peer_gen: 0,
             peer_node: 0,
+            udp_peer: None,
             ipv6_only: None,
             peer_is_ipv6: false,
             coalesce_next_read: false,
@@ -627,7 +638,7 @@ impl<'a> SimNet<'a> {
         &mut self,
         node_id: u16,
         port: u16,
-        version: carbyne_net::IpVersion,
+        version: IpVersion,
     ) -> Result<(TcpListenerCap, SocketAddr), OsError> {
         self.bind_tcp_listener_inner(node_id, port, Some(version.is_v6()))
     }
@@ -691,7 +702,7 @@ impl<'a> SimNet<'a> {
     pub fn open_tcp_socket_typed(
         &mut self,
         node_id: u16,
-        version: carbyne_net::IpVersion,
+        version: IpVersion,
     ) -> Result<TcpConn, OsError> {
         let (idx, generation) = self.alloc_socket(node_id, SockKind::TcpUnbound, 0)?;
         if let Some(s) = self.sockets.get_mut(idx as usize) {
@@ -730,7 +741,7 @@ impl<'a> SimNet<'a> {
         &mut self,
         node_id: u16,
         port: u16,
-        version: carbyne_net::IpVersion,
+        version: IpVersion,
     ) -> Result<(UdpSock, SocketAddr), OsError> {
         self.bind_udp_socket_inner(node_id, port, Some(version.is_v6()))
     }
@@ -778,6 +789,26 @@ impl<'a> SimNet<'a> {
         Ok((UdpSock::from_raw(raw), addr))
     }
 
+    /// Opens a UDP socket on an ephemeral port of `node_id`, connected to `peer`.
+    pub fn connect_udp_socket(
+        &mut self,
+        node_id: u16,
+        peer: SocketAddr,
+    ) -> Result<UdpSock, OsError> {
+        let (sock, _) = self.bind_udp_socket_typed(node_id, 0, peer.version())?;
+        let idx = self.lookup_sock_index(node_id, sock.raw_handle())?;
+        if let Some(s) = self.sockets.get_mut(idx) {
+            s.udp_peer = Some(peer);
+        }
+
+        Ok(sock)
+    }
+
+    fn udp_peer(&self, node_id: u16, sock: RawIoHandle) -> Option<SocketAddr> {
+        let idx = self.lookup_sock_index(node_id, sock).ok()?;
+        self.sockets.get(idx)?.udp_peer
+    }
+
     /// Stages/executes a network `OpDescriptor` on `(node_id, shard_id)`.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn submit_op(
@@ -811,10 +842,16 @@ impl<'a> SimNet<'a> {
                 zero_copy,
                 ..
             } => {
-                self.submit_send(
-                    node_id, shard_id, at_ns, op_key, sock, len, zero_copy, dma_in, faults,
-                    &mut out,
-                );
+                if let Some(peer) = self.udp_peer(node_id, sock) {
+                    self.submit_send_to(
+                        node_id, shard_id, at_ns, op_key, sock, peer, len, dma_in, faults, &mut out,
+                    );
+                } else {
+                    self.submit_send(
+                        node_id, shard_id, at_ns, op_key, sock, len, zero_copy, dma_in, faults,
+                        &mut out,
+                    );
+                }
             }
             OpDescriptor::Recv {
                 sock,
@@ -826,6 +863,17 @@ impl<'a> SimNet<'a> {
                     node_id, shard_id, at_ns, op_key, sock, len, multishot, dma_out, faults,
                     &mut out,
                 );
+            }
+            // As on Darwin. Linux allows it.
+            OpDescriptor::SendTo { sock, .. } if self.udp_peer(node_id, sock).is_some() => {
+                out.push_comp(NetCompletion {
+                    node_id,
+                    shard_id,
+                    op_key,
+                    delay_ns: 1,
+                    result: Err(OsError::from_sim(ErrorKind::AlreadyExists)),
+                    flags: CompletionFlags::NONE,
+                });
             }
             OpDescriptor::SendTo {
                 sock, peer, len, ..
@@ -1231,12 +1279,31 @@ impl<'a> SimNet<'a> {
                 dst_port,
                 pkt_idx,
             } => {
-                let is_ipv6 = self
-                    .packets
-                    .get(pkt_idx as usize)
-                    .is_some_and(|p| p.src_addr.is_ipv6());
-                let Some(u_idx) = self.find_udp_socket(dst_node, dst_port, is_ipv6) else {
+                let Some(&PacketSlot {
+                    src_addr,
+                    src_sock,
+                    src_gen,
+                    ..
+                }) = self.packets.get(pkt_idx as usize)
+                else {
+                    return out;
+                };
+
+                let Some(u_idx) = self.find_udp_socket(dst_node, dst_port, src_addr) else {
                     self.free_packet(pkt_idx);
+                    if let Some(src_node) = self.sockets.get(src_sock as usize).map(|s| s.node_id)
+                        && self.link_state(dst_node, src_node) == LinkState::Up
+                    {
+                        let lat = self.sample_wire_latency(dst_node, src_node, faults);
+                        out.push_wire(
+                            at_ns.saturating_add(lat),
+                            NetWireEvent::UdpRefused {
+                                dst_sock: src_sock,
+                                dst_gen: src_gen,
+                            },
+                        );
+                    }
+
                     return out;
                 };
 
@@ -1273,6 +1340,26 @@ impl<'a> SimNet<'a> {
                         with_peer: w.with_peer,
                         poll: w.poll,
                     });
+                }
+            }
+            NetWireEvent::UdpRefused { dst_sock, dst_gen } => {
+                if let Some(s) = self.sockets.get_mut(dst_sock as usize)
+                    && s.generation == dst_gen
+                    && s.udp_peer.is_some()
+                {
+                    let refused = OsError::from_sim(ErrorKind::ConnectionRefused);
+                    if let Some(w) = s.wait_recv.take() {
+                        out.push_comp(NetCompletion {
+                            node_id: w.node_id,
+                            shard_id: w.shard_id,
+                            op_key: w.op_key,
+                            delay_ns: 0,
+                            result: Err(refused),
+                            flags: CompletionFlags::NONE,
+                        });
+                    } else {
+                        s.rst_err = Some(refused);
+                    }
                 }
             }
         }
@@ -2308,6 +2395,10 @@ impl<'a> SimNet<'a> {
             return;
         }
 
+        if self.report_udp_refusal(node_id, shard_id, op_key, s_idx, out) {
+            return;
+        }
+
         if self
             .sockets
             .get(s_idx)
@@ -2368,7 +2459,14 @@ impl<'a> SimNet<'a> {
             return;
         }
 
-        let src_port = self.sockets.get(s_idx).map_or(0, |s| s.local_port);
+        // Only connected sockets hear back about a closed port.
+        let (src_port, src_sock, src_gen) =
+            self.sockets
+                .get(s_idx)
+                .map_or((0, NONE_SOCK, 0), |s| match s.udp_peer {
+                    Some(_) => (s.local_port, s_idx as u16, s.generation),
+                    None => (s.local_port, NONE_SOCK, 0),
+                });
         let src_addr = match peer {
             SocketAddr::V4(v4) => {
                 let ip = if v4.ip().is_loopback() {
@@ -2409,8 +2507,8 @@ impl<'a> SimNet<'a> {
 
         if !drop_it
             && let Some(pkt_idx) = self.alloc_packet(
-                NONE_SOCK,
-                0,
+                src_sock,
+                src_gen,
                 NONE_SOCK,
                 0,
                 false,
@@ -2465,8 +2563,8 @@ impl<'a> SimNet<'a> {
                 node_id,
                 xfer as u64,
             ) && let Some(dup_pkt) = self.alloc_packet(
-                NONE_SOCK,
-                0,
+                src_sock,
+                src_gen,
                 NONE_SOCK,
                 0,
                 false,
@@ -2495,6 +2593,30 @@ impl<'a> SimNet<'a> {
             result: Ok(xfer as u32),
             flags: CompletionFlags::NONE,
         });
+    }
+
+    /// Fails the next operation on a connected socket whose peer refused a datagram.
+    fn report_udp_refusal(
+        &mut self,
+        node_id: u16,
+        shard_id: u16,
+        op_key: SlotKey,
+        s_idx: usize,
+        out: &mut NetStepOutput,
+    ) -> bool {
+        let Some(err) = self.sockets.get_mut(s_idx).and_then(|s| s.rst_err.take()) else {
+            return false;
+        };
+
+        out.push_comp(NetCompletion {
+            node_id,
+            shard_id,
+            op_key,
+            delay_ns: 1,
+            result: Err(err),
+            flags: CompletionFlags::NONE,
+        });
+        true
     }
 
     #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
@@ -2539,6 +2661,10 @@ impl<'a> SimNet<'a> {
 
             return;
         };
+
+        if self.report_udp_refusal(node_id, shard_id, op_key, s_idx, out) {
+            return;
+        }
 
         if ready {
             let p_opt = self.sockets.get_mut(s_idx).and_then(|s| {
@@ -3220,12 +3346,16 @@ impl<'a> SimNet<'a> {
         })
     }
 
-    fn find_udp_socket(&self, node_id: u16, port: u16, is_ipv6: bool) -> Option<usize> {
+    /// Finds the socket that takes a datagram from `src`.
+    fn find_udp_socket(&self, node_id: u16, port: u16, src: SocketAddr) -> Option<usize> {
         self.sockets.iter().position(|s| {
             s.kind == SockKind::Udp
                 && s.node_id == node_id
                 && s.local_port == port
-                && s.ipv6_only.is_none_or(|v6| v6 == is_ipv6)
+                && s.ipv6_only.is_none_or(|v6| v6 == src.is_ipv6())
+                && s.udp_peer.is_none_or(|peer| {
+                    peer.port() == src.port() && peer.ip().to_canonical() == src.ip().to_canonical()
+                })
         })
     }
 
@@ -3456,5 +3586,47 @@ impl<'a> SimNet<'a> {
             p.next = self.free_pkt_head;
             self.free_pkt_head = pkt_idx;
         }
+    }
+}
+
+/// Opens simulated sockets on one node. Unlike [`SimNet`] itself, tasks can hold it.
+#[derive(Clone, Copy)]
+pub struct SimSocketFactory<'a> {
+    net: &'a RefCell<SimNet<'a>>,
+    node_id: u16,
+}
+
+impl core::fmt::Debug for SimSocketFactory<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SimSocketFactory")
+            .field("node_id", &self.node_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> SimSocketFactory<'a> {
+    pub(crate) const fn new(net: &'a RefCell<SimNet<'a>>, node_id: u16) -> Self {
+        Self { net, node_id }
+    }
+
+    pub fn open_tcp(&self, version: IpVersion) -> Result<TcpConn, OsError> {
+        self.net
+            .borrow_mut()
+            .open_tcp_socket_typed(self.node_id, version)
+    }
+
+    pub fn connect_udp(&self, peer: SocketAddr) -> Result<UdpSock, OsError> {
+        self.net.borrow_mut().connect_udp_socket(self.node_id, peer)
+    }
+}
+
+#[cfg(feature = "workloads")]
+impl carbyne_dns::DnsSocketFactory for SimSocketFactory<'_> {
+    fn open_tcp(&self, version: IpVersion) -> Result<TcpConn, OsError> {
+        self.open_tcp(version)
+    }
+
+    fn open_udp(&self, server: SocketAddr) -> Result<UdpSock, OsError> {
+        self.connect_udp(server)
     }
 }

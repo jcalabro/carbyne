@@ -1,4 +1,4 @@
-//! Shared 76-scenario backend-agnostic async conformance state machine and `SimEngine` oracle.
+//! Shared 79-scenario backend-agnostic async conformance state machine and `SimEngine` oracle.
 
 use core::cell::Cell;
 
@@ -7,7 +7,7 @@ use carbyne_io::{
     DirCap, FileCap, IoPool, RawIoHandle, ShardId, ShutdownHow, Submission, TcpConn,
     TcpListenerCap, UdpSock,
 };
-use carbyne_net::SocketAddr;
+use carbyne_net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use carbyne_path::{
     FallocateMode, FileMode, LeafName, OpenFlags, OpenHow, RenameFlags, ResolveFlags, UnlinkFlags,
 };
@@ -23,7 +23,10 @@ fn leaf(s: &core::ffi::CStr) -> LeafName<'_> {
     LeafName::from_cstr(s).unwrap_or_else(|| fail(12, b"invalid leaf name"))
 }
 
-pub(crate) const SCENARIO_COUNT: usize = 76;
+pub(crate) const SCENARIO_COUNT: usize = 79;
+/// A loopback address where nothing listens.
+pub(crate) const CLOSED_UDP_PORT: SocketAddr =
+    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1));
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
@@ -74,10 +77,10 @@ impl ReportTable {
             1 => idx <= 18,
             2 => (idx >= 48 && idx <= 51) || idx == 57,
             3 => idx >= 36 && idx < 48,
-            4 => idx >= 58 && idx < 68,
+            4 => (idx >= 58 && idx < 68) || idx >= 76,
             5 => idx >= 19 && idx <= 35,
             6 => idx >= 52 && idx <= 56,
-            7 => idx >= 68,
+            7 => idx >= 68 && idx < 76,
             _ => true,
         }
     }
@@ -130,6 +133,10 @@ pub(crate) struct HarnessEnv<'a> {
     pub(crate) udp_a_addr: SocketAddr,
     pub(crate) udp_b: UdpSock,
     pub(crate) udp_b_addr: SocketAddr,
+    /// Connected to `udp_b`.
+    pub(crate) udp_conn: UdpSock,
+    /// Connected to [`CLOSED_UDP_PORT`].
+    pub(crate) udp_refused: UdpSock,
     pub(crate) bad_file: FileCap,
 }
 
@@ -1127,6 +1134,50 @@ pub(crate) async fn execute_68_scenarios<'a>(
         drop(urx_idle2);
         report.record(59, r59.map(|n| n as u64), 0);
 
+        // S76: a connected UDP socket sends without an address, and its peer can answer.
+        let (Some(mut b1), Some(b2)) = (pool.acquire_one(), pool.acquire_one()) else {
+            fail_scenario(75, b"acquire connected buffers failed", 76);
+        };
+
+        let _ = b1.put_slice(b"ping");
+        let (sent, b1) = ctx.send_connected(&env.udp_conn, b1, None).await;
+        let (got, mut b2) = ctx.recv_from_peer(&env.udp_b, b2, None).await;
+        let (Ok(4), Ok((4, conn_addr))) = (sent, got) else {
+            fail_scenario(76, b"connected send failed", 76);
+        };
+
+        b2.clear();
+        let _ = b2.put_slice(b"connected-reply");
+        let (_, b2) = ctx.send_to(&env.udp_b, conn_addr, b2, None).await;
+        let (r76, b1) = ctx.recv_from_peer(&env.udp_conn, b1, None).await;
+        report.record(
+            76,
+            r76.map(|(n, from)| if from == env.udp_b_addr { n as u64 } else { 0 }),
+            fnv1a(b1.as_slice()),
+        );
+
+        // S77: it never sees a datagram from anyone else.
+        let (sent, b2) = ctx.send_to(&env.udp_a, conn_addr, b2, None).await;
+        if sent != Ok(15) {
+            fail_scenario(77, b"stranger send failed", 77);
+        }
+
+        let dl77 = ctx.deadline_in(Duration::from_millis_saturating(5));
+        let (r77, b1) = ctx.recv_from(&env.udp_conn, b1, Some(dl77)).await;
+        report.record(77, r77.map(|n| n as u64), 0);
+
+        // S78: a closed port reports back at once.
+        let (sent, b2) = ctx.send_connected(&env.udp_refused, b2, None).await;
+        if sent != Ok(15) {
+            fail_scenario(78, b"send to closed port failed", 78);
+        }
+
+        let (r78, b1) = ctx.recv_from(&env.udp_refused, b1, None).await;
+        report.record(78, r78.map(|n| n as u64), 0);
+        drop((b1, b2));
+
+        let _ = ctx.close_raw(env.udp_conn.into_raw(), None).await;
+        let _ = ctx.close_raw(env.udp_refused.into_raw(), None).await;
         let _ = ctx.close_raw(env.udp_a.into_raw(), None).await;
         let _ = ctx.close_raw(env.udp_b.into_raw(), None).await;
 
@@ -1799,6 +1850,13 @@ pub(crate) fn run_sim_conformance(
         fail(97, b"SimNet::bind_udp_socket B failed");
     };
 
+    let (Ok(udp_conn), Ok(udp_refused)) = (
+        engine.socket_factory(0).connect_udp(udp_b_addr),
+        engine.socket_factory(0).connect_udp(CLOSED_UDP_PORT),
+    ) else {
+        fail(97, b"SimSocketFactory::connect_udp failed");
+    };
+
     let Some((ctx, io_pool)) = engine.shard_handles(0, ShardId::ZERO) else {
         fail(98, b"engine.shard_handles failed");
     };
@@ -1825,6 +1883,8 @@ pub(crate) fn run_sim_conformance(
         udp_a_addr,
         udp_b,
         udp_b_addr,
+        udp_conn,
+        udp_refused,
         bad_file,
     };
 
@@ -1932,6 +1992,9 @@ pub(crate) fn verify_expected_golden(golden: &[ScenarioRecord; SCENARIO_COUNT], 
         (73, Ok(1)),
         (74, Ok(4096)),
         (75, Ok(1536)),
+        (76, Ok(15)),
+        (77, Err(ErrorKind::TimedOut)),
+        (78, Err(ErrorKind::ConnectionRefused)),
     ];
 
     for &(idx, exp) in checks {

@@ -160,9 +160,6 @@ mod os_driver {
         let mut arena = map.arena();
         let pool_val = IoPool::new_in(&mut arena, IoPoolConfig::page_4k(32, 4096)).unwrap();
         let pool: &IoPool<'_> = arena.alloc_val(pool_val).unwrap();
-        let (udp, _) =
-            bind_udp_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), false).unwrap();
-        let udp_ref: &_ = arena.alloc_val(udp).unwrap();
 
         let mut rcfg = ns.map_or_else(ResolverConfig::system, |ns_addr| {
             let mut resolv = ResolvConfig::new();
@@ -203,7 +200,7 @@ mod os_driver {
 
         let _ = ctx.spawn(async move {
             let factory = OsSocketFactory;
-            let io = DnsIo::new(ctx, udp_ref, &factory, pool);
+            let io = DnsIo::new(ctx, &factory, pool);
             let mut first_ips: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
             let mut second_ips: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
 

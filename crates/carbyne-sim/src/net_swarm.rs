@@ -12,9 +12,7 @@ use core::mem::MaybeUninit;
 use carbyne_alloc::Arena;
 use carbyne_bytes::ByteBuf;
 use carbyne_crypto::Ed25519SigningKey;
-use carbyne_dns::{
-    ArenaDnsExt, DnsIo, DnsResolver, PreopenedTcpPool, ResolverConfig, StaticDnsZone,
-};
+use carbyne_dns::{ArenaDnsExt, DnsIo, DnsResolver, ResolverConfig, StaticDnsZone};
 use carbyne_http::{
     ArenaHttpExt, ClientRequest, ConnPool, ConnPoolConfig, Origin, PoolIo, Request,
     ResponseBuilder, ServerConfig, ServerPools, StatusCode,
@@ -122,22 +120,7 @@ pub fn run_m6_net_seed(
         return Err(SwarmFailure::SafetyViolation { seed, code: 6 });
     };
 
-    let Ok((cli_udp, _)) = sim.bind_udp_socket(2, 0) else {
-        return Err(SwarmFailure::SafetyViolation { seed, code: 7 });
-    };
-
-    let tcp_pool = arena
-        .alloc_val(PreopenedTcpPool::<8>::new())
-        .map_err(SwarmFailure::Alloc)?;
-    for _ in 0..8 {
-        if let Ok(s) = sim.open_tcp_socket_typed(2, carbyne_net::IpVersion::V4) {
-            let _ = tcp_pool.push(s);
-        }
-
-        if let Ok(s) = sim.open_tcp_socket_typed(2, carbyne_net::IpVersion::V6) {
-            let _ = tcp_pool.push_v6(s);
-        }
-    }
+    let sockets = sim.socket_factory(2);
 
     // 3. Mint deterministic Ed25519 Root CA -> Leaf cert for `svc.carbyne.sim`.
     let mut krng = Rng::from_seed(Seed::from_u64(seed_u64 ^ 0x000A_11CE_0006));
@@ -369,8 +352,8 @@ pub fn run_m6_net_seed(
 
         let _ = sim.spawn_on(2, ShardId::ZERO, async move {
             let mut crng = Rng::from_seed(Seed::from_u64(seed_u64 ^ 0xC11E));
-            let dns_io = DnsIo::new(ctx2, &cli_udp, tcp_pool, pool2);
-            let pool_io = PoolIo::new(ctx2, pool2, tcp_pool, cli_clock)
+            let dns_io = DnsIo::new(ctx2, &sockets, pool2);
+            let pool_io = PoolIo::new(ctx2, pool2, &sockets, cli_clock)
                 .with_dns(resolver_ref, &dns_io)
                 .with_tls(tls_cli_cfg);
             let origin = Origin::https("svc.carbyne.sim", 8443);
@@ -414,7 +397,6 @@ pub fn run_m6_net_seed(
             }
 
             pool_ref.close_all_idle(ctx2, pool2).await;
-            let _ = ctx2.close_raw(cli_udp.into_raw(), None).await;
             done_flag.set(true);
         });
     }

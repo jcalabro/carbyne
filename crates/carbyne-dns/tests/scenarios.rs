@@ -18,7 +18,7 @@ use carbyne_bytes::{ByteBuf, InlineStr};
 use carbyne_collections::InlineVec;
 use carbyne_dns::{
     ArenaDnsExt, DnsError, DnsIo, DnsResolver, DnsStatsSnapshot, MAX_CACHED_IPS, MAX_CNAME_DEPTH,
-    PreopenedTcpPool, ResolverConfig,
+    ResolverConfig,
 };
 use carbyne_io::ShardId;
 use carbyne_net::{
@@ -28,13 +28,12 @@ use carbyne_net::{
 };
 use carbyne_prop::{PropRng, PropRunner};
 use carbyne_rand::{Rng, Seed};
-use carbyne_runtime::ArenaRuntimeExt;
-use carbyne_sim::{SimConfig, SimEngine, SwarmProfile, map_sim_memory};
+use carbyne_runtime::{ArenaRuntimeExt, race};
+use carbyne_sim::{SimConfig, SimEngine, SimNet, SimSocketFactory, SwarmProfile, map_sim_memory};
 use carbyne_time::{Duration, Instant};
 
 type Outcome = Result<(), &'static str>;
 type Ips = InlineVec<IpAddr, MAX_CACHED_IPS>;
-type TcpPool = PreopenedTcpPool<32>;
 
 const SERVERS: u16 = 2;
 const CLIENT: u16 = 2;
@@ -68,7 +67,7 @@ impl Query<'_> {
 /// Everything a scenario's client code needs.
 struct Client<'r, 'a> {
     resolver: &'r DnsResolver<'a>,
-    io: &'r DnsIo<'a, 'r, TcpPool>,
+    io: &'r DnsIo<'a, 'r, SimSocketFactory<'a>>,
     rng: Rng,
 }
 
@@ -340,22 +339,14 @@ where
         .carve_dns_resolver(rcfg, b"", 32, &mut rng)
         .map_err(|_| "resolver")?;
     let resolver: &_ = arena.alloc_val(resolver).map_err(|_| "arena")?;
-    let tcp_pool: &TcpPool = arena
-        .alloc_val(PreopenedTcpPool::new())
-        .map_err(|_| "arena")?;
-    for _ in 0..24 {
-        let sock = sim.open_tcp_socket(CLIENT).map_err(|_| "tcp socket")?;
-        tcp_pool.push(sock).map_err(|_| "tcp pool")?;
-    }
-
-    let (udp, _) = sim.bind_udp_socket(CLIENT, 0).map_err(|_| "client udp")?;
+    let sockets = sim.socket_factory(CLIENT);
     let (ctx, pool) = sim
         .shard_handles(CLIENT, ShardId::new(0))
         .ok_or("handles")?;
     // Scenarios that run several lookups at once outgrow the inline task slab.
     let tasks = arena.carve_task_pool(1).map_err(|_| "arena")?;
     let task = async move {
-        let io = DnsIo::new(ctx, &udp, tcp_pool, pool);
+        let io = DnsIo::new(ctx, &sockets, pool);
         let res = client(Client {
             resolver,
             io: &io,
@@ -363,7 +354,6 @@ where
         })
         .await;
         done.set(Some(res));
-        let _ = ctx.close_raw(udp.into_raw(), None).await;
     };
     ctx.spawn_from_pool(&tasks, task)
         .map_err(|_| "spawn")?
@@ -937,10 +927,59 @@ fn total_timeout_bounds_lookups(prop: &mut PropRng) -> Outcome {
     )
 }
 
+/// A server that is down costs a round trip, not a timeout.
+fn closed_port_fails_over_at_once(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&[]),
+        |cfg| {
+            cfg.per_attempt_timeout = Duration::from_secs_saturating(30);
+            if let Some(first) = cfg.resolv.nameservers.as_mut_slice().first_mut() {
+                *first = SimNet::node_addr(0, 5_353);
+            }
+        },
+        |q, out| {
+            let answer = record("app.test", 60, DnsRdata::A(APP_IP));
+            reply(q, DnsRcode::NoError, &[answer], &[], out);
+        },
+        async |c| {
+            ensure(only(&c.a("app.test").await, APP_IP), "lookup failed")?;
+            ensure(c.stats().udp_queries == 2, "wrong number of queries")?;
+            let limit = Instant::from_nanos(1_000_000_000);
+            ensure(c.io.ctx.now() < limit, "waited for a closed port")
+        },
+    )
+}
+
+/// Dropping a lookup closes its socket. The simulator runs out of sockets if not.
+fn dropped_lookups_close_their_sockets(prop: &mut PropRng) -> Outcome {
+    let use_vc = prop.next_u32().is_multiple_of(2);
+    let waits = [(); 100].map(|()| u64::from(prop.next_u32() % 3_000));
+    run(
+        prop,
+        resolv(&[]),
+        move |cfg| cfg.resolv.use_vc = use_vc,
+        |q, out| {
+            if !q.is("silent.test") {
+                let answer = record("app.test", 60, DnsRdata::A(APP_IP));
+                reply(q, DnsRcode::NoError, &[answer], &[], out);
+            }
+        },
+        async move |c| {
+            for us in waits {
+                let wait = c.io.ctx.sleep(Duration::from_micros_saturating(us));
+                let _ = race(c.a("silent.test"), wait).await;
+            }
+
+            ensure(only(&c.a("app.test").await, APP_IP), "sockets leaked")
+        },
+    )
+}
+
 type Scenario = fn(&mut PropRng) -> Outcome;
 
 pub(crate) fn run_all(runner: &mut PropRunner) -> bool {
-    let scenarios: [(&str, Scenario); 19] = [
+    let scenarios: [(&str, Scenario); 21] = [
         ("concurrent_lookups", concurrent_lookups),
         ("cname_nodata_is_cached", cname_nodata_is_cached),
         (
@@ -968,6 +1007,14 @@ pub(crate) fn run_all(runner: &mut PropRunner) -> bool {
         (
             "ip_literals_match_their_family",
             ip_literals_match_their_family,
+        ),
+        (
+            "closed_port_fails_over_at_once",
+            closed_port_fails_over_at_once,
+        ),
+        (
+            "dropped_lookups_close_their_sockets",
+            dropped_lookups_close_their_sockets,
         ),
     ];
 

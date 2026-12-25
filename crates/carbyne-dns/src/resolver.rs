@@ -6,9 +6,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::fmt;
-use core::future::poll_fn;
 use core::mem::MaybeUninit;
-use core::task::{Context, Poll, Waker};
 
 use carbyne_alloc::{AllocError, Arena, Pool};
 use carbyne_bytes::ByteBuf;
@@ -22,7 +20,7 @@ use carbyne_net::{
 };
 use carbyne_ops::{Backoff, BackoffConfig, Counter, JitterMode};
 use carbyne_rand::Rng;
-use carbyne_runtime::{ShardCtx, with_deadline};
+use carbyne_runtime::ShardCtx;
 use carbyne_sys::{ErrorKind, OsError};
 use carbyne_time::{Deadline, Duration, Instant};
 
@@ -126,10 +124,9 @@ impl DnsStats {
     }
 }
 
-/// Socket factory seam for the sockets a resolver opens on demand.
+/// Opens the sockets that lookups need.
 ///
-/// Production Linux/Darwin callers use `OsSocketFactory`; `carbyne-sim` callers pass
-/// [`PreopenedTcpPool`] populated via `sim.open_tcp_socket(node_id)`.
+/// OS callers use `OsSocketFactory`, and simulated ones use `SimEngine::socket_factory`.
 pub trait DnsSocketFactory {
     fn open_tcp(&self, version: IpVersion) -> Result<TcpConn, OsError>;
 
@@ -139,77 +136,7 @@ pub trait DnsSocketFactory {
     /// RFC 5452 §9.2 requires overlapping queries to use different ports, so that a forged reply
     /// has to guess the port as well as the ID. Connecting hides the port from scans by other hosts
     /// and reports a server that is down at once instead of after a timeout.
-    ///
-    /// Factories that return `ErrorKind::Unsupported`, as this default does, send lookups to the
-    /// shared `DnsIo` sockets, one at a time.
-    fn open_udp(&self, server: SocketAddr) -> Result<UdpSock, OsError> {
-        let _ = server;
-        Err(OsError::unsupported())
-    }
-}
-
-/// Deterministic pre-opened `TcpConn` pool for `carbyne-sim` TCP DNS fallback.
-#[derive(Debug)]
-pub struct PreopenedTcpPool<const N: usize = 8> {
-    v4_sockets: RefCell<InlineVec<TcpConn, N>>,
-    v6_sockets: RefCell<InlineVec<TcpConn, N>>,
-}
-
-impl<const N: usize> Default for PreopenedTcpPool<N> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<const N: usize> PreopenedTcpPool<N> {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            v4_sockets: RefCell::new(InlineVec::new()),
-            v6_sockets: RefCell::new(InlineVec::new()),
-        }
-    }
-
-    pub fn push(&self, conn: TcpConn) -> Result<(), TcpConn> {
-        self.v4_sockets
-            .borrow_mut()
-            .try_push(conn)
-            .map(|_| ())
-            .map_err(|e| e.0)
-    }
-
-    pub fn push_v6(&self, conn: TcpConn) -> Result<(), TcpConn> {
-        self.v6_sockets
-            .borrow_mut()
-            .try_push(conn)
-            .map(|_| ())
-            .map_err(|e| e.0)
-    }
-
-    #[must_use]
-    pub fn remaining(&self) -> usize {
-        self.v4_sockets
-            .borrow()
-            .len()
-            .saturating_add(self.v6_sockets.borrow().len())
-    }
-}
-
-impl<const N: usize> DnsSocketFactory for PreopenedTcpPool<N> {
-    fn open_tcp(&self, version: IpVersion) -> Result<TcpConn, OsError> {
-        match version {
-            IpVersion::V6 => self
-                .v6_sockets
-                .borrow_mut()
-                .pop()
-                .ok_or_else(|| OsError::from_carbyne(ErrorKind::TooManyOpenFiles)),
-            IpVersion::V4 => self
-                .v4_sockets
-                .borrow_mut()
-                .pop()
-                .ok_or_else(|| OsError::from_carbyne(ErrorKind::TooManyOpenFiles)),
-        }
-    }
+    fn open_udp(&self, server: SocketAddr) -> Result<UdpSock, OsError>;
 }
 
 /// Explicit I/O capabilities passed to [`DnsResolver`] queries.
@@ -218,37 +145,15 @@ impl<const N: usize> DnsSocketFactory for PreopenedTcpPool<N> {
 /// guaranteeing zero hidden syscalls, zero ambient clocks, and 100% deterministic replay in `carbyne-sim`.
 pub struct DnsIo<'rt, 'c, F: DnsSocketFactory + ?Sized> {
     pub ctx: ShardCtx<'rt>,
-    /// Shared socket, used only when `tcp_factory` cannot open UDP sockets.
-    pub udp: &'c UdpSock,
-    /// Shared socket for IPv6 nameservers, when `udp` is not dual-stack.
-    pub udp_v6: Option<&'c UdpSock>,
-    pub tcp_factory: &'c F,
+    pub sockets: &'c F,
     pub pool: &'rt IoPool<'rt>,
 }
 
 impl<'rt, 'c, F: DnsSocketFactory + ?Sized> DnsIo<'rt, 'c, F> {
     #[must_use]
     #[inline]
-    pub const fn new(
-        ctx: ShardCtx<'rt>,
-        udp: &'c UdpSock,
-        tcp_factory: &'c F,
-        pool: &'rt IoPool<'rt>,
-    ) -> Self {
-        Self {
-            ctx,
-            udp,
-            udp_v6: None,
-            tcp_factory,
-            pool,
-        }
-    }
-
-    #[must_use]
-    #[inline]
-    pub const fn with_udp_v6(mut self, udp_v6: &'c UdpSock) -> Self {
-        self.udp_v6 = Some(udp_v6);
-        self
+    pub const fn new(ctx: ShardCtx<'rt>, sockets: &'c F, pool: &'rt IoPool<'rt>) -> Self {
+        Self { ctx, sockets, pool }
     }
 }
 
@@ -371,93 +276,16 @@ impl QueryScratch {
     }
 }
 
-/// A socket opened for one exchange.
-///
-/// Dropping it closes an OS descriptor at once, so a cancelled lookup leaks nothing. Other handles
-/// can only be closed through their reactor, by [`Self::close`].
-struct ExchangeSock<S> {
-    sock: S,
+/// A socket opened for one exchange. Dropping it closes it, so a cancelled lookup leaks nothing.
+struct ExchangeSock<'rt, S> {
+    ctx: ShardCtx<'rt>,
     handle: RawIoHandle,
+    sock: S,
 }
 
-impl<S> ExchangeSock<S> {
-    async fn close(self, ctx: ShardCtx<'_>) {
-        if !matches!(self.handle, RawIoHandle::OsFd(_)) {
-            let _ = ctx.close_raw(self.handle, None).await;
-        }
-    }
-}
-
-impl<S> Drop for ExchangeSock<S> {
+impl<S> Drop for ExchangeSock<'_, S> {
     fn drop(&mut self) {
-        if let RawIoHandle::OsFd(fd) = self.handle {
-            let _ = carbyne_sys::os::fs::close(fd);
-        }
-    }
-}
-
-/// A lookup's place in line for a shared UDP socket.
-struct UdpTurn {
-    sock: RawIoHandle,
-    active: bool,
-    waker: Option<Waker>,
-}
-
-/// Holds a [`UdpTurn`] and gives it up on drop, so a cancelled lookup never blocks the others.
-struct UdpTurnGuard<'r, 'a> {
-    turns: &'r RefCell<&'a mut [Option<UdpTurn>]>,
-    idx: usize,
-}
-
-impl<'r, 'a> UdpTurnGuard<'r, 'a> {
-    /// Waits until no other lookup is using `sock`. Two lookups reading one socket would take each
-    /// other's replies.
-    async fn acquire(
-        turns: &'r RefCell<&'a mut [Option<UdpTurn>]>,
-        sock: RawIoHandle,
-    ) -> Result<Self, DnsError> {
-        let guard = {
-            let mut slots = turns.borrow_mut();
-            let free = slots.iter().position(Option::is_none);
-            let idx = free.ok_or(DnsError::PoolExhausted)?;
-            if let Some(slot) = slots.get_mut(idx) {
-                *slot = Some(UdpTurn {
-                    sock,
-                    active: false,
-                    waker: None,
-                });
-            }
-
-            Self { turns, idx }
-        };
-
-        poll_fn(|cx| guard.poll_active(sock, cx)).await;
-        Ok(guard)
-    }
-
-    fn poll_active(&self, sock: RawIoHandle, cx: &Context<'_>) -> Poll<()> {
-        let mut slots = self.turns.borrow_mut();
-        let busy = slots.iter().flatten().any(|t| t.active && t.sock == sock);
-        if let Some(Some(turn)) = slots.get_mut(self.idx) {
-            turn.active = !busy;
-            turn.waker = busy.then(|| cx.waker().clone());
-        }
-
-        if busy { Poll::Pending } else { Poll::Ready(()) }
-    }
-}
-
-impl Drop for UdpTurnGuard<'_, '_> {
-    fn drop(&mut self) {
-        let mut slots = self.turns.borrow_mut();
-        let freed = slots.get_mut(self.idx).and_then(Option::take);
-        if freed.is_some_and(|t| t.active) {
-            for turn in slots.iter_mut().flatten() {
-                if let Some(waker) = turn.waker.take() {
-                    waker.wake();
-                }
-            }
-        }
+        self.ctx.close_detached(self.handle);
     }
 }
 
@@ -503,8 +331,6 @@ pub struct DnsResolver<'a> {
     cache: RefCell<DnsCache<'a>>,
     tcp_scratch: RefCell<Option<&'a mut [u8]>>,
     query_pool: &'a Pool<'a, QueryScratch>,
-    /// One slot per query, since only a query waits for a shared socket.
-    udp_turns: RefCell<&'a mut [Option<UdpTurn>]>,
     stats: RefCell<DnsStats>,
     ns_cursor: Cell<usize>,
 }
@@ -605,7 +431,6 @@ impl<'a> DnsResolver<'a> {
         let tcp_scratch = arena.alloc_zeroed::<u8>(tcp_cap)?;
         let qpool_val = arena.carve_pool::<QueryScratch>(max_q)?;
         let query_pool: &'a Pool<'a, QueryScratch> = arena.alloc_val(qpool_val)?;
-        let udp_turns = arena.alloc_with(max_q as usize, |_| None)?;
 
         Ok(Self {
             cfg,
@@ -613,7 +438,6 @@ impl<'a> DnsResolver<'a> {
             cache: RefCell::new(cache),
             tcp_scratch: RefCell::new(Some(tcp_scratch)),
             query_pool,
-            udp_turns: RefCell::new(udp_turns),
             stats: RefCell::new(DnsStats::default()),
             ns_cursor: Cell::new(0),
         })
@@ -1241,65 +1065,12 @@ impl<'a> DnsResolver<'a> {
         edns_udp_size: Option<u16>,
     ) -> Result<ExchangeOutcome, DnsError> {
         self.stats.borrow_mut().udp_queries.inc();
-        match io.tcp_factory.open_udp(ns_addr) {
-            Ok(sock) => {
-                let own = ExchangeSock {
-                    handle: sock.raw_handle(),
-                    sock,
-                };
-                let res = self
-                    .exchange_udp_on(
-                        scratch,
-                        io,
-                        &own.sock,
-                        true,
-                        ns_addr,
-                        txid,
-                        qtype,
-                        edns_udp_size,
-                    )
-                    .await;
-                own.close(io.ctx).await;
-                res
-            }
-            Err(e) if e.kind() == ErrorKind::Unsupported => {
-                let shared = if ns_addr.is_ipv6() {
-                    io.udp_v6.unwrap_or(io.udp)
-                } else {
-                    io.udp
-                };
-                let turn = UdpTurnGuard::acquire(&self.udp_turns, shared.raw_handle());
-                let _turn = with_deadline(io.ctx, scratch.lookup_deadline, turn)
-                    .await
-                    .map_err(transport_error)??;
-                self.exchange_udp_on(
-                    scratch,
-                    io,
-                    shared,
-                    false,
-                    ns_addr,
-                    txid,
-                    qtype,
-                    edns_udp_size,
-                )
-                .await
-            }
-            Err(e) => Err(DnsError::Io(e)),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn exchange_udp_on<F: DnsSocketFactory + ?Sized>(
-        &self,
-        scratch: &mut QueryScratch,
-        io: &DnsIo<'_, '_, F>,
-        sock: &UdpSock,
-        is_connected: bool,
-        ns_addr: SocketAddr,
-        txid: u16,
-        qtype: DnsRecordType,
-        edns_udp_size: Option<u16>,
-    ) -> Result<ExchangeOutcome, DnsError> {
+        let sock = io.sockets.open_udp(ns_addr).map_err(DnsError::Io)?;
+        let own = ExchangeSock {
+            ctx: io.ctx,
+            handle: sock.raw_handle(),
+            sock,
+        };
         let Some(mut tx_buf) = io.pool.acquire_one() else {
             return Err(DnsError::PoolExhausted);
         };
@@ -1313,16 +1084,15 @@ impl<'a> DnsResolver<'a> {
         )?;
 
         let deadline = self.attempt_deadline(scratch, io.ctx);
-        let (sres, tx_ret) = if is_connected {
-            io.ctx.send_connected(sock, tx_buf, Some(deadline)).await
-        } else {
-            io.ctx.send_to(sock, ns_addr, tx_buf, Some(deadline)).await
-        };
+        let (sres, tx_ret) = io
+            .ctx
+            .send_connected(&own.sock, tx_buf, Some(deadline))
+            .await;
         drop(tx_ret);
         let _ = sres.map_err(transport_error)?;
 
         self.recv_udp_response(
-            scratch, io.ctx, sock, io.pool, ns_addr, txid, qtype, deadline,
+            scratch, io.ctx, &own.sock, io.pool, ns_addr, txid, qtype, deadline,
         )
         .await
     }
@@ -1351,7 +1121,8 @@ impl<'a> DnsResolver<'a> {
 
             let (n, peer) = rres.map_err(transport_error)?;
 
-            // RFC 5452: reject off-path responses from unexpected IP or port.
+            // RFC 5452: reject off-path responses from unexpected IP or port. Some may have arrived
+            // while the socket was being connected.
             if peer.port() != ns_addr.port()
                 || peer.ip().to_canonical() != ns_addr.ip().to_canonical()
             {
@@ -1391,30 +1162,28 @@ impl<'a> DnsResolver<'a> {
         edns_udp_size: Option<u16>,
     ) -> Result<ParsedAnswer, DnsError> {
         let sock = io
-            .tcp_factory
+            .sockets
             .open_tcp(ns_addr.version())
             .map_err(DnsError::Io)?;
         let conn = ExchangeSock {
+            ctx: io.ctx,
             handle: sock.raw_handle(),
             sock,
         };
         let deadline = self.attempt_deadline(scratch, io.ctx);
 
-        let res = self
-            .exchange_tcp_on_conn(
-                scratch,
-                io.ctx,
-                &conn.sock,
-                io.pool,
-                ns_addr,
-                txid,
-                qtype,
-                edns_udp_size,
-                deadline,
-            )
-            .await;
-        conn.close(io.ctx).await;
-        res
+        self.exchange_tcp_on_conn(
+            scratch,
+            io.ctx,
+            &conn.sock,
+            io.pool,
+            ns_addr,
+            txid,
+            qtype,
+            edns_udp_size,
+            deadline,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]

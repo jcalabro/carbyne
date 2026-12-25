@@ -1,4 +1,4 @@
-use core::cell::Cell;
+use core::cell::{Cell, Ref, RefCell, RefMut};
 use core::fmt;
 use core::future::Future;
 use core::mem;
@@ -26,7 +26,7 @@ use super::fault::{
     fnv_mix_bytes, fnv_mix_u64,
 };
 use super::ipc::SimIpc;
-use super::net::{NetStepOutput, NetWireEvent, SimNet, SimNetConfig};
+use super::net::{NetStepOutput, NetWireEvent, SimNet, SimNetConfig, SimSocketFactory};
 use super::smp::{SimCrashListener, SimSmp};
 use super::storage::{SimStorage, SimStorageConfig};
 use super::wheel::{EventToken, EventWheel};
@@ -350,7 +350,8 @@ pub struct SimEngine<'a> {
     reboot_arena: Arena<'a>,
     smp_listener: Option<&'a dyn SimCrashListener>,
     storage: SimStorage<'a>,
-    net: SimNet<'a>,
+    /// Shared with [`SimSocketFactory`].
+    net: &'a RefCell<SimNet<'a>>,
     ipc: SimIpc<'a>,
     fault_bridge: &'a FaultBridge<'a>,
     timer_rng: Rng,
@@ -397,6 +398,7 @@ impl<'a> SimEngine<'a> {
         let storage = SimStorage::new_in(arena, cfg.storage)?;
         arena.section("sim.net");
         let net = SimNet::new_in(arena, cfg.net)?;
+        let net: &'a _ = arena.alloc_val(RefCell::new(net))?;
         arena.section("sim.ipc");
         let ipc = SimIpc::new_in(arena)?;
 
@@ -561,14 +563,20 @@ impl<'a> SimEngine<'a> {
     }
 
     #[inline]
-    pub const fn net_mut(&mut self) -> &mut SimNet<'a> {
-        &mut self.net
+    pub fn net_mut(&mut self) -> RefMut<'_, SimNet<'a>> {
+        self.net.borrow_mut()
     }
 
     #[must_use]
     #[inline]
-    pub const fn net(&self) -> &SimNet<'a> {
-        &self.net
+    pub fn net(&self) -> Ref<'_, SimNet<'a>> {
+        self.net.borrow()
+    }
+
+    /// Lets tasks on `node_id` open sockets.
+    #[must_use]
+    pub const fn socket_factory(&self, node_id: u16) -> SimSocketFactory<'a> {
+        SimSocketFactory::new(self.net, node_id)
     }
 
     #[inline]
@@ -655,7 +663,7 @@ impl<'a> SimEngine<'a> {
             return Err(OsError::from_sim(ErrorKind::NotFound));
         }
 
-        self.net.bind_tcp_listener(node_id, port)
+        self.net.borrow_mut().bind_tcp_listener(node_id, port)
     }
 
     pub fn bind_tcp_listener_v6(
@@ -667,7 +675,7 @@ impl<'a> SimEngine<'a> {
             return Err(OsError::from_sim(ErrorKind::NotFound));
         }
 
-        self.net.bind_tcp_listener_v6(node_id, port)
+        self.net.borrow_mut().bind_tcp_listener_v6(node_id, port)
     }
 
     pub fn bind_tcp_listener_typed(
@@ -680,7 +688,9 @@ impl<'a> SimEngine<'a> {
             return Err(OsError::from_sim(ErrorKind::NotFound));
         }
 
-        self.net.bind_tcp_listener_typed(node_id, port, version)
+        self.net
+            .borrow_mut()
+            .bind_tcp_listener_typed(node_id, port, version)
     }
 
     pub fn open_tcp_socket(&mut self, node_id: u16) -> Result<TcpConn, OsError> {
@@ -688,7 +698,7 @@ impl<'a> SimEngine<'a> {
             return Err(OsError::from_sim(ErrorKind::NotFound));
         }
 
-        self.net.open_tcp_socket(node_id)
+        self.net.borrow_mut().open_tcp_socket(node_id)
     }
 
     pub fn open_tcp_socket_typed(
@@ -700,7 +710,9 @@ impl<'a> SimEngine<'a> {
             return Err(OsError::from_sim(ErrorKind::NotFound));
         }
 
-        self.net.open_tcp_socket_typed(node_id, version)
+        self.net
+            .borrow_mut()
+            .open_tcp_socket_typed(node_id, version)
     }
 
     pub fn bind_udp_socket(
@@ -712,7 +724,7 @@ impl<'a> SimEngine<'a> {
             return Err(OsError::from_sim(ErrorKind::NotFound));
         }
 
-        self.net.bind_udp_socket(node_id, port)
+        self.net.borrow_mut().bind_udp_socket(node_id, port)
     }
 
     pub fn bind_udp_socket_v6(
@@ -724,7 +736,7 @@ impl<'a> SimEngine<'a> {
             return Err(OsError::from_sim(ErrorKind::NotFound));
         }
 
-        self.net.bind_udp_socket_v6(node_id, port)
+        self.net.borrow_mut().bind_udp_socket_v6(node_id, port)
     }
 
     pub fn bind_udp_socket_typed(
@@ -737,7 +749,9 @@ impl<'a> SimEngine<'a> {
             return Err(OsError::from_sim(ErrorKind::NotFound));
         }
 
-        self.net.bind_udp_socket_typed(node_id, port, version)
+        self.net
+            .borrow_mut()
+            .bind_udp_socket_typed(node_id, port, version)
     }
 
     /// Returns `(ShardCtx<'a>, &'a IoPool<'a>)` for an online `(node_id, shard_id)`.
@@ -888,7 +902,9 @@ impl<'a> SimEngine<'a> {
         let rst_cnt = self.fault_bridge.with(|fc| {
             self.storage
                 .crash_node(node_id, Instant::from_nanos(now), fc);
-            self.net.crash_node(node_id, now, fc, &mut rst_wire)
+            self.net
+                .borrow_mut()
+                .crash_node(node_id, now, fc, &mut rst_wire)
         });
 
         for &(at, w_ev) in rst_wire.iter().take(rst_cnt) {
@@ -1015,13 +1031,15 @@ impl<'a> SimEngine<'a> {
 
     /// Configures extra directional wire latency on `(src_node -> dst_node)`.
     pub fn set_link_latency(&mut self, src_node: u16, dst_node: u16, extra_latency: Duration) {
-        self.net.set_link_latency(src_node, dst_node, extra_latency);
+        self.net
+            .borrow_mut()
+            .set_link_latency(src_node, dst_node, extra_latency);
     }
 
     /// Repairs all network partitions, switches to `SwarmProfile::healing()`, and flushes all buffered TCP streams.
     pub fn heal_network(&mut self) {
         let now = self.wheel.now_ns();
-        self.net.heal_all_links();
+        self.net.borrow_mut().heal_all_links();
         self.set_swarm_profile(SwarmProfile::healing());
 
         let mut flushed = [(
@@ -1033,9 +1051,11 @@ impl<'a> SimEngine<'a> {
         ); 64];
 
         loop {
-            let n = self
-                .fault_bridge
-                .with(|fc| self.net.flush_healed_streams(now, fc, &mut flushed));
+            let n = self.fault_bridge.with(|fc| {
+                self.net
+                    .borrow_mut()
+                    .flush_healed_streams(now, fc, &mut flushed)
+            });
             if n == 0 {
                 break;
             }
@@ -1371,7 +1391,7 @@ impl<'a> SimEngine<'a> {
             SimEvent::NetWire(w_ev) => {
                 let step = self
                     .fault_bridge
-                    .with(|fc| self.net.on_wire_event(at_ns, w_ev, fc));
+                    .with(|fc| self.net.borrow_mut().on_wire_event(at_ns, w_ev, fc));
                 self.apply_net_step_output(at_ns, &step);
             }
             SimEvent::SmpDeliver {
@@ -1410,14 +1430,6 @@ impl<'a> SimEngine<'a> {
 
         self.fault_bridge.cur_ns.set(at_ns);
         self.fault_bridge.cur_node.set(node_id);
-
-        let mut orphans = [OrphanedOpen {
-            opcode: carbyne_io::OpCode::Nop,
-            allocate_direct_slot: false,
-            raw_val: 0,
-        }; 32];
-
-        let mut orphan_len = 0usize;
 
         // A busy spell: the shard queues every admission it reaps and lets none in until the
         // spell ends, as a shard does while it has more work in progress than a tick handles.
@@ -1467,22 +1479,6 @@ impl<'a> SimEngine<'a> {
             }
 
             let _ = exec.poll_ready_tasks(self.cfg.poll_budget_per_tick);
-
-            while orphan_len < orphans.len() {
-                let Some(orp) = exec.pop_orphaned_open() else {
-                    break;
-                };
-
-                if let Some(dst) = orphans.get_mut(orphan_len) {
-                    *dst = orp;
-                    orphan_len += 1;
-                }
-            }
-        }
-
-        // Close any orphaned descriptors (`OpenAt2` / `Accept`) completed on `Zombie` slots (`H2`).
-        for &orp in orphans.iter().take(orphan_len) {
-            self.close_orphaned_virtual_handle(at_ns, node_id, orp);
         }
 
         // Drain ALL queued `ASYNC_CANCEL` requests and ALL staged I/O submissions (`Low` leftover fix).
@@ -1513,6 +1509,16 @@ impl<'a> SimEngine<'a> {
             for ck in cancels.iter().take(cancel_len).flatten() {
                 let _ = self.process_async_cancel(at_ns, node_id, shard_id, s_idx, *ck);
             }
+        }
+
+        // Close handles left without an owner: `OpenAt2` / `Accept` results on `Zombie` slots (`H2`)
+        // and `close_detached`. Cancels go first, since they look for waiters on open sockets.
+        while let Some(orphan) = self
+            .shards
+            .get_mut(s_idx)
+            .and_then(|sl| sl.exec.as_mut()?.pop_orphaned_open())
+        {
+            self.close_orphaned_virtual_handle(at_ns, node_id, orphan);
         }
 
         let mut staged = [StagedCapture {
@@ -1581,7 +1587,7 @@ impl<'a> SimEngine<'a> {
         let raw = RawIoHandle::unpack_virtual_u32(orp.raw_val);
         if SimNet::is_net_handle(raw) {
             let step = self.fault_bridge.with(|fc| {
-                self.net.submit_op(
+                self.net.borrow_mut().submit_op(
                     node_id,
                     0,
                     at_ns,
@@ -1738,7 +1744,10 @@ impl<'a> SimEngine<'a> {
         s_idx: usize,
         target_key: SlotKey,
     ) -> Result<u32, OsError> {
-        if self.net.cancel_waiter(node_id, shard_id, target_key)
+        if self
+            .net
+            .borrow_mut()
+            .cancel_waiter(node_id, shard_id, target_key)
             || self.ipc.cancel_waiter(node_id, shard_id, target_key)
         {
             self.schedule_cqe(
@@ -1912,7 +1921,7 @@ impl<'a> SimEngine<'a> {
                     return;
                 };
 
-                let net_ref = &mut self.net;
+                let mut net_ref = self.net.borrow_mut();
                 let bridge = self.fault_bridge;
                 exec.with_inflight_table(|table| {
                     table.with_driver_dma(op_key, |_, mut dma_view| {
@@ -2090,7 +2099,7 @@ impl<'a> SimEngine<'a> {
                     continue;
                 };
 
-                let net_ref = &mut self.net;
+                let mut net_ref = self.net.borrow_mut();
                 let bridge = self.fault_bridge;
                 exec.with_inflight_table(|table| {
                     table.with_driver_dma(fill.op_key, |_, mut dma_view| {

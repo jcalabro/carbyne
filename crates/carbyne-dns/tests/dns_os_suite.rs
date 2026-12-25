@@ -100,9 +100,6 @@ mod os_reactor_tests {
         };
 
         check(tcp_addr.port() == srv_addr.port(), 63);
-        let Ok((cli_udp, _)) = bind_udp_socket(loop_any, false) else {
-            carbyne_sys::exit(64);
-        };
 
         let mut zone = StaticDnsZone::<8>::new();
         zone.add_a(
@@ -142,7 +139,7 @@ mod os_reactor_tests {
         });
 
         let _ = ctx.spawn(async move {
-            let io = DnsIo::new(ctx, &cli_udp, &carbyne_dns::OsSocketFactory, pool);
+            let io = DnsIo::new(ctx, &carbyne_dns::OsSocketFactory, pool);
             let mut out: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
             let res = resolver
                 .resolve_a(&io, &mut rng, "e2e.carbyne.local", &mut out)
@@ -156,7 +153,6 @@ mod os_reactor_tests {
             }
 
             done.set(true);
-            let _ = ctx.close_raw(cli_udp.into_raw(), None).await;
         });
 
         for _ in 0..500 {
@@ -217,8 +213,6 @@ mod os_reactor_tests {
 
         let loop_any = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
         let (srv_udp, srv_addr) = bind_udp_socket(loop_any, false).unwrap();
-        let (cli_udp, _) = bind_udp_socket(loop_any, false).unwrap();
-        let cli_udp: &_ = arena.alloc_val(cli_udp).unwrap();
         // Never answers over UDP or TCP.
         let (_mute_udp, mute_addr) = bind_udp_socket(loop_any, false).unwrap();
         let (_mute_tcp, _) = bind_tcp_listener(mute_addr, 128, false).unwrap();
@@ -268,7 +262,7 @@ mod os_reactor_tests {
         for (host, last) in HOSTS.into_iter().zip(1u8..) {
             let mut rng = rng.clone();
             ctx.spawn(async move {
-                let io = DnsIo::new(ctx, cli_udp, &carbyne_dns::OsSocketFactory, pool);
+                let io = DnsIo::new(ctx, &carbyne_dns::OsSocketFactory, pool);
                 let mut out: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
                 let _ = resolver.resolve_a(&io, &mut rng, host, &mut out).await;
                 check(
@@ -303,7 +297,7 @@ mod os_reactor_tests {
         let mut refused_rng = rng.clone();
         finished.set(0);
         ctx.spawn(async move {
-            let io = DnsIo::new(ctx, cli_udp, &carbyne_dns::OsSocketFactory, pool);
+            let io = DnsIo::new(ctx, &carbyne_dns::OsSocketFactory, pool);
             let mut out: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
             let res = resolver
                 .resolve_a(&io, &mut refused_rng, "a.test", &mut out)
@@ -335,7 +329,7 @@ mod os_reactor_tests {
             let before = lowest_free_fd();
             finished.set(0);
             ctx.spawn(async move {
-                let io = DnsIo::new(ctx, cli_udp, &carbyne_dns::OsSocketFactory, pool);
+                let io = DnsIo::new(ctx, &carbyne_dns::OsSocketFactory, pool);
                 for _ in 0..32 {
                     let mut out: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
                     let mut lookup = pin!(resolver.resolve_a(&io, &mut rng, "a.test", &mut out));
@@ -426,10 +420,6 @@ mod os_reactor_tests {
         let rcfg_u = OsReactorConfig::new(shard_cfg, TimerPrecision::Precise);
         let mut reactor = OsReactor::new_in(&mut arena, OsClock::from_args(*args), rcfg_u).unwrap();
 
-        let loop_any = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-        let (cli_udp, _) = bind_udp_socket(loop_any, false).unwrap();
-        let cli_udp_ref: &_ = arena.alloc_val(cli_udp).unwrap();
-
         let mut rcfg = ResolverConfig::system();
         rcfg.per_attempt_timeout = Duration::from_secs_saturating(3);
         let mut rng = Rng::from_seed(Seed::from_u64(0xD15_5758));
@@ -442,7 +432,7 @@ mod os_reactor_tests {
         let ok_sys: &_ = arena.alloc_val(Cell::new(false)).unwrap();
         let ctx = reactor.ctx();
         let _ = ctx.spawn(async move {
-            let io = DnsIo::new(ctx, cli_udp_ref, &carbyne_dns::OsSocketFactory, pool);
+            let io = DnsIo::new(ctx, &carbyne_dns::OsSocketFactory, pool);
             let mut out1: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
             let r1 = resolver
                 .resolve_a(&io, &mut rng, "localhost", &mut out1)
@@ -488,7 +478,7 @@ mod os_reactor_tests {
         let cancelled_count: &_ = arena.alloc_val(Cell::new(0u32)).unwrap();
         let mut cancel_rng = Rng::from_seed(Seed::from_u64(0xCA1C_E100));
         let _ = ctx.spawn(async move {
-            let io = DnsIo::new(ctx, cli_udp_ref, &carbyne_dns::OsSocketFactory, pool);
+            let io = DnsIo::new(ctx, &carbyne_dns::OsSocketFactory, pool);
             for _ in 0..1_000u32 {
                 let mut out: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
                 let fut = resolver.resolve_a(

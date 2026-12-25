@@ -29,7 +29,7 @@ mod linux_only {
     use carbyne_time::{Duration, OsClock};
 
     use super::common::{
-        HarnessEnv, ReportTable, SCENARIO_COUNT, ScenarioRecord, assert_parity,
+        CLOSED_UDP_PORT, HarnessEnv, ReportTable, SCENARIO_COUNT, ScenarioRecord, assert_parity,
         execute_68_scenarios, fail, map_mem, run_sim_conformance,
     };
 
@@ -259,6 +259,13 @@ mod linux_only {
             fail(128, b"bind_udp_socket B failed");
         };
 
+        let (Ok(udp_conn), Ok(udp_refused)) = (
+            carbyne_io::connect_udp_socket(udp_b_addr),
+            carbyne_io::connect_udp_socket(CLOSED_UDP_PORT),
+        ) else {
+            fail(128, b"connect_udp_socket failed");
+        };
+
         let ctx = reactor.ctx();
         let bad_file = FileCap::new_buffered(RawIoHandle::OsFd(carbyne_sys::Fd::from_raw_fd(9999)));
 
@@ -280,6 +287,8 @@ mod linux_only {
             udp_a_addr,
             udp_b,
             udp_b_addr,
+            udp_conn,
+            udp_refused,
             bad_file,
         };
 
@@ -546,7 +555,7 @@ mod linux_only {
         match run_uring_conformance(args, KernelCapMask::TIER1_OPTIMAL, None, 1) {
             Ok(t1) => assert_parity(&golden_sim, &t1, b"LinuxUring(Tier1/Auto)"),
             Err(RuntimeError::UnsupportedKernel) if allow_enosys => {
-                let _ = write_stdout_all(b"rt_conformance_os_suite ok (76/76 scenarios)\n");
+                let _ = write_stdout_all(b"rt_conformance_os_suite ok (79/79 scenarios)\n");
                 return 0;
             }
             Err(_) => fail(
@@ -579,7 +588,7 @@ mod linux_only {
 
         verify_live_debug_root_wait_table(args);
 
-        if write_stdout_all(b"rt_conformance_os_suite ok (76/76 scenarios)\n").is_err() {
+        if write_stdout_all(b"rt_conformance_os_suite ok (79/79 scenarios)\n").is_err() {
             return 1;
         }
 
@@ -609,7 +618,7 @@ mod darwin_only {
     use carbyne_time::{Duration, OsClock};
 
     use super::common::{
-        HarnessEnv, ReportTable, SCENARIO_COUNT, ScenarioRecord, assert_parity,
+        CLOSED_UDP_PORT, HarnessEnv, ReportTable, SCENARIO_COUNT, ScenarioRecord, assert_parity,
         execute_68_scenarios, fail, map_mem, run_sim_conformance,
     };
 
@@ -834,6 +843,13 @@ mod darwin_only {
             fail(128, b"bind_udp_socket B failed");
         };
 
+        let (Ok(udp_conn), Ok(udp_refused)) = (
+            carbyne_io::connect_udp_socket(udp_b_addr),
+            carbyne_io::connect_udp_socket(CLOSED_UDP_PORT),
+        ) else {
+            fail(128, b"connect_udp_socket failed");
+        };
+
         let ctx = reactor.ctx();
         let bad_file = FileCap::new_buffered(RawIoHandle::OsFd(carbyne_sys::Fd::from_raw_fd(9999)));
 
@@ -855,6 +871,8 @@ mod darwin_only {
             udp_a_addr,
             udp_b,
             udp_b_addr,
+            udp_conn,
+            udp_refused,
             bad_file,
         };
 
@@ -1039,7 +1057,7 @@ mod darwin_only {
         assert_parity(&golden_sim, &kq, b"KqueueReactor");
         verify_live_debug_root_wait_table(args);
 
-        if write_stdout_all(b"rt_conformance_os_suite ok (76/76 scenarios)\n").is_err() {
+        if write_stdout_all(b"rt_conformance_os_suite ok (79/79 scenarios)\n").is_err() {
             return 1;
         }
 

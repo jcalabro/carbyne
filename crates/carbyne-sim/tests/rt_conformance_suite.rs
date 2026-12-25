@@ -2,7 +2,7 @@
 #![no_main]
 #![allow(clippy::too_many_lines, clippy::future_not_send, clippy::similar_names)]
 
-//! Portable 76-Scenario Async Conformance Suite (`SimEngine` golden & hostile TCP split parity).
+//! Portable 79-Scenario Async Conformance Suite (`SimEngine` golden & hostile TCP split parity).
 
 #[path = "rt_conformance_common.rs"]
 #[allow(dead_code)]
@@ -39,7 +39,7 @@ fn main(args: ProcessArgs) -> i32 {
         common::assert_parity(&golden_sim, &split_sim, b"SimEngine(tcp_split+short_io)");
     }
 
-    if write_stdout_all(b"rt_conformance_suite ok (76/76 scenarios)\n").is_err() {
+    if write_stdout_all(b"rt_conformance_suite ok (79/79 scenarios)\n").is_err() {
         return 1;
     }
 

@@ -754,6 +754,21 @@ mod linux_only {
                     fail(73, b"IORING_OP_CLOSE on DirectSlot failed");
                 }
 
+                // `close_detached` frees each slot, or 32 opens would not fit in 8 slots.
+                for _ in 0..32 {
+                    let how = OpenHow::read_only();
+                    let (res, b) = ctx
+                        .open_file_direct_at(&wal_dir, b"seg1.log", how, None, buf, None)
+                        .await;
+                    buf = b;
+                    let Ok(file) = res else {
+                        fail(80, b"close_detached leaked a DirectSlot");
+                    };
+
+                    ctx.close_detached(file.into_raw());
+                    ctx.yield_now().await;
+                }
+
                 let _ = ctx.close_raw(wal_dir.into_raw(), None).await;
                 drop(buf);
 

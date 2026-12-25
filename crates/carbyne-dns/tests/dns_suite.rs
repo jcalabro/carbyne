@@ -14,7 +14,7 @@ use carbyne_bytes::ByteBuf;
 use carbyne_collections::InlineVec;
 use carbyne_dns::{ArenaDnsExt, CachedOutcome, MAX_CACHED_IPS, StaticDnsZone};
 #[cfg(not(miri))]
-use carbyne_dns::{DnsError, DnsIo, PreopenedTcpPool, ResolverConfig};
+use carbyne_dns::{DnsError, DnsIo, ResolverConfig};
 #[cfg(not(miri))]
 use carbyne_io::ShardId;
 use carbyne_net::{DnsMessage, DnsName, DnsRecordType, IpAddr, Ipv4Addr, encode_dns_query};
@@ -200,13 +200,13 @@ fn test_dns_cache_ttl_and_eviction(page_size: usize) {
 /// - Node 2: Off-path Spoofer sending forged packets to client UDP port (RFC 5452 defense!)
 /// - Node 3: Client running `DnsResolver` with `/etc/hosts`, search domains, cache, backoff & failover
 #[cfg(not(miri))]
-fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
+fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64) {
     let Ok(mut map) = map_sim_memory(8 * 1024 * 1024) else {
         carbyne_sys::exit(20);
     };
 
     let mut arena = map.arena();
-    let mut cfg = SimConfig::new(Seed::from_u64(seed_val), 4, 1);
+    let mut cfg = SimConfig::new(Seed::from_u64(seed_val), 3, 1);
     cfg.profile = SwarmProfile::healthy();
     cfg.profile.tcp_split_ppm = 900_000; // Extreme 1B TCP splits on TC=1 fallback!
     cfg.profile.net_short_write_ppm = 750_000;
@@ -241,20 +241,7 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
         carbyne_sys::exit(25);
     };
 
-    let Ok((spoofer_udp, _)) = sim.bind_udp_socket(2, 53) else {
-        carbyne_sys::exit(26);
-    };
-
-    let Ok((cli_udp, cli_udp_addr)) = sim.bind_udp_socket(3, 0) else {
-        carbyne_sys::exit(27);
-    };
-
-    let tcp_pool: &PreopenedTcpPool<32> = arena.alloc_val(PreopenedTcpPool::new()).unwrap();
-    for _ in 0..32 {
-        if let Ok(sock) = sim.open_tcp_socket(3) {
-            let _ = tcp_pool.push(sock);
-        }
-    }
+    let sockets = sim.socket_factory(2);
 
     let mut zone0 = StaticDnsZone::<16>::new();
     let alias = DnsName::parse("alias.svc.internal").unwrap();
@@ -284,7 +271,6 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
     let result_digest: &_ = arena.alloc_val(Cell::new(0u64)).unwrap();
     let stats_hits: &_ = arena.alloc_val(Cell::new(0u64)).unwrap();
     let stats_tcp: &_ = arena.alloc_val(Cell::new(0u64)).unwrap();
-    let stats_spoof: &_ = arena.alloc_val(Cell::new(0u64)).unwrap();
 
     // Node 0 UDP + TCP servers.
     if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::new(0)) {
@@ -344,37 +330,7 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
         });
     }
 
-    // Node 2 Off-path Spoofer: sends forged DNS replies to client UDP port!
-    if let Some((ctx2, pool2)) = sim.shard_handles(2, ShardId::new(0)) {
-        let _ = sim.spawn_on(2, ShardId::new(0), async move {
-            let fake_zone = StaticDnsZone::<4>::new();
-            let _ = fake_zone;
-            for burst in 0..6u8 {
-                if done_flag.get() {
-                    break;
-                }
-
-                if let Some(mut buf) = pool2.acquire_one() {
-                    buf.clear();
-                    // Malicious bogus response packet from Node 2 IP.
-                    let fake_pkt: [u8; 28] = [
-                        burst, 0x99, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                        0x03, b'a', b'p', b'p', 0x00, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0,
-                    ];
-
-                    let _ = buf.put_slice(&fake_pkt);
-                    let (_r, buf2) = ctx2.send_to(&spoofer_udp, cli_udp_addr, buf, None).await;
-                    drop(buf2);
-                }
-
-                let _ = ctx2.sleep(Duration::from_millis_saturating(2)).await;
-            }
-
-            let _ = ctx2.close_raw(spoofer_udp.into_raw(), None).await;
-        });
-    }
-
-    // Build resolver in arena for Node 3 client.
+    // Build resolver in arena for Node 2 client.
     let mut resolv = ResolvConfig::new();
     let _ = resolv.nameservers.try_push(dns0_addr);
     let _ = resolv.nameservers.try_push(dns1_addr);
@@ -398,9 +354,9 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
         .unwrap();
     let resolver_slot: &_ = arena.alloc_val(resolver_val).unwrap();
 
-    if let Some((ctx3, pool3)) = sim.shard_handles(3, ShardId::new(0)) {
-        let _ = sim.spawn_on(3, ShardId::new(0), async move {
-            let io = DnsIo::new(ctx3, &cli_udp, tcp_pool, pool3);
+    if let Some((ctx2, pool2)) = sim.shard_handles(2, ShardId::new(0)) {
+        let _ = sim.spawn_on(2, ShardId::new(0), async move {
+            let io = DnsIo::new(ctx2, &sockets, pool2);
             let mut rng = cli_rng;
             let mut out: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
             let mut dg = 0xCBF2_9CE4_8422_2325u64;
@@ -475,7 +431,7 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
             check(r_nx2 == Err(DnsError::NxDomain), 36);
 
             // 7. Big record triggering TC=1 TCP fallback again after failover window.
-            let _ = ctx3.sleep(Duration::from_millis_saturating(30)).await;
+            let _ = ctx2.sleep(Duration::from_millis_saturating(30)).await;
             out.clear();
             let r_big = resolver_slot
                 .resolve_a(&io, &mut rng, "big.svc.internal.", &mut out)
@@ -491,29 +447,22 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64, u64) {
             let snap = resolver_slot.stats();
             stats_hits.set(snap.cache_hits + snap.cache_neg_hits);
             stats_tcp.set(snap.tcp_fallbacks);
-            stats_spoof.set(snap.spoofed_or_corrupt_dropped);
             result_digest.set(dg);
             done_flag.set(true);
-            let _ = ctx3.close_raw(cli_udp.into_raw(), None).await;
         });
     }
 
-    // Run initial phase, then blackhole Primary DNS (Node 0 <-> Node 3) to prove failover to Node 1!
+    // Run initial phase, then blackhole Primary DNS (Node 0 <-> Node 2) to prove failover to Node 1!
     let _ = sim.run_until(Instant::from_nanos(20_000_000), 20_000);
     sim.net_mut()
-        .set_symmetric_partition(0, 3, LinkState::Blackhole);
+        .set_symmetric_partition(0, 2, LinkState::Blackhole);
     let _ = sim.run_until(Instant::from_nanos(3_000_000_000), 400_000);
 
     check(done_flag.get(), 38);
     check(stats_hits.get() >= 2, 39);
     check(stats_tcp.get() >= 1, 40);
 
-    (
-        result_digest.get(),
-        stats_hits.get(),
-        stats_tcp.get(),
-        stats_spoof.get(),
-    )
+    (result_digest.get(), stats_hits.get(), stats_tcp.get())
 }
 
 #[cfg(not(miri))]
@@ -522,8 +471,6 @@ fn test_dns_sim_swarm_and_determinism() {
     let a = run_dns_sim_scenario(0xD15_2026_0001, false);
     let b = run_dns_sim_scenario(0xD15_2026_0001, false);
     check(a == b, 45);
-    // Verify off-path spoofer packets were dropped!
-    check(a.3 >= 1, 46);
 
     // Multi-seed chaotic Swarm DST (packet drops, duplicates, reordering, bit-flips, 1B TCP splits, blackhole failover!).
     for seed in 0..8u64 {

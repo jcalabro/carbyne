@@ -59,7 +59,9 @@ pub use fault::{
     Watermarks,
 };
 pub use ipc::{IPC_HANDLE_TAG, IpcCompletion, SimIpc};
-pub use net::{LinkPolicy, LinkState, NET_HANDLE_TAG, NetWireEvent, SimNet, SimNetConfig};
+pub use net::{
+    LinkPolicy, LinkState, NET_HANDLE_TAG, NetWireEvent, SimNet, SimNetConfig, SimSocketFactory,
+};
 #[cfg(feature = "workloads")]
 pub use net_swarm::{run_m6_net_seed, run_m6_tls_backpressure_seed};
 pub use shrink::{FaultShrinker, MAX_SHRUNK_FAULTS, ShrinkResult};

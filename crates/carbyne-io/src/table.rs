@@ -660,7 +660,8 @@ pub enum CompletionDisposition {
     ZombieReclaimed { key: SlotKey },
 }
 
-/// Descriptor opened by the kernel/simulator whose owning `IoFuture` was cancelled before harvest.
+/// Descriptor that the reactor must close: the kernel/simulator opened it for an `IoFuture` that was
+/// cancelled before harvest, or its owner gave it to `ShardCtx::close_detached`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OrphanedOpen {
     pub opcode: OpCode,
@@ -1702,6 +1703,11 @@ impl<'a, 'pool> InFlightTable<'a, 'pool> {
     #[must_use]
     pub const fn peek_orphaned_open(&self) -> Option<OrphanedOpen> {
         self.orphaned_opens.as_slices().0.first().copied()
+    }
+
+    /// Queues a descriptor for the backend reactor to close. Returns `false` if the queue is full.
+    pub fn push_orphaned_open(&mut self, orphan: OrphanedOpen) -> bool {
+        self.orphaned_opens.try_push(orphan).is_ok()
     }
 
     /// Pops any newly-opened descriptor (`OpenAt2` / `Accept`) whose owning `IoFuture` was cancelled
