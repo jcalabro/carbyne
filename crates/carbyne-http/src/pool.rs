@@ -16,8 +16,8 @@ use carbyne_collections::InlineVec;
 use carbyne_dns::{DnsIo, DnsResolver, DnsSocketFactory, MAX_CACHED_IPS};
 use carbyne_io::{IoPool, ShutdownHow, TcpConn};
 use carbyne_net::{IpAddr, SocketAddr};
-use carbyne_ops::ShardTelemetry;
 use carbyne_ops::semconv::{HTTP_CLIENT_POOL_CLOSED_CONNECTIONS, HTTP_CLIENT_POOL_LOOKUPS};
+use carbyne_ops::{ShardTelemetry, SpanRecord, TraceContext};
 use carbyne_rand::SecureRng;
 use carbyne_runtime::ShardCtx;
 use carbyne_sys::{ErrorKind, OsError};
@@ -28,11 +28,13 @@ use carbyne_tls::{
 };
 
 use crate::client::{
-    CapturedRespHeaders, ClientError, ClientRequest, ClientResponse, TransportRef,
-    h1_request_transport_inner, h2_request_transport_inner, https2_request_batch_inner,
+    CapturedRespHeaders, ClientError, ClientRequest, ClientResponse, MAX_H2_BATCH_STREAMS,
+    TransportRef, h1_request_transport_inner, h2_request_transport_inner,
+    https2_request_batch_inner,
 };
 use crate::h2::{H2Connection, H2Role};
 use crate::observe::{Attempts, OpenConnection};
+use crate::trace::place;
 use crate::types::{HttpLimits, Method, StatusCode, Version};
 
 /// Configuration for [`ConnPool`].
@@ -375,25 +377,24 @@ impl<'a> ConnPool<'a> {
     }
 
     /// Reports requests as `http.client.request.duration`, and the pool's connections and TLS
-    /// handshakes as further metrics of [`carbyne_ops::semconv`]. Call it before the first
-    /// request; a second call does nothing.
+    /// handshakes as further metrics of [`carbyne_ops::semconv`]. If the shard traces, requests
+    /// and handshakes get spans. Call it before the first request; a second call does nothing.
     ///
-    /// A request that is sent again on a new connection counts as two.
+    /// A request that is sent again on a new connection counts as two. Both end when the whole
+    /// response is here.
     pub fn observe(&self, tel: ShardTelemetry<'a>) {
         let _ = self.tel.set(tel);
     }
 
     #[inline]
-    fn start<'t, 'rt>(
-        &self,
+    fn start<'t, 'rt, const N: usize>(
+        &'t self,
         ctx: ShardCtx<'rt>,
         origin: Origin<'_>,
         reqs: &'t [ClientRequest<'t>],
-    ) -> Attempts<'t, 'rt>
-    where
-        'a: 't,
-    {
-        Attempts::start(ctx, self.tel.get().copied(), origin, reqs)
+        resends: u32,
+    ) -> Attempts<'t, 'rt, N> {
+        Attempts::start(ctx, self.tel.get(), origin, reqs, resends)
     }
 
     fn count_lookup(&self, hit: bool) {
@@ -488,7 +489,8 @@ impl<'a> ConnPool<'a> {
 
             let mut try_reuse = true;
             loop {
-                let mut attempt = self.start(io.ctx, origin, slice::from_ref(req));
+                let resends = u32::from(!try_reuse);
+                let mut attempt = self.start::<1>(io.ctx, origin, slice::from_ref(req), resends);
                 let (mut slot, is_fresh) = if try_reuse
                     && let Some(s) = self.take_matching(origin.tls, origin.host, origin.port)
                 {
@@ -500,11 +502,12 @@ impl<'a> ConnPool<'a> {
                     }
 
                     let s = self
-                        .resolve_and_dial(io, rng, origin)
+                        .resolve_and_dial(io, rng, origin, attempt.span(0))
                         .await
                         .inspect_err(|&err| attempt.fail(err))?;
                     (s, true)
                 };
+                attempt.connected(slot.tcp.as_ref());
 
                 let saved_body_len = resp_body_out.len();
                 let tls_exec = self.tls_pools.zip(self.tls_session_cache).map(|(tp, sc)| {
@@ -521,6 +524,8 @@ impl<'a> ConnPool<'a> {
                     is_fresh,
                     origin,
                     req,
+                    attempt.span(0),
+                    self.tel.get(),
                     resp_body_out,
                 )
                 .await
@@ -604,7 +609,7 @@ impl<'a> ConnPool<'a> {
             let mut next_idx = 0usize;
             let mut batch_err: Option<ClientError> = None;
 
-            let mut attempts = self.start(io.ctx, origin, reqs);
+            let mut attempts = self.start::<MAX_H2_BATCH_STREAMS>(io.ctx, origin, reqs, 0);
 
             while next_idx < reqs.len() {
                 if slot_opt.is_none() {
@@ -616,7 +621,10 @@ impl<'a> ConnPool<'a> {
                         is_fresh = false;
                     } else {
                         self.count_lookup(false);
-                        match self.resolve_and_dial(io, rng, origin).await {
+                        let dialed = self
+                            .resolve_and_dial(io, rng, origin, attempts.span(0))
+                            .await;
+                        match dialed {
                             Ok(s) => {
                                 slot_opt = Some(s);
                                 is_fresh = true;
@@ -639,6 +647,7 @@ impl<'a> ConnPool<'a> {
                         break;
                     };
 
+                    attempts.connected(slot_ref.tcp.as_ref());
                     let Some(tcp_tmp) = slot_ref.tcp.take() else {
                         batch_err = Some(ClientError::UnexpectedEof);
                         break;
@@ -700,7 +709,7 @@ impl<'a> ConnPool<'a> {
                     attempts.keep_first();
                 } else {
                     let rest = reqs.get(next_idx..=next_idx).unwrap_or(&[]);
-                    attempts = self.start(io.ctx, origin, rest);
+                    attempts = self.start(io.ctx, origin, rest, 0);
                 }
 
                 let (Some(req), Some(body), Some(slot_ref)) = (
@@ -711,6 +720,7 @@ impl<'a> ConnPool<'a> {
                     batch_err = Some(ClientError::Capacity);
                     break;
                 };
+                attempts.connected(slot_ref.tcp.as_ref());
 
                 let tls_exec = self.tls_pools.zip(self.tls_session_cache).map(|(tp, sc)| {
                     let store: &dyn SessionTicketStore =
@@ -718,11 +728,21 @@ impl<'a> ConnPool<'a> {
                     (&tp.rx_scratch, store, io.clock.unix_now())
                 });
 
-                match execute_inner_on_slot(
-                    io.ctx, io.io_pool, tls_exec, slot_ref, is_fresh, origin, req, None, body,
+                let sent = execute_inner_on_slot(
+                    io.ctx,
+                    io.io_pool,
+                    tls_exec,
+                    slot_ref,
+                    is_fresh,
+                    origin,
+                    req,
+                    attempts.span(0),
+                    self.tel.get(),
+                    None,
+                    body,
                 )
-                .await
-                {
+                .await;
+                match sent {
                     Ok((version, status, _, keep_alive)) => {
                         attempts.finish(0, version, status);
                         is_fresh = false;
@@ -765,143 +785,150 @@ impl<'a> ConnPool<'a> {
         }
     }
 
-    async fn resolve_and_dial<F, C>(
+    fn resolve_and_dial<F, C>(
         &self,
         io: &PoolIo<'_, '_, '_, F, C>,
         rng: &mut SecureRng,
         origin: Origin<'_>,
-    ) -> Result<PooledSlot<'a>, ClientError>
+        cause: Option<&SpanRecord<'_>>,
+    ) -> impl Future<Output = Result<PooledSlot<'a>, ClientError>>
     where
         F: DnsSocketFactory + ?Sized,
         C: Clock + ?Sized,
     {
-        let unbracketed = strip_ipv6_brackets(origin.host);
-        let mut ips: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
-        if let Ok(lit) = IpAddr::parse_str(unbracketed) {
-            let _ = ips.try_push(lit);
-        } else {
-            let Some((resolver, dns_io)) = io.dns else {
-                return Err(ClientError::Io(OsError::invalid_input()));
-            };
+        async move {
+            let unbracketed = strip_ipv6_brackets(origin.host);
+            let mut ips: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
+            if let Ok(lit) = IpAddr::parse_str(unbracketed) {
+                let _ = ips.try_push(lit);
+            } else {
+                let Some((resolver, dns_io)) = io.dns else {
+                    return Err(ClientError::Io(OsError::invalid_input()));
+                };
 
-            let _ = resolver
-                .resolve_ips(dns_io, rng, unbracketed, &mut ips)
-                .await
-                .map_err(ClientError::Dns)?;
-        }
-
-        let mut last_err = ClientError::Io(OsError::from_carbyne(ErrorKind::HostUnreachable));
-        for &ip in ips.as_slice() {
-            match self.dial_ip(io, rng, origin, ip).await {
-                Ok(slot) => return Ok(slot),
-                Err(e) => last_err = e,
+                let _ = resolver
+                    .resolve_ips(dns_io, rng, unbracketed, &mut ips)
+                    .await
+                    .map_err(ClientError::Dns)?;
             }
-        }
 
-        Err(last_err)
+            let mut last_err = ClientError::Io(OsError::from_carbyne(ErrorKind::HostUnreachable));
+            for &ip in ips.as_slice() {
+                match self.dial_ip(io, rng, origin, cause, ip).await {
+                    Ok(slot) => return Ok(slot),
+                    Err(e) => last_err = e,
+                }
+            }
+
+            Err(last_err)
+        }
     }
 
-    async fn dial_ip<F, C>(
+    fn dial_ip<F, C>(
         &self,
         io: &PoolIo<'_, '_, '_, F, C>,
         rng: &mut SecureRng,
         origin: Origin<'_>,
+        cause: Option<&SpanRecord<'_>>,
         ip: IpAddr,
-    ) -> Result<PooledSlot<'a>, ClientError>
+    ) -> impl Future<Output = Result<PooledSlot<'a>, ClientError>>
     where
         F: DnsSocketFactory + ?Sized,
         C: Clock + ?Sized,
     {
-        let dst_addr = SocketAddr::new(ip, origin.port);
-        let tcp = io
-            .socket_factory
-            .open_tcp(dst_addr.version())
-            .map_err(ClientError::Io)?;
-        let dial_dl = Deadline::after(io.ctx.now(), self.cfg.dial_timeout);
+        async move {
+            let dst_addr = SocketAddr::new(ip, origin.port);
+            let tcp = io
+                .socket_factory
+                .open_tcp(dst_addr.version())
+                .map_err(ClientError::Io)?;
+            let dial_dl = Deadline::after(io.ctx.now(), self.cfg.dial_timeout);
 
-        if let Err(err) = io.ctx.connect(&tcp, dst_addr, dial_dl).await {
-            let _ = io.ctx.close_raw(tcp.into_raw(), None).await;
-            return Err(ClientError::Io(err));
-        }
-
-        if origin.tls {
-            let (Some(tls_pools), Some(tls_session_cache)) =
-                (self.tls_pools, self.tls_session_cache)
-            else {
+            if let Err(err) = io.ctx.connect(&tcp, dst_addr, dial_dl).await {
                 let _ = io.ctx.close_raw(tcp.into_raw(), None).await;
-                return Err(ClientError::Tls(TlsError::Internal));
-            };
-
-            let Some(base_cfg) = io.tls_cfg else {
-                let _ = io.ctx.close_raw(tcp.into_raw(), None).await;
-                return Err(ClientError::Tls(TlsError::Internal));
-            };
-
-            let server_name = match ServerName::parse(origin.host) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = io.ctx.close_raw(tcp.into_raw(), None).await;
-                    return Err(ClientError::Tls(TlsError::X509(e)));
-                }
-            };
-
-            let Some(mut tls_lease) = tls_pools.acquire_session() else {
-                let _ = io.ctx.close_raw(tcp.into_raw(), None).await;
-                return Err(ClientError::PoolExhausted);
-            };
-
-            self.counters.borrow_mut().tls_handshakes += 1;
-            let now_unix = io.clock.unix_now();
-            let dial_cfg = build_pool_dial_tls_cfg(base_cfg, tls_session_cache, origin.port);
-            let timer = self
-                .tel
-                .get()
-                .map(|&tel| HandshakeTimer::client(io.ctx, tel));
-            let connected = TlsStream::connect_pooled(
-                io.ctx,
-                io.io_pool,
-                tcp,
-                &mut tls_lease,
-                tls_pools,
-                &dial_cfg,
-                &server_name,
-                now_unix,
-                rng,
-                dial_dl,
-            )
-            .await;
-            if let Some(timer) = timer {
-                timer.finish(&connected);
+                return Err(ClientError::Io(err));
             }
 
-            let mut tls_stream = connected?;
-            if is_tls_resumed(&tls_stream) {
-                self.counters.borrow_mut().tls_resumptions += 1;
-            }
-
-            let alpn_h2 = is_tls_alpn_h2(&tls_stream);
-            let h2 = if alpn_h2 {
-                let Some(h2_lease) = self
-                    .h2_pool
-                    .and_then(|hp| acquire_client_h2(hp, self.cfg.h2_limits))
+            if origin.tls {
+                let (Some(tls_pools), Some(tls_session_cache)) =
+                    (self.tls_pools, self.tls_session_cache)
                 else {
-                    let dl = Deadline::after(io.ctx.now(), Duration::from_millis_saturating(250));
-                    let _ = tls_stream.shutdown(io.ctx, io.io_pool, dl).await;
-                    let (tcp_back, _) = tls_stream.into_inner();
-                    let _ = io.ctx.shutdown(&tcp_back, ShutdownHow::Write, None).await;
-                    let _ = io.ctx.close_raw(tcp_back.into_raw(), None).await;
+                    let _ = io.ctx.close_raw(tcp.into_raw(), None).await;
+                    return Err(ClientError::Tls(TlsError::Internal));
+                };
+
+                let Some(base_cfg) = io.tls_cfg else {
+                    let _ = io.ctx.close_raw(tcp.into_raw(), None).await;
+                    return Err(ClientError::Tls(TlsError::Internal));
+                };
+
+                let server_name = match ServerName::parse(origin.host) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = io.ctx.close_raw(tcp.into_raw(), None).await;
+                        return Err(ClientError::Tls(TlsError::X509(e)));
+                    }
+                };
+
+                let Some(mut tls_lease) = tls_pools.acquire_session() else {
+                    let _ = io.ctx.close_raw(tcp.into_raw(), None).await;
                     return Err(ClientError::PoolExhausted);
                 };
 
-                Some(h2_lease)
-            } else {
-                None
-            };
+                self.counters.borrow_mut().tls_handshakes += 1;
+                let now_unix = io.clock.unix_now();
+                let dial_cfg = build_pool_dial_tls_cfg(base_cfg, tls_session_cache, origin.port);
+                let timer = self.tel.get().map(|&tel| {
+                    let parent = place(Some(tel), cause, TraceContext::NONE);
+                    HandshakeTimer::client(io.ctx, tel, parent)
+                });
+                let connected = TlsStream::connect_pooled(
+                    io.ctx,
+                    io.io_pool,
+                    tcp,
+                    &mut tls_lease,
+                    tls_pools,
+                    &dial_cfg,
+                    &server_name,
+                    now_unix,
+                    rng,
+                    dial_dl,
+                )
+                .await;
+                if let Some(timer) = timer {
+                    timer.finish(&connected);
+                }
 
-            let (tcp_back, _) = tls_stream.into_inner();
-            self.new_slot(origin, tcp_back, Some(tls_lease), h2, io.ctx.now())
-        } else {
-            self.new_slot(origin, tcp, None, None, io.ctx.now())
+                let mut tls_stream = connected?;
+                if is_tls_resumed(&tls_stream) {
+                    self.counters.borrow_mut().tls_resumptions += 1;
+                }
+
+                let alpn_h2 = is_tls_alpn_h2(&tls_stream);
+                let h2 = if alpn_h2 {
+                    let Some(h2_lease) = self
+                        .h2_pool
+                        .and_then(|hp| acquire_client_h2(hp, self.cfg.h2_limits))
+                    else {
+                        let dl =
+                            Deadline::after(io.ctx.now(), Duration::from_millis_saturating(250));
+                        let _ = tls_stream.shutdown(io.ctx, io.io_pool, dl).await;
+                        let (tcp_back, _) = tls_stream.into_inner();
+                        let _ = io.ctx.shutdown(&tcp_back, ShutdownHow::Write, None).await;
+                        let _ = io.ctx.close_raw(tcp_back.into_raw(), None).await;
+                        return Err(ClientError::PoolExhausted);
+                    };
+
+                    Some(h2_lease)
+                } else {
+                    None
+                };
+
+                let (tcp_back, _) = tls_stream.into_inner();
+                self.new_slot(origin, tcp_back, Some(tls_lease), h2, io.ctx.now())
+            } else {
+                self.new_slot(origin, tcp, None, None, io.ctx.now())
+            }
         }
     }
 
@@ -1087,7 +1114,7 @@ pub(crate) fn format_origin_host(origin: Origin<'_>) -> Result<InlineStr<264>, C
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_on_slot<'rt, 'p>(
+fn execute_on_slot<'rt, 'p>(
     ctx: ShardCtx<'rt>,
     io_pool: &'rt IoPool<'rt>,
     tls_exec: Option<(
@@ -1099,37 +1126,43 @@ async fn execute_on_slot<'rt, 'p>(
     is_fresh: bool,
     origin: Origin<'_>,
     req: &ClientRequest<'_>,
+    span: Option<&SpanRecord<'_>>,
+    tel: Option<&ShardTelemetry<'_>>,
     resp_body_out: &mut ByteBuf<'_>,
-) -> Result<ClientResponse, ClientError> {
-    let mut out = ClientResponse {
-        version: Version::Http11,
-        status: StatusCode::OK,
-        headers: InlineVec::new(),
-        body_len: 0,
-        keep_alive: false,
-    };
+) -> impl Future<Output = Result<ClientResponse, ClientError>> {
+    async move {
+        let mut out = ClientResponse {
+            version: Version::Http11,
+            status: StatusCode::OK,
+            headers: InlineVec::new(),
+            body_len: 0,
+            keep_alive: false,
+        };
 
-    let (version, status, body_len, keep_alive) = execute_inner_on_slot(
-        ctx,
-        io_pool,
-        tls_exec,
-        slot,
-        is_fresh,
-        origin,
-        req,
-        Some(&mut out.headers),
-        resp_body_out,
-    )
-    .await?;
-    out.version = version;
-    out.status = status;
-    out.body_len = body_len;
-    out.keep_alive = keep_alive;
-    Ok(out)
+        let (version, status, body_len, keep_alive) = execute_inner_on_slot(
+            ctx,
+            io_pool,
+            tls_exec,
+            slot,
+            is_fresh,
+            origin,
+            req,
+            span,
+            tel,
+            Some(&mut out.headers),
+            resp_body_out,
+        )
+        .await?;
+        out.version = version;
+        out.status = status;
+        out.body_len = body_len;
+        out.keep_alive = keep_alive;
+        Ok(out)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_inner_on_slot<'rt, 'p>(
+fn execute_inner_on_slot<'rt, 'p>(
     ctx: ShardCtx<'rt>,
     io_pool: &'rt IoPool<'rt>,
     tls_exec: Option<(
@@ -1141,60 +1174,69 @@ async fn execute_inner_on_slot<'rt, 'p>(
     is_fresh: bool,
     origin: Origin<'_>,
     req: &ClientRequest<'_>,
+    span: Option<&SpanRecord<'_>>,
+    tel: Option<&ShardTelemetry<'_>>,
     headers_out: Option<&mut CapturedRespHeaders>,
     resp_body_out: &mut ByteBuf<'_>,
-) -> Result<(Version, StatusCode, usize, bool), ClientError> {
-    if let Some(tls_lease) = slot.tls.as_mut() {
-        let (rx_pool, ticket_store, now_unix) =
-            tls_exec.ok_or(ClientError::Tls(TlsError::Internal))?;
-        let tcp_tmp = slot.tcp.take().ok_or(ClientError::UnexpectedEof)?;
-        let mut tls_stream = TlsStream::from_established_pooled(tcp_tmp, tls_lease, rx_pool)?;
-        tls_stream.set_ticket_sink(ticket_store, now_unix, origin.port);
-        let mut tr = TransportRef::Tls(&mut tls_stream);
+) -> impl Future<Output = Result<(Version, StatusCode, usize, bool), ClientError>> {
+    async move {
+        let parent = req.parent.copied().unwrap_or_default();
+        let trace = place(tel.copied(), span, parent);
+        if let Some(tls_lease) = slot.tls.as_mut() {
+            let (rx_pool, ticket_store, now_unix) =
+                tls_exec.ok_or(ClientError::Tls(TlsError::Internal))?;
+            let tcp_tmp = slot.tcp.take().ok_or(ClientError::UnexpectedEof)?;
+            let mut tls_stream = TlsStream::from_established_pooled(tcp_tmp, tls_lease, rx_pool)?;
+            tls_stream.set_ticket_sink(ticket_store, now_unix, origin.port);
+            let mut tr = TransportRef::Tls(&mut tls_stream);
 
-        let res = if let Some(h2) = slot.h2.as_mut() {
-            h2_request_transport_inner(
-                ctx,
-                &mut tr,
-                io_pool,
-                h2,
-                is_fresh,
-                Some(origin),
-                req,
-                headers_out,
-                resp_body_out,
-            )
-            .await
-        } else {
+            let res = if let Some(h2) = slot.h2.as_mut() {
+                h2_request_transport_inner(
+                    ctx,
+                    &mut tr,
+                    io_pool,
+                    h2,
+                    is_fresh,
+                    Some(origin),
+                    req,
+                    trace,
+                    headers_out,
+                    resp_body_out,
+                )
+                .await
+            } else {
+                h1_request_transport_inner(
+                    ctx,
+                    &mut tr,
+                    io_pool,
+                    Some(origin),
+                    req,
+                    trace,
+                    headers_out,
+                    resp_body_out,
+                )
+                .await
+            };
+
+            let (tcp_back, _) = tls_stream.into_inner();
+            slot.tcp = Some(tcp_back);
+            res
+        } else if let Some(tcp) = slot.tcp.as_ref() {
+            let mut tr = TransportRef::Plain(tcp);
             h1_request_transport_inner(
                 ctx,
                 &mut tr,
                 io_pool,
                 Some(origin),
                 req,
+                trace,
                 headers_out,
                 resp_body_out,
             )
             .await
-        };
-
-        let (tcp_back, _) = tls_stream.into_inner();
-        slot.tcp = Some(tcp_back);
-        res
-    } else if let Some(tcp) = slot.tcp.as_ref() {
-        let mut tr = TransportRef::Plain(tcp);
-        h1_request_transport_inner(
-            ctx,
-            &mut tr,
-            io_pool,
-            Some(origin),
-            req,
-            headers_out,
-            resp_body_out,
-        )
-        .await
-    } else {
-        Err(ClientError::UnexpectedEof)
+        } else {
+            Err(ClientError::UnexpectedEof)
+        }
     }
 }
 

@@ -659,6 +659,8 @@ pub enum WellKnownHeader {
     Origin,
     KeepAlive,
     ProxyConnection,
+    Traceparent,
+    Tracestate,
 }
 
 impl WellKnownHeader {
@@ -702,6 +704,8 @@ impl WellKnownHeader {
             Self::Origin => "origin",
             Self::KeepAlive => "keep-alive",
             Self::ProxyConnection => "proxy-connection",
+            Self::Traceparent => "traceparent",
+            Self::Tracestate => "tracestate",
         }
     }
 
@@ -744,8 +748,14 @@ impl WellKnownHeader {
             (10, b's') if const { CiPat::new(b"set-cookie") }.matches(raw) => Some(Self::SetCookie),
             (10, b'u') if const { CiPat::new(b"user-agent") }.matches(raw) => Some(Self::UserAgent),
             (10, b'k') if const { CiPat::new(b"keep-alive") }.matches(raw) => Some(Self::KeepAlive),
+            (10, b't') if const { CiPat::new(b"tracestate") }.matches(raw) => {
+                Some(Self::Tracestate)
+            }
             (11, b'r') if const { CiPat::new(b"retry-after") }.matches(raw) => {
                 Some(Self::RetryAfter)
+            }
+            (11, b't') if const { CiPat::new(b"traceparent") }.matches(raw) => {
+                Some(Self::Traceparent)
             }
             (12, b'c') if const { CiPat::new(b"content-type") }.matches(raw) => {
                 Some(Self::ContentType)
@@ -819,7 +829,9 @@ impl WellKnownHeader {
             b"set-cookie" => Some(Self::SetCookie),
             b"user-agent" => Some(Self::UserAgent),
             b"keep-alive" => Some(Self::KeepAlive),
+            b"tracestate" => Some(Self::Tracestate),
             b"retry-after" => Some(Self::RetryAfter),
+            b"traceparent" => Some(Self::Traceparent),
             b"content-type" => Some(Self::ContentType),
             b"if-none-match" => Some(Self::IfNoneMatch),
             b"last-modified" => Some(Self::LastModified),

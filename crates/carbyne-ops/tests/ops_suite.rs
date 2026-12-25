@@ -18,6 +18,9 @@ use carbyne_rand::{Rng, Seed};
 use carbyne_sys::{ErrorKind, ProcessArgs, ShardId};
 use carbyne_time::{Duration, Instant};
 
+mod ops_trace;
+mod otlp_reader;
+
 carbyne_sys::entry!(main);
 
 const fn ms(n: u64) -> Duration {
@@ -509,6 +512,11 @@ fn test_error_types() -> Result<(), i32> {
         }
     }
 
+    let names = [ErrorType::None, ErrorType::Timeout, ErrorType::Other].map(ErrorType::as_str);
+    if names != ["", "timeout", "_OTHER"] {
+        return Err(2);
+    }
+
     Ok(())
 }
 
@@ -982,7 +990,7 @@ fn test_metrics(args: ProcessArgs, arena: &mut Arena<'_>) -> Result<(), i32> {
 }
 
 fn main(args: ProcessArgs) -> i32 {
-    let map_bytes = if cfg!(miri) { 128 * 1024 } else { 1024 * 1024 };
+    let map_bytes = if cfg!(miri) { 384 * 1024 } else { 1024 * 1024 };
     let sub_bytes = if cfg!(miri) { 64 * 1024 } else { 512 * 1024 };
     let Ok(mut map) = MemoryMap::new(map_bytes, &args) else {
         return 1;
@@ -1007,6 +1015,10 @@ fn main(args: ProcessArgs) -> i32 {
 
     if let Err(code) = test_metrics(args, &mut arena) {
         return carbyne_prop::fail_status("ops_suite metrics", code);
+    }
+
+    if let Err(code) = ops_trace::test_traces(args, &mut arena) {
+        return carbyne_prop::fail_status("ops_suite traces", code);
     }
 
     let r3 = test_ratelimit_backoff_circuit();

@@ -2741,7 +2741,7 @@ mod async_tests {
     #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
     pub(super) fn test_sim_psk_resumption_and_stek_rotation() {
         use carbyne_crypto::mldsa::MlDsa65SigningKey;
-        use carbyne_ops::{Registry, RegistryConfig, TextFormat};
+        use carbyne_ops::{Registry, RegistryConfig, TextFormat, TraceContext};
         use carbyne_tls::{HandshakeTimer, TicketKeyRing, TlsSessionCache};
         use core::cell::{Cell, RefCell};
 
@@ -2895,7 +2895,7 @@ mod async_tests {
                     ctx1.connect(&sock, addr, None).await.expect("connect");
                     let mut sess = cli_pools.acquire_session().expect("cli sess");
                     let mut crng = rng_u64(0x6000 ^ (step as u64));
-                    let timer = HandshakeTimer::client(ctx1, cli_tel);
+                    let timer = HandshakeTimer::client(ctx1, cli_tel, TraceContext::NONE);
                     let connected = TlsStream::connect_pooled(
                         ctx1,
                         pool1,

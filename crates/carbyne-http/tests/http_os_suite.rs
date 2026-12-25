@@ -5,22 +5,31 @@
 #![allow(clippy::too_many_lines)]
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[path = "../../carbyne-ops/tests/otlp_reader.rs"]
+mod otlp_reader;
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[expect(dead_code, reason = "http_suite uses the rest")]
+mod span_lines;
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
 mod os_reactor_tests {
     use core::cell::Cell;
+    use core::fmt::Write;
     use core::mem::MaybeUninit;
     use core::sync::atomic::{AtomicBool, Ordering};
 
     use carbyne_alloc::MemoryMap;
-    use carbyne_bytes::ByteBuf;
+    use carbyne_bytes::{ByteBuf, InlineStr};
     use carbyne_crypto::Ed25519SigningKey;
     use carbyne_dns::OsSocketFactory;
     use carbyne_http::{
         ClientRequest, ConnPool, ConnPoolConfig, H2Connection, H2Role, HttpLimits, HttpServer,
-        Origin, PoolIo, RadixRouter, Request, ResponseBuilder, ServerConfig, ServerPools,
-        StatusCode, Version, http1_request, http2_request,
+        Origin, OtlpConfig, OtlpExporter, PoolIo, RadixRouter, Request, ResponseBuilder,
+        ServerConfig, ServerPools, StatusCode, Version, http1_request, http2_request,
     };
     use carbyne_io::{IoPoolConfig, bind_tcp_listener, open_tcp_socket};
     use carbyne_net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+    use carbyne_ops::semconv::METRIC_EXPORTER_EXPORTED;
     use carbyne_ops::{Registry, RegistryConfig, TextFormat};
     use carbyne_rand::{SecureRng, Seed};
     use carbyne_runtime::{InlineSlabConfig, ShardedConfig, ShardedRuntime, TimerPrecision};
@@ -30,6 +39,8 @@ mod os_reactor_tests {
         CertBuilderParams, ClientConfig as TlsClientConfig, ServerConfig as TlsServerConfig,
         TlsIdentity, TlsSigningKey, TrustPolicy, TrustStore, build_cert_der,
     };
+
+    use crate::span_lines;
 
     fn test_real_linux_uring_e2e(args: &ProcessArgs) -> Result<(), i32> {
         static E2E_SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -356,6 +367,8 @@ mod os_reactor_tests {
                 .and_then(Registry::finish)
                 .map_err(|_| OsError::out_of_memory())?;
             let tel = telemetry.claim(shard.shard_id()).ok_or_else(OsError::io)?;
+            let tel = span_lines::trace(tel, shard.arena_mut(), 1).ok_or_else(OsError::io)?;
+            srv.observe(tel);
             cp_val.observe(tel);
             shard.reactor().ctx().observe(tel);
             let conn_pool: &ConnPool<'_> = shard
@@ -391,12 +404,28 @@ mod os_reactor_tests {
                 .alloc_val(Cell::new(false))
                 .map_err(|_| OsError::out_of_memory())?;
 
+            let mut url = InlineStr::<32>::new();
+            let _ = write!(url, "https://127.0.0.1:{local_port}");
+            let url: &_ = shard
+                .arena_mut()
+                .alloc_val(url)
+                .map_err(|_| OsError::out_of_memory())?;
+            let otlp_cfg = OtlpConfig::new(Seed::from_u64(0xE2E3), url.as_str());
+            let otlp_cfg = otlp_cfg.ok_or_else(OsError::io)?;
+            let exporter = OtlpExporter::metrics_in(shard.arena_mut(), tel, otlp_cfg)
+                .and_then(|e| shard.arena_mut().alloc_val(e))
+                .map_err(|_| OsError::out_of_memory())?;
+
             let ctx = shard.reactor().ctx();
 
             let _ = shard.spawn(async move {
                 let mut srng = SecureRng::from_seed(Seed::from_u64(0xE2E1));
                 let dl = ctx.deadline_in(Duration::from_secs_saturating(3));
-                if let Ok(conn) = ctx.accept(&listener, Some(dl)).await {
+                // The client and the exporter have a connection each.
+                for _ in 0..2 {
+                    let Ok(conn) = ctx.accept(&listener, Some(dl)).await else {
+                        break;
+                    };
                     let _ = srv
                         .serve_tls_connection(
                             ctx,
@@ -411,6 +440,9 @@ mod os_reactor_tests {
                                 } else if req.path == "/echo" {
                                     res.set_status(StatusCode::OK);
                                     let _ = res.write_body(req.body);
+                                } else if req.path == "/v1/metrics" && req.version == Version::Http2
+                                {
+                                    res.empty(StatusCode::OK);
                                 } else {
                                     res.empty(StatusCode::NOT_FOUND);
                                 }
@@ -488,12 +520,23 @@ mod os_reactor_tests {
                 }
             });
 
+            // The only report is the last one.
+            let _ = shard.spawn(async move {
+                let io =
+                    PoolIo::new(ctx, io_pool, &OsSocketFactory, clock_ref).with_tls(tls_cli_cfg);
+                exporter.run(io, Some(&AtomicBool::new(true))).await;
+            });
+
             let _ = shard.run_until_done()?;
             if !client_ok.get() || io_pool.in_use() != 0 {
                 return Err(OsError::io());
             }
 
-            let mut page = ByteBuf::new_in(shard.arena_mut(), 32 * 1024)
+            if telemetry.total(METRIC_EXPORTER_EXPORTED, [1, 0]) == 0 {
+                return Err(OsError::io());
+            }
+
+            let mut page = ByteBuf::new_in(shard.arena_mut(), 64 * 1024)
                 .map_err(|_| OsError::out_of_memory())?;
             let _ = telemetry.scrape(TextFormat::Prometheus).fill(&mut page);
             let page = core::str::from_utf8(page.as_bytes()).unwrap_or("");
@@ -517,6 +560,37 @@ mod os_reactor_tests {
             if value("carbyne_runtime_tick_duration_seconds_sum") <= 0.0
                 || value("carbyne_runtime_polls_total") < 6.0
                 || value("carbyne_io_buffers{carbyne_io_buffer_state=\"idle\"") <= 0.0
+            {
+                return Err(OsError::io());
+            }
+
+            // Real sockets have addresses. The spans on both sides know the other's. The
+            // exporter has none on its side.
+            let mut spans = ByteBuf::new_in(shard.arena_mut(), 16 * 1024)
+                .map_err(|_| OsError::out_of_memory())?;
+            let mut text = ByteBuf::new_in(shard.arena_mut(), 16 * 1024)
+                .map_err(|_| OsError::out_of_memory())?;
+            let lines =
+                span_lines::describe(&[tel], &mut spans, &mut text).ok_or_else(OsError::io)?;
+            let mut server = InlineStr::<64>::new();
+            let _ = write!(
+                server,
+                " network.peer.address=127.0.0.1 network.peer.port={local_port} "
+            );
+            let with = |kind: &str, what: &str| {
+                let lines = lines.lines();
+                lines
+                    .filter(|l| l.contains(kind) && l.contains(what))
+                    .count()
+            };
+            let from = " client.address=127.0.0.1 url.path=/";
+            if with(" CLIENT ", server.as_str()) != 6
+                || with(" SERVER ", "0.0.1 network.peer.port=") != 7
+                || with(" SERVER ", server.as_str()) != 0
+                || with(" SERVER ", from) != 7
+                || with(" INTERNAL TLS handshake", "") != 1
+                || with("", "") != 14
+                || !span_lines::all_slots_free(tel)
             {
                 return Err(OsError::io());
             }

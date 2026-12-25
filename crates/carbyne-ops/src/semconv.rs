@@ -18,8 +18,9 @@ pub(crate) struct Builtin {
 }
 
 /// Values of `http.request.method`, by index. Methods outside the list report as `_OTHER`.
-pub const HTTP_METHODS: [&str; 10] = [
+pub const HTTP_METHODS: [&str; 11] = [
     "_OTHER", "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH",
+    "QUERY",
 ];
 
 /// Values of `url.scheme`, by index.
@@ -55,12 +56,18 @@ pub enum ErrorType {
     /// A buffer, pool, or limit of this process was too small.
     Capacity,
 
+    /// The exporter fell so far behind that there was no room for the span.
+    QueueFull,
+
+    /// The collector accepted the request but not this part of it.
+    Rejected,
+
     /// Anything else, such as a wrong setup.
     Other,
 }
 
 impl ErrorType {
-    pub(crate) const NAMES: [&'static str; 12] = [
+    pub(crate) const NAMES: [&'static str; 14] = [
         "",
         "aborted",
         "timeout",
@@ -72,8 +79,16 @@ impl ErrorType {
         "certificate",
         "protocol",
         "capacity",
+        "queue_full",
+        "rejected",
         "_OTHER",
     ];
+
+    /// Value of `error.type`. Empty for [`Self::None`].
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        Self::NAMES.get(self as usize).copied().unwrap_or("")
+    }
 
     #[must_use]
     pub const fn from_os(kind: ErrorKind) -> Self {
@@ -118,6 +133,9 @@ pub const BUFFER_STATES: [&str; 2] = ["idle", "used"];
 /// Values of `carbyne.io.operation`, by index.
 pub const FILE_OPERATIONS: [&str; 5] = ["read", "write", "sync", "open", "_OTHER"];
 
+/// Values of `otel.component.type` for exporters, by index.
+pub const EXPORTERS: [&str; 2] = ["otlp_http_span_exporter", "otlp_http_metric_exporter"];
+
 /// Default buckets of `carbyne.runtime.tick.duration`. A tick should take microseconds.
 pub const TICK_BOUNDS: [Duration; 14] = [
     Duration::from_nanos(5_000),
@@ -148,7 +166,10 @@ const ERROR: Label = Label::one_of("error.type", &ErrorType::NAMES);
 const WEBSOCKET_ROLE: Label = Label::one_of("carbyne.websocket.role", &ROLES);
 const DIRECTION: Label = Label::one_of("network.io.direction", &IO_DIRECTIONS);
 
-pub(crate) const BUILTIN: [Builtin; 23] = [
+const EXPORTER: Label = Label::one_of("otel.component.type", &EXPORTERS);
+const EXPORT_ERROR: Label = Label::one_of_or_code("error.type", &ErrorType::NAMES, 999);
+
+pub(crate) const BUILTIN: [Builtin; 27] = [
     Builtin {
         name: "http.server.request.duration",
         unit: "s",
@@ -216,7 +237,7 @@ pub(crate) const BUILTIN: [Builtin; 23] = [
         kind: Kind::Histogram,
         labels: &[
             Label::one_of("carbyne.tls.role", &ROLES),
-            Label::one_of("tls.resumed", &["false", "true"]),
+            Label::flag("tls.resumed"),
             ERROR,
         ],
     },
@@ -325,6 +346,37 @@ pub(crate) const BUILTIN: [Builtin; 23] = [
             ERROR,
         ],
     },
+    Builtin {
+        name: "otel.sdk.processor.span.processed",
+        unit: "{span}",
+        help: "Spans handed to the exporter, or dropped because the queue was full.",
+        kind: Kind::Counter,
+        labels: &[
+            Label::one_of("otel.component.type", &["batching_span_processor"]),
+            ERROR,
+        ],
+    },
+    Builtin {
+        name: "otel.sdk.exporter.span.exported",
+        unit: "{span}",
+        help: "Spans whose export has ended, either successfully or not.",
+        kind: Kind::Counter,
+        labels: &[EXPORTER, EXPORT_ERROR],
+    },
+    Builtin {
+        name: "otel.sdk.exporter.metric_data_point.exported",
+        unit: "{data_point}",
+        help: "Metric data points whose export has ended, either successfully or not.",
+        kind: Kind::Counter,
+        labels: &[EXPORTER, EXPORT_ERROR],
+    },
+    Builtin {
+        name: "otel.sdk.exporter.operation.duration",
+        unit: "s",
+        help: "Time taken to export a batch, with all attempts.",
+        kind: Kind::Histogram,
+        labels: &[EXPORTER, STATUS, EXPORT_ERROR],
+    },
 ];
 
 /// Labels: method, scheme, version, status code, route, error.
@@ -397,6 +449,19 @@ pub const IO_BUFFERS: GaugeId<1> = GaugeId::at(index_of(21, Kind::Gauge, 1));
 /// Labels: operation, error.
 pub const FILE_OPERATION_DURATION: HistogramId<Duration, 2> =
     HistogramId::at(index_of(22, Kind::Histogram, 2));
+
+/// Labels: always 0, error.
+pub const SPAN_PROCESSOR_PROCESSED: CounterId<2> = CounterId::at(index_of(23, Kind::Counter, 2));
+
+/// Labels: exporter, error.
+pub const SPAN_EXPORTER_EXPORTED: CounterId<2> = CounterId::at(index_of(24, Kind::Counter, 2));
+
+/// Labels: exporter, error.
+pub const METRIC_EXPORTER_EXPORTED: CounterId<2> = CounterId::at(index_of(25, Kind::Counter, 2));
+
+/// Labels: exporter, status code, error.
+pub const EXPORTER_DURATION: HistogramId<Duration, 3> =
+    HistogramId::at(index_of(26, Kind::Histogram, 3));
 
 /// `index` as a metric number. Fails the build if its entry in [`BUILTIN`] differs from the
 /// type of the constant that names it.

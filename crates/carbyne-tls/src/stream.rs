@@ -16,8 +16,8 @@ use carbyne_alloc::{Lease, Pool};
 use carbyne_crypto::NativeCrypto;
 use carbyne_crypto::provider::CryptoProvider;
 use carbyne_io::{IoBuf, IoPool, IoRole, StreamBuf, TcpConn};
-use carbyne_ops::ShardTelemetry;
 use carbyne_ops::semconv::{ErrorType, TLS_HANDSHAKE_DURATION};
+use carbyne_ops::{ShardTelemetry, SpanKind, SpanRecord, TraceContext};
 use carbyne_rand::SecureRng;
 use carbyne_runtime::ShardCtx;
 use carbyne_sys::OsError;
@@ -278,7 +278,8 @@ fn init_client_borrowed<'t, C: CryptoProvider>(
     }
 }
 
-/// Times one handshake for `carbyne.tls.handshake.duration`.
+/// Times one handshake for `carbyne.tls.handshake.duration`. A client's handshake also gets a
+/// span under the request that needs the connection. A server's belongs to no request yet.
 ///
 /// Start it before any of the handshake functions of [`TlsStreamWith`] and give it the result. If
 /// it is dropped first, the handshake counts as aborted.
@@ -289,6 +290,7 @@ pub struct HandshakeTimer<'rt, 't> {
     server: bool,
     resumed: bool,
     error: ErrorType,
+    span: Option<SpanRecord<'t>>,
 }
 
 impl fmt::Debug for HandshakeTimer<'_, '_> {
@@ -302,8 +304,16 @@ impl fmt::Debug for HandshakeTimer<'_, '_> {
 
 impl<'rt, 't> HandshakeTimer<'rt, 't> {
     #[must_use]
-    pub const fn client(ctx: ShardCtx<'rt>, tel: ShardTelemetry<'t>) -> Self {
-        Self::start(ctx, tel, false)
+    pub fn client(ctx: ShardCtx<'rt>, tel: ShardTelemetry<'t>, parent: TraceContext<'_>) -> Self {
+        let mut timer = Self::start(ctx, tel, false);
+        let (_, span) = tel.start_span(SpanKind::Internal, parent, timer.started);
+        if let Some(span) = &span {
+            span.mark_builtin();
+            span.name(["TLS handshake"]);
+        }
+
+        timer.span = span;
+        timer
     }
 
     #[must_use]
@@ -319,6 +329,7 @@ impl<'rt, 't> HandshakeTimer<'rt, 't> {
             server,
             resumed: false,
             error: ErrorType::Aborted,
+            span: None,
         }
     }
 
@@ -343,9 +354,20 @@ impl Drop for HandshakeTimer<'_, '_> {
             u64::from(self.resumed),
             self.error as u64,
         ];
+        let now = self.ctx.now();
         self.tel
             .histogram(TLS_HANDSHAKE_DURATION, labels)
-            .record(self.ctx.now().saturating_duration_since(self.started));
+            .record(now.saturating_duration_since(self.started));
+        if let Some(span) = self.span.take() {
+            match self.error {
+                ErrorType::None => span.add("tls.resumed", self.resumed),
+                // Whoever wanted the connection gave up on it.
+                ErrorType::Aborted => {}
+                error => span.fail(error.as_str()),
+            }
+
+            span.end(now);
+        }
     }
 }
 

@@ -2729,9 +2729,12 @@ const H2_FORBIDDEN_MASK: u64 = WellKnownHeader::Connection.bit()
     | WellKnownHeader::TransferEncoding.bit()
     | WellKnownHeader::Upgrade.bit();
 
-const H2_SENSITIVE_MASK: u64 = WellKnownHeader::Authorization.bit()
+/// Secrets, and values that differ in every request and would only push others out of the table.
+const H2_UNINDEXED_MASK: u64 = WellKnownHeader::Authorization.bit()
     | WellKnownHeader::Cookie.bit()
-    | WellKnownHeader::SetCookie.bit();
+    | WellKnownHeader::SetCookie.bit()
+    | WellKnownHeader::Traceparent.bit()
+    | WellKnownHeader::Tracestate.bit();
 
 /// Pre-validated HTTP/2 header classification cached in HPACK tables so indexed
 /// lookups avoid re-scanning immutable header names and values on every stream.
@@ -2838,7 +2841,7 @@ fn encode_regular_headers_hpack<const N: usize>(
                     continue;
                 }
 
-                let sensitive = (bit & H2_SENSITIVE_MASK) != 0;
+                let sensitive = (bit & H2_UNINDEXED_MASK) != 0;
                 // `WellKnownHeader::as_str` is already canonical lowercase ASCII.
                 enc.encode_header(k.as_str().as_bytes(), val, sensitive, true, out)?;
             }

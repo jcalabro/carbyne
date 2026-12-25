@@ -19,7 +19,7 @@ use carbyne_io::{
     StreamBuf, TcpConn, TcpListenerCap, socket_peer_addr,
 };
 use carbyne_net::{Authority, SocketAddr, Uri, normalize_path};
-use carbyne_ops::ShardTelemetry;
+use carbyne_ops::{ShardTelemetry, SpanRecord, TraceContext};
 use carbyne_rand::SecureRng;
 use carbyne_runtime::sync::Semaphore;
 use carbyne_runtime::{ArenaRuntimeExt, MEDIUM_TASK_BYTES, ShardCtx, TcpAccept};
@@ -35,10 +35,12 @@ use crate::h1::{
     encode_response_head, parse_request_head_into,
 };
 use crate::h2::{
-    FrameHeader, H2Connection, H2ErrorCode, H2Event, H2Role, H2Span, H2StoredHeader, H2StoredName,
+    FrameHeader, H2Connection, H2ErrorCode, H2Event, H2RequestHeaders, H2Role, H2Span,
+    H2StoredHeader, H2StoredName,
 };
 use crate::observe::{Exchange, ServerObserver};
 use crate::router::MethodMask;
+use crate::trace::{Received, STATE_BUF, caller};
 use crate::transport::HttpTransport;
 use crate::types::{
     DEFAULT_MAX_HEADERS, HeaderError, HeaderName, HeaderValue, Headers, HttpLimits, Method,
@@ -193,6 +195,8 @@ pub struct Request<'a> {
     pub headers: &'a Headers<'a, DEFAULT_MAX_HEADERS>,
     pub body: &'a [u8],
     pub(crate) peer_handle: RawIoHandle,
+    pub(crate) trace: TraceContext<'a>,
+    pub(crate) span: Option<&'a SpanRecord<'a>>,
 }
 
 impl<'a> Request<'a> {
@@ -212,6 +216,23 @@ impl<'a> Request<'a> {
     #[inline]
     pub fn peer_addr(&self) -> Option<SocketAddr> {
         handle_peer_addr(self.peer_handle)
+    }
+
+    /// This request's place in its trace. Pass it to [`crate::ClientRequest::parent`] for every
+    /// request made because of this one.
+    ///
+    /// On a server that does not trace, that is the caller's place.
+    #[must_use]
+    #[inline]
+    pub const fn trace(&self) -> &TraceContext<'a> {
+        &self.trace
+    }
+
+    /// This request's span, to add attributes to. `None` if the request is not recorded.
+    #[must_use]
+    #[inline]
+    pub const fn span(&self) -> Option<&'a SpanRecord<'a>> {
+        self.span
     }
 }
 
@@ -799,7 +820,8 @@ impl<'a> HttpServer<'a> {
     }
 
     /// Reports this server's requests, connections, and TLS handshakes as the metrics of
-    /// [`carbyne_ops::semconv`]. Call it before serving; a second call does nothing.
+    /// [`carbyne_ops::semconv`], and requests as spans if the shard traces. Call it before
+    /// serving; a second call does nothing.
     ///
     /// A request's time runs from its first byte until the kernel has taken its whole response,
     /// in steps of one reactor tick.
@@ -1225,7 +1247,7 @@ impl<'a> HttpServer<'a> {
                                 ctx.now(),
                                 clock,
                                 &mut tx,
-                                &mut ex,
+                                &ex,
                                 handler,
                             ) else {
                                 break 'conn;
@@ -1700,7 +1722,7 @@ impl<'a> HttpServer<'a> {
                                 ctx.now(),
                                 clock,
                                 tx,
-                                &mut ex,
+                                &ex,
                                 handler,
                             ) else {
                                 break 'conn;
@@ -1980,12 +2002,33 @@ impl<'a> HttpServer<'a> {
                 // The parser gives no head back, but its method is still worth reporting.
                 let method = readable.split(|&b| b == b' ').next().unwrap_or(&[]);
                 let method = Method::parse(method).ok();
-                self.observer.begin(ex, method, Version::Http11, is_tls);
+                let _ = self
+                    .observer
+                    .begin(ex, method, Version::Http11, is_tls, None);
                 Some(H1HeadAction::Error(err))
             }
             Ok(H1ParseStatus::Complete { head, head_len }) => {
-                self.observer
-                    .begin(ex, Some(head.method), head.version, is_tls);
+                let authority = head.host.map(|a| a.as_str()).or_else(|| {
+                    req_headers
+                        .get_known(WellKnownHeader::Host)
+                        .and_then(HeaderValue::as_str)
+                });
+                let mut joined = STATE_BUF;
+                let received = Received {
+                    parent: caller(&req_headers, &mut joined),
+                    authority,
+                    path: head.target.path(),
+                    query: head.target.query(),
+                    headers: &req_headers,
+                    peer: peer_handle,
+                };
+                let trace = self.observer.begin(
+                    ex,
+                    Some(head.method),
+                    head.version,
+                    is_tls,
+                    Some(&received),
+                );
                 if head.h2c_upgrade {
                     if is_tls {
                         return Some(H1HeadAction::Error(H1Error::InvalidH2cUpgrade));
@@ -1996,7 +2039,8 @@ impl<'a> HttpServer<'a> {
                             &req_headers,
                             head.method,
                             head.target,
-                            head.host,
+                            authority,
+                            trace,
                             peer_handle,
                             mono_now,
                             clock,
@@ -2018,13 +2062,7 @@ impl<'a> HttpServer<'a> {
                         || requests_served + 1 < u64::from(self.cfg.max_requests_per_conn));
 
                 if let Some((tls_cfg, tls_conn)) = tls_guard {
-                    let auth_str = head.host.map(|a| a.as_str()).or_else(|| {
-                        req_headers
-                            .get_known(WellKnownHeader::Host)
-                            .and_then(HeaderValue::as_str)
-                    });
-
-                    match verify_tls_http_authority(tls_cfg, tls_conn, auth_str, None) {
+                    match verify_tls_http_authority(tls_cfg, tls_conn, authority, None) {
                         TlsHostCheck::Allowed => {}
                         TlsHostCheck::BadRequest => {
                             return Some(H1HeadAction::Error(H1Error::InvalidHost));
@@ -2096,12 +2134,6 @@ impl<'a> HttpServer<'a> {
                         head.target.scheme().or(Some("http"))
                     };
 
-                    let authority = head.host.map(|a| a.as_str()).or_else(|| {
-                        req_headers
-                            .get_known(WellKnownHeader::Host)
-                            .and_then(HeaderValue::as_str)
-                    });
-
                     let req = Request {
                         version,
                         method: head.method,
@@ -2113,6 +2145,8 @@ impl<'a> HttpServer<'a> {
                         headers: &req_headers,
                         body,
                         peer_handle,
+                        trace,
+                        span: ex.span(),
                     };
 
                     let Ok(overflow) = self.encode_h1_response_direct(
@@ -2155,7 +2189,8 @@ impl<'a> HttpServer<'a> {
         headers: &Headers<'_, DEFAULT_MAX_HEADERS>,
         method: Method<'_>,
         target: Uri<'_>,
-        host: Option<Authority<'_>>,
+        authority: Option<&str>,
+        trace: TraceContext<'_>,
         peer_handle: RawIoHandle,
         mono_now: Instant,
         clock: &C,
@@ -2190,12 +2225,6 @@ impl<'a> HttpServer<'a> {
         let mut scratch_guard = self.resp_scratch.borrow_mut();
         let mut resp_b = ResponseBuilder::new(&mut scratch_guard);
 
-        let authority = host.map(|a| a.as_str()).or_else(|| {
-            headers
-                .get_known(WellKnownHeader::Host)
-                .and_then(HeaderValue::as_str)
-        });
-
         let req = Request {
             version: Version::Http11,
             method,
@@ -2207,6 +2236,8 @@ impl<'a> HttpServer<'a> {
             headers,
             body: &[],
             peer_handle,
+            trace,
+            span: ex.span(),
         };
 
         handler(&req, &mut resp_b);
@@ -2255,7 +2286,7 @@ impl<'a> HttpServer<'a> {
         clock: &C,
         tx: &mut TxSlot<'a>,
         req: &Request<'_>,
-        ex: &mut Exchange<'a>,
+        ex: &Exchange<'a>,
         handler: &mut F,
     ) -> Result<Option<IoBuf<'a>>, ()>
     where
@@ -2325,7 +2356,7 @@ impl<'a> HttpServer<'a> {
         mono_now: Instant,
         clock: &C,
         tx: &mut TxSlot<'a>,
-        ex: &mut Exchange<'a>,
+        ex: &Exchange<'a>,
         handler: &mut F,
     ) -> Result<Option<IoBuf<'a>>, ()>
     where
@@ -2353,6 +2384,8 @@ impl<'a> HttpServer<'a> {
                 .and_then(HeaderValue::as_str)
         });
 
+        let mut joined = STATE_BUF;
+        let caller = caller(&req_headers, &mut joined);
         let req = Request {
             version,
             method: head.method,
@@ -2364,6 +2397,8 @@ impl<'a> HttpServer<'a> {
             headers: &req_headers,
             body: body_slice,
             peer_handle,
+            trace: self.observer.place(ex, caller),
+            span: ex.span(),
         };
 
         self.encode_h1_response_direct(
@@ -2567,7 +2602,7 @@ impl<'a> HttpServer<'a> {
         status: StatusCode,
     ) {
         if !ex.is_active() {
-            self.observer.begin(ex, None, version, tls);
+            let _ = self.observer.begin(ex, None, version, tls, None);
         }
 
         self.observer.respond(ex, status, "");
@@ -2596,10 +2631,35 @@ impl<'a> HttpServer<'a> {
     }
 
     #[inline]
-    fn begin_h2(&self, ex: &mut Exchange<'a>, method: &[u8], tls: bool) {
-        if self.observer.is_set() {
-            let method = Method::parse(method).ok();
-            self.observer.begin(ex, method, Version::Http2, tls);
+    fn begin_h2(
+        &self,
+        ex: &mut Exchange<'a>,
+        head: &H2RequestHeaders,
+        tls: bool,
+        peer: RawIoHandle,
+    ) {
+        let method = || Method::parse(head.method().as_bytes()).ok();
+        if self.observer.traces() {
+            let mut headers = Headers::new();
+            head.populate_headers(&mut headers);
+            let mut joined = STATE_BUF;
+            let (path, query) = match head.path().split_once('?') {
+                Some((path, query)) => (path, Some(query)),
+                None => (head.path(), None),
+            };
+            let received = Received {
+                parent: caller(&headers, &mut joined),
+                authority: h2_authority(head.authority(), &headers),
+                path,
+                query,
+                headers: &headers,
+                peer,
+            };
+            let _ = self
+                .observer
+                .begin(ex, method(), Version::Http2, tls, Some(&received));
+        } else if self.observer.is_set() {
+            let _ = self.observer.begin(ex, method(), Version::Http2, tls, None);
         }
     }
 
@@ -2800,14 +2860,14 @@ impl<'a> HttpServer<'a> {
                             }) => {
                                 let mut ex = Exchange::new(mono_now);
                                 if let Some(head) = session.conn.last_request_headers() {
-                                    self.begin_h2(&mut ex, head.method().as_bytes(), is_tls);
+                                    self.begin_h2(&mut ex, head, is_tls, peer_handle);
                                 }
 
                                 if let Some((tls_cfg, tls_conn)) = tls_guard
                                     && let Some(err_status) =
                                         check_h2_tls_authority(session, tls_cfg, tls_conn)
                                 {
-                                    self.observer.respond(&mut ex, err_status, "");
+                                    self.observer.respond(&ex, err_status, "");
                                     session.end_stream(ex, true);
                                     let date_hdr = self.cached_date(mono_now, clock);
                                     let empty = Headers::<1>::new();
@@ -2996,7 +3056,7 @@ impl<'a> HttpServer<'a> {
         peer_handle: RawIoHandle,
         date_hdr: Option<&[u8; 29]>,
         out_buf: &mut ByteBuf<'_>,
-        mut ex: Exchange<'a>,
+        ex: Exchange<'a>,
         handler: &mut F,
     ) -> bool
     where
@@ -3021,6 +3081,8 @@ impl<'a> HttpServer<'a> {
                     &hdrs,
                     &[],
                     peer_handle,
+                    &self.observer,
+                    &ex,
                     &mut resp_b,
                     handler,
                 )
@@ -3037,8 +3099,7 @@ impl<'a> HttpServer<'a> {
             (sid, is_head)
         };
 
-        self.observer
-            .respond(&mut ex, resp_b.status(), resp_b.route);
+        self.observer.respond(&ex, resp_b.status(), resp_b.route);
         finish_h2_response_into(
             session, self.bufs, stream_id, is_head, date_hdr, &resp_b, ex, out_buf,
         )
@@ -3063,7 +3124,7 @@ impl<'a> HttpServer<'a> {
         let scheme_str = core::str::from_utf8(span_bytes(hdr_bytes, done.scheme)).unwrap_or("");
         let auth_str = core::str::from_utf8(span_bytes(hdr_bytes, done.authority)).unwrap_or("");
 
-        let mut ex = done.ex.take();
+        let ex = done.ex.take();
         let Ok(path_str) = core::str::from_utf8(span_bytes(hdr_bytes, done.path)) else {
             let _ =
                 session
@@ -3098,6 +3159,8 @@ impl<'a> HttpServer<'a> {
             &hdrs,
             body,
             peer_handle,
+            &self.observer,
+            &ex,
             &mut resp_b,
             handler,
         ) else {
@@ -3109,8 +3172,7 @@ impl<'a> HttpServer<'a> {
             return true;
         };
 
-        self.observer
-            .respond(&mut ex, resp_b.status(), resp_b.route);
+        self.observer.respond(&ex, resp_b.status(), resp_b.route);
         finish_h2_response_into(
             session,
             self.bufs,
@@ -3388,7 +3450,7 @@ where
 }
 
 #[inline]
-fn handle_peer_addr(handle: RawIoHandle) -> Option<SocketAddr> {
+pub(crate) fn handle_peer_addr(handle: RawIoHandle) -> Option<SocketAddr> {
     match handle {
         RawIoHandle::OsFd(fd) => socket_peer_addr(fd).ok(),
         _ => None,
@@ -3413,8 +3475,22 @@ fn normalize_request_path<'p>(
     core::str::from_utf8(bb.into_slice()).ok()
 }
 
+/// The `:authority` of a request, or its `Host` if it has none.
+fn h2_authority<'h>(
+    authority: &'h str,
+    headers: &Headers<'h, DEFAULT_MAX_HEADERS>,
+) -> Option<&'h str> {
+    if authority.is_empty() {
+        headers
+            .get_known(WellKnownHeader::Host)
+            .and_then(HeaderValue::as_str)
+    } else {
+        Some(authority)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn run_h2_handler<F>(
+fn run_h2_handler<'a, F>(
     method_bytes: &[u8],
     scheme_str: &str,
     authority_str: &str,
@@ -3422,6 +3498,8 @@ fn run_h2_handler<F>(
     hdrs: &Headers<'_, DEFAULT_MAX_HEADERS>,
     body: &[u8],
     peer_handle: RawIoHandle,
+    observer: &ServerObserver<'a>,
+    ex: &Exchange<'a>,
     resp_b: &mut ResponseBuilder<'_>,
     handler: &mut F,
 ) -> Option<bool>
@@ -3446,24 +3524,21 @@ where
     };
 
     let scheme = (!scheme_str.is_empty()).then_some(scheme_str);
-    let authority = if authority_str.is_empty() {
-        hdrs.get_known(WellKnownHeader::Host)
-            .and_then(HeaderValue::as_str)
-    } else {
-        Some(authority_str)
-    };
-
+    let mut joined = STATE_BUF;
+    let caller = caller(hdrs, &mut joined);
     let req = Request {
         version: Version::Http2,
         method,
         scheme,
-        authority,
+        authority: h2_authority(authority_str, hdrs),
         target,
         path: clean_path,
         query: target.query(),
         headers: hdrs,
         body,
         peer_handle,
+        trace: observer.place(ex, caller),
+        span: ex.span(),
     };
 
     handler(&req, resp_b);

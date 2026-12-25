@@ -9,17 +9,22 @@
 
 use core::fmt;
 use core::marker::PhantomData;
+use core::task::{Context, Poll};
 
 use carbyne_alloc::{Align, AllocError, Arena};
 use carbyne_bytes::FixedStr;
 use carbyne_sys::ShardId;
 use carbyne_sys::invariant::invariant_failed;
 use carbyne_sys::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use carbyne_time::Duration;
+use carbyne_time::{Duration, Instant};
 
 use crate::exposition::{self, Scrape, TextFormat};
-use crate::semconv::{BUILTIN, RUNTIME_TICK_DURATION, TICK_BOUNDS};
+use crate::otlp::MetricsExport;
+use crate::semconv::{
+    BUILTIN, ErrorType, RUNTIME_TICK_DURATION, SPAN_PROCESSOR_PROCESSED, TICK_BOUNDS,
+};
 use crate::table::{KeyTable, TextTable};
+use crate::trace::{SpanKind, SpanRecord, SpanStore, TraceConfig, TraceContext};
 
 /// Default latency buckets: the 14 of the OpenTelemetry HTTP conventions, which start at 5 ms,
 /// and six below them.
@@ -163,6 +168,7 @@ pub(crate) enum Kind {
 enum LabelKind {
     /// Indexes `names`. A larger value is written as its decimal digits.
     Named(&'static [&'static str]),
+    Flag,
     Number,
     Text,
 }
@@ -192,6 +198,16 @@ impl Label {
             key,
             kind: LabelKind::Named(names),
             max,
+        }
+    }
+
+    /// `false` for 0 and `true` for 1.
+    #[must_use]
+    pub const fn flag(key: &'static str) -> Self {
+        Self {
+            key,
+            kind: LabelKind::Flag,
+            max: 1,
         }
     }
 
@@ -233,6 +249,9 @@ pub(crate) const fn is_series_of(index: usize, key: u64) -> bool {
 pub(crate) enum LabelValue {
     Absent,
     Name(&'static str),
+    /// A number that stands where a name could.
+    Code(u64),
+    Flag(bool),
     Number(u64),
     Text(u64),
 }
@@ -249,7 +268,8 @@ impl Field {
                     _ => LabelValue::Absent,
                 }
             }
-            LabelKind::Named(_) => LabelValue::Number(raw),
+            LabelKind::Named(_) => LabelValue::Code(raw),
+            LabelKind::Flag => LabelValue::Flag(raw != 0),
             _ if raw == 0 => LabelValue::Absent,
             LabelKind::Number => LabelValue::Number(raw),
             LabelKind::Text => LabelValue::Text(raw),
@@ -258,6 +278,7 @@ impl Field {
 }
 
 pub(crate) struct Metric<'a> {
+    pub(crate) name: &'static str,
     pub(crate) help: &'static str,
     /// Prometheus name with its unit, without `_total` or the like.
     pub(crate) prom_name: &'a str,
@@ -616,6 +637,7 @@ impl<'r, 'a> Registry<'r, 'a> {
         };
 
         *slot = Some(Metric {
+            name: new.name,
             help: new.help,
             prom_name,
             unit: new.unit,
@@ -744,7 +766,8 @@ impl<'a> Telemetry<'a> {
             .swap(true, Ordering::Relaxed);
         (!taken).then_some(ShardTelemetry {
             shared: self,
-            shard: shard.as_usize(),
+            shard,
+            spans: None,
             _one_thread: PhantomData,
         })
     }
@@ -753,6 +776,13 @@ impl<'a> Telemetry<'a> {
     #[must_use]
     pub const fn scrape(&'a self, format: TextFormat) -> Scrape<'a> {
         Scrape::new(self, format)
+    }
+
+    /// Starts writing the current values as OTLP. `started` is when counting began, and both
+    /// times are in nanoseconds since 1970.
+    #[must_use]
+    pub const fn export_metrics(&'a self, started: u64, now: u64) -> MetricsExport<'a> {
+        MetricsExport::new(self, started, now)
     }
 
     /// Value of a counter series, added up over all shards.
@@ -835,7 +865,8 @@ type OneThread = PhantomData<*mut ()>;
 #[derive(Clone, Copy)]
 pub struct ShardTelemetry<'a> {
     shared: &'a Telemetry<'a>,
-    shard: usize,
+    shard: ShardId,
+    pub(crate) spans: Option<&'a SpanStore<'a>>,
     _one_thread: OneThread,
 }
 
@@ -843,6 +874,7 @@ impl fmt::Debug for ShardTelemetry<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShardTelemetry")
             .field("shard", &self.shard)
+            .field("traces", &self.traces())
             .finish_non_exhaustive()
     }
 }
@@ -852,6 +884,73 @@ impl<'a> ShardTelemetry<'a> {
     #[inline]
     pub const fn shared(self) -> &'a Telemetry<'a> {
         self.shared
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn shard_id(self) -> ShardId {
+        self.shard
+    }
+
+    /// Records traces as well, in memory from the shard's own `arena`. Whatever is told to
+    /// observe with the result makes spans; [`Self::take_spans`] gets them out.
+    pub fn trace_in(self, arena: &mut Arena<'a>, cfg: &TraceConfig) -> Result<Self, AllocError> {
+        let queue_full = self.counter(SPAN_PROCESSOR_PROCESSED, [0, ErrorType::QueueFull as u64]);
+        Ok(Self {
+            spans: Some(SpanStore::new_in(
+                arena,
+                cfg,
+                self.shard.as_usize(),
+                queue_full,
+            )?),
+            ..self
+        })
+    }
+
+    /// Whether this shard records traces.
+    #[must_use]
+    #[inline]
+    pub const fn traces(self) -> bool {
+        self.spans.is_some()
+    }
+
+    /// Starts a span under `parent`, or a new trace if that is [`TraceContext::NONE`].
+    ///
+    /// Returns the context to pass on to whatever the span calls, and the span itself if it is
+    /// recorded. A shard that does not trace passes `parent` on.
+    #[must_use]
+    #[inline]
+    pub fn start_span<'p>(
+        self,
+        kind: SpanKind,
+        parent: TraceContext<'p>,
+        now: Instant,
+    ) -> (TraceContext<'p>, Option<SpanRecord<'a>>) {
+        self.spans
+            .map_or((parent, None), |spans| spans.start(kind, parent, now))
+    }
+
+    /// The context to pass on from a place under `parent` that gets no span.
+    ///
+    /// Under [`TraceContext::NONE`] that is a new trace which is not recorded, and neither is
+    /// anything called with it.
+    #[must_use]
+    pub fn skip_span(self, parent: TraceContext<'_>) -> TraceContext<'_> {
+        self.spans.map_or(parent, |spans| spans.skip(parent))
+    }
+
+    /// Spans that wait for [`Self::take_spans`].
+    #[must_use]
+    #[inline]
+    pub fn finished_spans(self) -> u32 {
+        self.spans.map_or(0, SpanStore::finished)
+    }
+
+    /// Ready once `count` spans wait for [`Self::take_spans`], or as many as half of all slots.
+    /// One task at a time can wait.
+    pub fn poll_spans(self, count: u32, cx: &Context<'_>) -> Poll<()> {
+        self.spans
+            .map_or(Poll::Pending, |spans| spans.poll_finished(count, cx))
     }
 
     /// This shard's part of the counter series with label values `labels`.
@@ -908,7 +1007,7 @@ impl<'a> ShardTelemetry<'a> {
         labels: [u64; N],
     ) -> (&'a Metric<'a>, &'a [AtomicU64]) {
         let (metric, row) = self.shared.locate(index, kind, labels);
-        let Some(cells) = self.shared.series(kind).row(self.shard, row) else {
+        let Some(cells) = self.shared.series(kind).row(self.shard.as_usize(), row) else {
             foreign_id()
         };
 

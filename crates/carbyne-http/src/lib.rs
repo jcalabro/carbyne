@@ -26,11 +26,13 @@ pub mod h2;
 pub mod hpack;
 pub mod hpack_table;
 mod observe;
+pub mod otlp;
 pub mod pool;
 pub mod router;
 pub mod semantics;
 pub mod server;
 pub mod telemetry;
+mod trace;
 pub mod transport;
 pub mod types;
 pub mod ws;
@@ -53,6 +55,7 @@ pub use h2::{
 pub use hpack::{
     HpackDecodeErr, HpackDecoder, HpackEncoder, HpackError, huffman_decode, huffman_encode,
 };
+pub use otlp::{OtlpConfig, OtlpExporter};
 pub use pool::{ConnPool, ConnPoolConfig, ConnPoolStats, Origin, PoolIo};
 pub use router::{
     MAX_ROUTE_PARAMS, MethodMask, RadixRouter, RouteError, RouteMatch, RouteParams, RouteResult,

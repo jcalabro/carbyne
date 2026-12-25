@@ -9,11 +9,11 @@
 use core::slice;
 
 use carbyne_bytes::{ByteBuf, InlineStr};
-use carbyne_collections::InlineVec;
+use carbyne_collections::{FullError, InlineVec};
 use carbyne_dns::DnsError;
-use carbyne_io::{IoPool, StreamBuf, TcpConn};
-use carbyne_ops::ShardTelemetry;
+use carbyne_io::{IoBuf, IoPool, StreamBuf, TcpConn};
 use carbyne_ops::semconv::ErrorType;
+use carbyne_ops::{ShardTelemetry, TraceContext};
 use carbyne_runtime::ShardCtx;
 use carbyne_sys::OsError;
 use carbyne_time::{Deadline, Duration};
@@ -26,8 +26,11 @@ use crate::h1::{
 use crate::h2::{H2Connection, H2ErrorCode, H2Event};
 use crate::observe::{Attempts, origin_of};
 use crate::pool::{Origin, format_origin_host};
+use crate::trace::sent_headers;
 use crate::transport::TransportError;
-use crate::types::{DEFAULT_MAX_HEADERS, Headers, HttpLimits, Method, StatusCode, Version};
+use crate::types::{
+    DEFAULT_MAX_HEADERS, Headers, HttpLimits, Method, StatusCode, Version, WellKnownHeader,
+};
 
 /// Error returned by HTTP/1.x, HTTP/2, or HTTPS client requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,7 +124,8 @@ pub struct ClientRequest<'a> {
     pub body: &'a [u8],
     pub limits: HttpLimits,
     pub timeout: Duration,
-    pub tel: Option<ShardTelemetry<'a>>,
+    pub tel: Option<&'a ShardTelemetry<'a>>,
+    pub parent: Option<&'a TraceContext<'a>>,
 }
 
 impl<'a> ClientRequest<'a> {
@@ -156,6 +160,7 @@ impl<'a> ClientRequest<'a> {
             limits: HttpLimits::STANDARD,
             timeout: Duration::from_nanos(5_000_000_000),
             tel: None,
+            parent: None,
         }
     }
 
@@ -238,11 +243,21 @@ impl<'a> ClientRequest<'a> {
         self
     }
 
-    /// Reports this request as `http.client.request.duration`, under the server that
-    /// [`Self::host`] names. Not needed for requests through an observed [`crate::ConnPool`].
+    /// Makes this request part of a trace, such as that of the request which caused it, from
+    /// [`crate::Request::trace`]. The server is told about it.
     #[must_use]
     #[inline]
-    pub const fn observe(mut self, tel: ShardTelemetry<'a>) -> Self {
+    pub const fn parent(mut self, parent: &'a TraceContext<'a>) -> Self {
+        self.parent = Some(parent);
+        self
+    }
+
+    /// Reports this request as `http.client.request.duration` and as a span, under the server
+    /// that [`Self::host`] names. Not needed for requests through an observed
+    /// [`crate::ConnPool`].
+    #[must_use]
+    #[inline]
+    pub const fn observe(mut self, tel: &'a ShardTelemetry<'a>) -> Self {
         self.tel = Some(tel);
         self
     }
@@ -253,6 +268,7 @@ impl<'a> ClientRequest<'a> {
 pub struct ClientResponse {
     pub version: Version,
     pub status: StatusCode,
+    /// The first eight that are short enough, and `Retry-After` even if it comes later.
     pub headers: InlineVec<(InlineStr<32>, InlineStr<96>), 8>,
     pub body_len: usize,
     pub keep_alive: bool,
@@ -283,58 +299,85 @@ impl TransportRef<'_, '_> {
         matches!(self, Self::Tls(_))
     }
 
-    async fn send_iobuf<'a>(
+    const fn conn(&self) -> &TcpConn {
+        match self {
+            Self::Plain(conn) => conn,
+            Self::Tls(tls) => tls.tcp(),
+        }
+    }
+
+    fn send_iobuf<'a>(
         &mut self,
         ctx: ShardCtx<'a>,
         pool: &'a IoPool<'a>,
-        tx_buf: carbyne_io::IoBuf<'a>,
+        tx_buf: IoBuf<'a>,
         deadline: Option<Deadline>,
-    ) -> (Result<(), ClientError>, carbyne_io::IoBuf<'a>) {
-        match self {
-            Self::Plain(conn) => {
-                let (res, returned) = ctx.send_all(conn, tx_buf, deadline).await;
-                (res.map_err(|e| ClientError::Io(e.err)), returned)
-            }
-            Self::Tls(tls) => {
-                let res = tls
-                    .write_all(ctx, pool, tx_buf.as_slice(), deadline)
-                    .await
-                    .map_err(ClientError::from);
-                (res, tx_buf)
+    ) -> impl Future<Output = (Result<(), ClientError>, IoBuf<'a>)> {
+        async move {
+            match self {
+                Self::Plain(conn) => {
+                    let (res, returned) = ctx.send_all(conn, tx_buf, deadline).await;
+                    (res.map_err(|e| ClientError::Io(e.err)), returned)
+                }
+                Self::Tls(tls) => {
+                    let res = tls
+                        .write_all(ctx, pool, tx_buf.as_slice(), deadline)
+                        .await
+                        .map_err(ClientError::from);
+                    (res, tx_buf)
+                }
             }
         }
     }
 
-    async fn recv_into_stream<'a>(
+    fn recv_into_stream<'a>(
         &mut self,
         ctx: ShardCtx<'a>,
         pool: &'a IoPool<'a>,
         stream: &mut StreamBuf<'a>,
         deadline: Option<Deadline>,
-    ) -> Result<usize, ClientError> {
-        match self {
-            Self::Plain(conn) => ctx
-                .recv_into_stream(conn, stream, deadline)
-                .await
-                .map_err(ClientError::Io),
-            Self::Tls(tls) => tls
-                .read_into_stream(ctx, pool, stream, deadline)
-                .await
-                .map_err(ClientError::from),
+    ) -> impl Future<Output = Result<usize, ClientError>> {
+        async move {
+            match self {
+                Self::Plain(conn) => ctx
+                    .recv_into_stream(conn, stream, deadline)
+                    .await
+                    .map_err(ClientError::Io),
+                Self::Tls(tls) => tls
+                    .read_into_stream(ctx, pool, stream, deadline)
+                    .await
+                    .map_err(ClientError::from),
+            }
         }
     }
 }
 
 pub(crate) type CapturedRespHeaders = InlineVec<(InlineStr<32>, InlineStr<96>), 8>;
 
+/// Keeps a response header, if there is room. `Retry-After` always gets some: whoever sends the
+/// request again has to know it.
+fn capture(out: &mut CapturedRespHeaders, name: &str, value: Option<&str>) {
+    if let Ok(name) = InlineStr::try_from_str(name)
+        && let Some(value) = value
+        && let Ok(value) = InlineStr::try_from_str(value)
+        && let Err(FullError(header)) = out.try_push((name, value))
+        && header.0.as_str() == WellKnownHeader::RetryAfter.as_str()
+        && let Some(last) = out.as_mut_slice().last_mut()
+    {
+        *last = header;
+    }
+}
+
 #[inline(never)]
-fn encode_h1_req_initial(
-    tx_buf: &mut carbyne_io::IoBuf<'_>,
+fn encode_h1_req_initial<'a>(
+    pool: &'a IoPool<'a>,
     default_origin: Option<Origin<'_>>,
     req: &ClientRequest<'_>,
-) -> Result<usize, ClientError> {
-    let empty = Headers::<DEFAULT_MAX_HEADERS>::new();
-    let hdrs = req.headers.unwrap_or(&empty);
+    trace: &TraceContext<'_>,
+) -> Result<(IoBuf<'a>, usize), ClientError> {
+    let mut tx_buf = pool.acquire_one().ok_or(ClientError::PoolExhausted)?;
+    let traceparent = trace.traceparent();
+    let hdrs = &sent_headers(req.headers, trace, &traceparent);
     let body_len = if req.body.is_empty()
         && matches!(req.method, Method::Get | Method::Head | Method::Delete)
     {
@@ -375,20 +418,22 @@ fn encode_h1_req_initial(
         let _ = tx_buf.put_slice(req.body.get(..inline_take).unwrap_or(&[]));
     }
 
-    Ok(inline_take)
+    Ok((tx_buf, inline_take))
 }
 
 #[inline(never)]
-fn encode_h2_req_initial(
-    tx_buf: &mut carbyne_io::IoBuf<'_>,
+fn encode_h2_req_initial<'a>(
+    pool: &'a IoPool<'a>,
     h2: &mut H2Connection,
     send_preface: bool,
     is_tls: bool,
     default_origin: Option<Origin<'_>>,
     req: &ClientRequest<'_>,
-) -> Result<(u32, usize), ClientError> {
-    let empty = Headers::<DEFAULT_MAX_HEADERS>::new();
-    let hdrs = req.headers.unwrap_or(&empty);
+    trace: &TraceContext<'_>,
+) -> Result<(IoBuf<'a>, u32, usize), ClientError> {
+    let mut tx_buf = pool.acquire_one().ok_or(ClientError::PoolExhausted)?;
+    let traceparent = trace.traceparent();
+    let hdrs = &sent_headers(req.headers, trace, &traceparent);
     let fallback_host = if req.host.is_none() {
         match default_origin {
             Some(orig) => Some(format_origin_host(orig)?),
@@ -409,7 +454,7 @@ fn encode_h2_req_initial(
     };
 
     tx_buf.clear();
-    tx_buf.write_with(|out| -> Result<(u32, usize), ClientError> {
+    let (stream_id, sent) = tx_buf.write_with(|out| -> Result<(u32, usize), ClientError> {
         if send_preface {
             h2.write_initial_preface(out)
                 .map_err(|_| ClientError::Capacity)?;
@@ -429,26 +474,28 @@ fn encode_h2_req_initial(
         };
 
         Ok((sid, sent))
-    })
+    })?;
+    Ok((tx_buf, stream_id, sent))
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn h1_request_transport_inner<'a>(
     ctx: ShardCtx<'a>,
     transport: &mut TransportRef<'_, '_>,
     pool: &'a IoPool<'a>,
     default_origin: Option<Origin<'_>>,
     req: &ClientRequest<'_>,
+    trace: TraceContext<'_>,
     mut resp_hdrs_out: Option<&mut CapturedRespHeaders>,
     resp_body_out: &mut ByteBuf<'_>,
 ) -> impl Future<Output = Result<(Version, StatusCode, usize, bool), ClientError>> {
+    // Encode request head (and body if it fits) with zero copies. Out here, the future does not
+    // have to hold what only this needs.
+    let encoded = encode_h1_req_initial(pool, default_origin, req, &trace);
     async move {
-        let mut tx_buf = pool.acquire_one().ok_or(ClientError::PoolExhausted)?;
+        let (mut tx_buf, mut body_off) = encoded?;
         let rx_buf = pool.acquire_one().ok_or(ClientError::PoolExhausted)?;
         let deadline = Deadline::after(ctx.now(), req.timeout);
-
-        // Encode request head (and body if it fits) directly into `tx_buf` with zero copies.
-        let mut body_off = encode_h1_req_initial(&mut tx_buf, default_origin, req)?;
 
         // Single send loop handles both initial head(+body) buffer and any remaining body chunks.
         loop {
@@ -595,23 +642,18 @@ pub(crate) fn h2_request_transport_inner<'a>(
     send_preface: bool,
     default_origin: Option<Origin<'_>>,
     req: &ClientRequest<'_>,
+    trace: TraceContext<'_>,
     mut resp_headers_out: Option<&mut CapturedRespHeaders>,
     resp_body_out: &mut ByteBuf<'_>,
 ) -> impl Future<Output = Result<(Version, StatusCode, usize, bool), ClientError>> {
+    // Encode preface (first call only) + HEADERS + initial DATA.
+    let is_tls = transport.is_tls();
+    let encoded =
+        encode_h2_req_initial(pool, h2, send_preface, is_tls, default_origin, req, &trace);
     async move {
-        let mut tx_buf = pool.acquire_one().ok_or(ClientError::PoolExhausted)?;
+        let (mut tx_buf, stream_id, mut body_sent) = encoded?;
         let rx_buf = pool.acquire_one().ok_or(ClientError::PoolExhausted)?;
         let deadline = Deadline::after(ctx.now(), req.timeout);
-
-        // Encode preface (first call only) + HEADERS + initial DATA directly into `tx_buf`.
-        let (stream_id, mut body_sent) = encode_h2_req_initial(
-            &mut tx_buf,
-            h2,
-            send_preface,
-            transport.is_tls(),
-            default_origin,
-            req,
-        )?;
 
         // Single send loop for initial preface/headers/data plus any remaining body chunks.
         loop {
@@ -699,17 +741,8 @@ pub(crate) fn h2_request_transport_inner<'a>(
                                                     out_h.clear();
                                                     if let Some(rh) = h2.last_response_headers() {
                                                         for (k, v) in rh.iter_headers() {
-                                                            if let Ok(nk) =
-                                                                InlineStr::<32>::try_from_str(k)
-                                                                && let Ok(vs) =
-                                                                    core::str::from_utf8(v)
-                                                                && let Ok(vk) =
-                                                                    InlineStr::<96>::try_from_str(
-                                                                        vs,
-                                                                    )
-                                                            {
-                                                                let _ = out_h.try_push((nk, vk));
-                                                            }
+                                                            let v = core::str::from_utf8(v);
+                                                            capture(out_h, k, v.ok());
                                                         }
                                                     }
                                                 }
@@ -790,7 +823,9 @@ fn exchange<'a>(
 ) -> impl Future<Output = Result<ClientResponse, ClientError>> {
     async move {
         let origin = origin_of(req, transport.is_tls());
-        let mut attempt = Attempts::start(ctx, req.tel, origin, slice::from_ref(req));
+        let mut attempt = Attempts::<1>::start(ctx, req.tel, origin, slice::from_ref(req), 0);
+        attempt.connected(Some(transport.conn()));
+        let trace = attempt.place(0);
         let mut headers = InlineVec::new();
         let captured = Some(&mut headers);
         let done = match h2 {
@@ -803,6 +838,7 @@ fn exchange<'a>(
                     send_preface,
                     None,
                     req,
+                    trace,
                     captured,
                     resp_body_out,
                 )
@@ -815,6 +851,7 @@ fn exchange<'a>(
                     pool,
                     None,
                     req,
+                    trace,
                     captured,
                     resp_body_out,
                 )
@@ -921,7 +958,8 @@ pub async fn https2_request_batch<'a>(
         .first()
         .map_or(Origin::https("", 0), |r| origin_of(r, true));
     let tel = reqs.iter().find_map(|r| r.tel);
-    let mut attempts = Attempts::start(ctx, tel, origin, reqs);
+    let mut attempts = Attempts::start(ctx, tel, origin, reqs, 0);
+    attempts.connected(Some(tls.tcp()));
     https2_request_batch_inner(
         ctx,
         tls,
@@ -940,15 +978,16 @@ pub async fn https2_request_batch<'a>(
 
 #[inline(never)]
 fn encode_h2_batch_item(
-    tx_buf: &mut carbyne_io::IoBuf<'_>,
+    tx_buf: &mut IoBuf<'_>,
     h2: &mut H2Connection,
     preface_pending: &mut bool,
     default_origin: Option<Origin<'_>>,
     req: &ClientRequest<'_>,
+    trace: &TraceContext<'_>,
 ) -> Result<(u32, usize), ClientError> {
     tx_buf.write_with(|out| -> Result<(u32, usize), ClientError> {
-        let empty = Headers::<DEFAULT_MAX_HEADERS>::new();
-        let hdrs = req.headers.unwrap_or(&empty);
+        let traceparent = trace.traceparent();
+        let hdrs = &sent_headers(req.headers, trace, &traceparent);
         let fallback_host = if req.host.is_none() {
             match default_origin {
                 Some(orig) => Some(format_origin_host(orig)?),
@@ -1000,7 +1039,7 @@ pub(crate) fn https2_request_batch_inner<'a>(
     send_preface: bool,
     default_origin: Option<Origin<'_>>,
     reqs: &[ClientRequest<'_>],
-    attempts: &mut Attempts<'_, '_>,
+    attempts: &mut Attempts<'_, '_, MAX_H2_BATCH_STREAMS>,
     statuses_out: &mut [StatusCode],
     bodies_out: &mut [ByteBuf<'_>],
 ) -> impl Future<Output = Result<usize, ClientError>> {
@@ -1046,8 +1085,15 @@ pub(crate) fn https2_request_batch_inner<'a>(
                 tx_buf.clear();
             }
 
-            let (sid, sent) =
-                encode_h2_batch_item(&mut tx_buf, h2, &mut preface_pending, default_origin, req)?;
+            let trace = &attempts.place(idx);
+            let (sid, sent) = encode_h2_batch_item(
+                &mut tx_buf,
+                h2,
+                &mut preface_pending,
+                default_origin,
+                req,
+                trace,
+            )?;
             if let Some(slot) = stream_ids.get_mut(idx) {
                 *slot = sid;
             }
@@ -1283,12 +1329,7 @@ fn step_parse_resp_head_sync(
                 if let Some(out) = out_hdrs {
                     out.clear();
                     for h in head.headers.as_slice() {
-                        if let Ok(nk) = InlineStr::<32>::try_from_str(h.name.as_str())
-                            && let Some(vs) = h.value.as_str()
-                            && let Ok(vk) = InlineStr::<96>::try_from_str(vs)
-                        {
-                            let _ = out.try_push((nk, vk));
-                        }
+                        capture(out, h.name.as_str(), h.value.as_str());
                     }
                 }
 

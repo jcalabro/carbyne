@@ -11,15 +11,70 @@ use carbyne_collections::CapError;
 use crate::metrics::{Kind, LabelValue, Metric, Telemetry, is_series_of};
 use crate::table::MAX_TEXT_BYTES;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Attributes that [`Scrape`] adds to the process itself.
+/// Attributes that carbyne adds to the process itself.
 pub(crate) const RESOURCE_KEYS: [&str; 4] = [
     "service.name",
     "telemetry.sdk.language",
     "telemetry.sdk.name",
     "telemetry.sdk.version",
 ];
+
+/// All attributes of the process.
+pub(crate) fn resource<'a>(tel: &Telemetry<'a>) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let own = [tel.service, "rust", "carbyne", VERSION];
+    RESOURCE_KEYS
+        .into_iter()
+        .zip(own)
+        .chain(tel.resource.iter().copied())
+}
+
+/// Position among the series of a registry.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Cursor {
+    pub(crate) metric: usize,
+    /// Zero for the metric's fixed series, then one more than the slot in the key table.
+    pub(crate) series: usize,
+}
+
+impl Cursor {
+    /// Moves to the first series that has something to show, from the current one on. `None`
+    /// after the last.
+    pub(crate) fn seek<'a>(&mut self, tel: &'a Telemetry<'a>) -> Option<&'a Metric<'a>> {
+        while let Some(metric) = tel.metric(self.metric) {
+            let keys = &tel.series(metric.kind).keys;
+            let last = if metric.fields.is_empty() {
+                0
+            } else {
+                keys.slot_count()
+            };
+            while self.series <= last {
+                let shown = match self.series.checked_sub(1) {
+                    None => metric.row_used(),
+                    Some(slot) => {
+                        let key = keys.key(slot);
+                        is_series_of(self.metric, key)
+                            && metric.fields.iter().all(|f| match f.value(key) {
+                                LabelValue::Text(n) => tel.texts.is_ready(n),
+                                _ => true,
+                            })
+                    }
+                };
+                if shown {
+                    return Some(metric);
+                }
+
+                self.series += 1;
+            }
+
+            self.metric += 1;
+            self.series = 0;
+        }
+
+        None
+    }
+}
 
 /// Text format of a scrape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -56,10 +111,9 @@ pub struct Scrape<'a> {
     tel: &'a Telemetry<'a>,
     format: TextFormat,
     stage: Stage,
-    metric: usize,
-    headed: bool,
-    /// Zero for the metric's fixed series, then one more than the slot in the key table.
-    series: usize,
+    at: Cursor,
+    /// Metrics whose header is written, whether they had one or not.
+    headed: usize,
     line: usize,
     /// Samples in the buckets already written. Each bucket is read once, so the counts of a
     /// series agree with each other while shards keep recording.
@@ -84,9 +138,11 @@ impl<'a> Scrape<'a> {
             tel,
             format,
             stage: Stage::Target,
-            metric: 0,
-            headed: false,
-            series: 0,
+            at: Cursor {
+                metric: 0,
+                series: 0,
+            },
+            headed: 0,
             line: 0,
             counted: 0,
         }
@@ -120,20 +176,20 @@ impl<'a> Scrape<'a> {
                 self.stage = Stage::Metrics;
             }
             Stage::Metrics => {
-                if self.line == 0 {
-                    self.seek();
+                if self.line == 0 && self.at.seek(self.tel).is_none() {
+                    self.stage = Stage::End;
+                    return Ok(());
                 }
 
-                let Some(metric) = self.tel.metric(self.metric) else {
-                    self.stage = Stage::End;
+                let Some(metric) = self.tel.metric(self.at.metric) else {
                     return Ok(());
                 };
 
-                if self.headed {
+                if self.headed > self.at.metric {
                     self.put_line(metric, out, labels)?;
                 } else {
                     self.put_header(metric, out)?;
-                    self.headed = true;
+                    self.headed = self.at.metric + 1;
                 }
             }
             Stage::End => {
@@ -149,40 +205,6 @@ impl<'a> Scrape<'a> {
         Ok(())
     }
 
-    /// Moves to the first series that has something to show, from the current one on.
-    fn seek(&mut self) {
-        while let Some(metric) = self.tel.metric(self.metric) {
-            let keys = &self.tel.series(metric.kind).keys;
-            let last = if metric.fields.is_empty() {
-                0
-            } else {
-                keys.slot_count()
-            };
-            while self.series <= last {
-                let shown = match self.series.checked_sub(1) {
-                    None => metric.row_used(),
-                    Some(slot) => {
-                        let key = keys.key(slot);
-                        is_series_of(self.metric, key)
-                            && metric.fields.iter().all(|f| match f.value(key) {
-                                LabelValue::Text(n) => self.tel.texts.is_ready(n),
-                                _ => true,
-                            })
-                    }
-                };
-                if shown {
-                    return;
-                }
-
-                self.series += 1;
-            }
-
-            self.metric += 1;
-            self.series = 0;
-            self.headed = false;
-        }
-    }
-
     fn put_target(&self, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
         put(
             out,
@@ -196,9 +218,7 @@ impl<'a> Scrape<'a> {
         put(out, "target_info")?;
 
         let mut sep = b'{';
-        let values = [self.tel.service, "rust", "carbyne", VERSION];
-        let own = RESOURCE_KEYS.into_iter().zip(values);
-        for (key, value) in own.chain(self.tel.resource.iter().copied()) {
+        for (key, value) in resource(self.tel) {
             put_label(out, &mut sep, key, value)?;
         }
 
@@ -248,7 +268,7 @@ impl<'a> Scrape<'a> {
         labels: &mut Written,
     ) -> Result<(), CapError> {
         let table = self.tel.series(metric.kind);
-        let row = table.row_of(metric, self.series.checked_sub(1));
+        let row = table.row_of(metric, self.at.series.checked_sub(1));
         let buckets = metric.bounds.len() + 1;
         let is_bucket = metric.kind == Kind::Histogram && self.line < buckets;
         let (suffix, last) = match metric.kind {
@@ -317,7 +337,7 @@ impl<'a> Scrape<'a> {
 
         put(out, "\n")?;
         if last {
-            self.series += 1;
+            self.at.series += 1;
             self.line = 0;
             self.counted = 0;
             *labels = None;
@@ -332,19 +352,22 @@ impl<'a> Scrape<'a> {
     /// Writes `{` and every label but `le`, leaving the brace open.
     fn put_labels(&self, metric: &Metric<'_>, out: &mut ByteBuf<'_>) -> Result<(), CapError> {
         let mut sep = b'{';
-        if let Some(slot) = self.series.checked_sub(1) {
+        if let Some(slot) = self.at.series.checked_sub(1) {
             let key = self.tel.series(metric.kind).keys.key(slot);
             for field in metric.fields {
                 let name = field.label.key;
                 match field.value(key) {
                     LabelValue::Absent => {}
                     LabelValue::Name(value) => put_label(out, &mut sep, name, value)?,
+                    LabelValue::Flag(value) => {
+                        put_label(out, &mut sep, name, if value { "true" } else { "false" })?;
+                    }
                     LabelValue::Text(number) => {
                         let mut buf = [0u8; MAX_TEXT_BYTES];
                         let value = self.tel.texts.read(number, &mut buf).unwrap_or("");
                         put_label(out, &mut sep, name, value)?;
                     }
-                    LabelValue::Number(value) => {
+                    LabelValue::Number(value) | LabelValue::Code(value) => {
                         put_label(out, &mut sep, name, "")?;
                         out.truncate(out.len() - 1);
                         let _ = out.put_dec_u64(value)?;

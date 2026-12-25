@@ -9,6 +9,7 @@
 //!   (positional `[port] [shards]` is also supported; defaults: `127.0.0.1:8080`, `4` shards)
 //!
 //! Prometheus scrapes `GET /metrics` on a port of its own, `--metrics-port` (default `9464`).
+//! `--otlp http://127.0.0.1:4318` also sends metrics and traces to an OpenTelemetry collector.
 //!
 //! Routes:
 //!   `GET  /`           -> `200 OK` `"hello from carbyne-http\n"`
@@ -26,23 +27,26 @@ mod os_server {
     use core::fmt::Write as _;
     use core::mem::MaybeUninit;
     use core::num::{NonZeroU16, NonZeroU32};
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use carbyne_alloc::{Arena, MemoryMap};
     use carbyne_bytes::{ByteBuf, InlineStr};
     use carbyne_cli::{ParseOutcome, cli_args, format_error};
     use carbyne_collections::InlineVec;
     use carbyne_crypto::Ed25519SigningKey;
+    use carbyne_dns::OsSocketFactory;
     use carbyne_encoding::base64;
     use carbyne_encoding::json::{JsonError, JsonReader, JsonWriter};
     use carbyne_http::{
-        HttpServer, HttpTransport, RadixRouter, Request, ResponseBuilder, RouteParams,
-        ServerConfig, ServerPools, StatusCode, WellKnownHeader, WsCloseCode, WsLimits,
-        WsMessageKind, serve_metrics,
+        HttpServer, HttpTransport, OtlpConfig, OtlpExporter, PoolIo, RadixRouter, Request,
+        ResponseBuilder, RouteParams, ServerConfig, ServerPools, StatusCode, WellKnownHeader,
+        WsCloseCode, WsLimits, WsMessageKind, serve_metrics,
     };
     use carbyne_io::{IoPoolConfig, TcpListenerCap, bind_tcp_listener, tcp_peer_addr};
     use carbyne_net::{IpAddr, IpNet, IpPrefixTrie, Ipv4Addr, SocketAddr, SocketAddrV4};
-    use carbyne_ops::{CounterId, Registry, RegistryConfig, RegistryError, Telemetry};
+    use carbyne_ops::{
+        CounterId, Registry, RegistryConfig, RegistryError, Sampler, Telemetry, TraceConfig,
+    };
     use carbyne_rand::{SecureRng, Seed};
     #[cfg(not(target_os = "ios"))]
     use carbyne_runtime::signal::{Signal, SignalCap, SignalSet};
@@ -54,7 +58,7 @@ mod os_server {
         OpenFlags, ResolveMode, close as close_fd, open_at, read as read_fd, write as write_fd,
     };
     use carbyne_sys::topology::MAX_SHARDS;
-    use carbyne_sys::{Fd, OsError, PageFaults, ProcessArgs};
+    use carbyne_sys::{Fd, OsError, PageFaults, ProcessArgs, ShardId};
     use carbyne_time::{Clock, Duration, OsClock, UnixTimestamp};
     use carbyne_tls::{
         ArenaTlsExt, CertBuilderParams, ServerConfig as TlsServerConfig, TlsIdentity,
@@ -63,8 +67,16 @@ mod os_server {
 
     static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
+    /// Shards that still send spans, and whether all have finished. The last report of the
+    /// metrics waits for that, so that it has every count.
+    static EXPORTING: AtomicU32 = AtomicU32::new(0);
+    static EXPORTED: AtomicBool = AtomicBool::new(false);
+
     /// Per-shard allowance for what this binary carves besides `ServerPools`.
     const APP_MISC_BYTES: usize = 1024 * 1024;
+
+    /// Per-shard memory for `--otlp`: 2,048 spans and two requests.
+    const OTLP_BYTES: usize = 3 * 1024 * 1024;
 
     /// Period between per-shard memory-ledger snapshots.
     const LEDGER_INTERVAL_NS: u64 = 250_000_000;
@@ -219,6 +231,14 @@ mod os_server {
             /// Port for Prometheus scrapes of /metrics (0 for ephemeral, default 9464)
             #[arg(opt, value_name = "PORT")]
             metrics_port: Option<u16>,
+
+            /// Send metrics and traces to the OpenTelemetry collector at URL, http and by IP address
+            #[arg(opt, value_name = "URL")]
+            otlp: Option<&'a str>,
+
+            /// Percentage of requests to trace with --otlp (default 1)
+            #[arg(opt, value_name = "PCT")]
+            trace_pct: Option<u32>,
 
             /// Number of worker shards
             #[arg(opt, short = 's', long = "shards", value_name = "N")]
@@ -854,6 +874,27 @@ mod os_server {
 
         let parsed_cidr: Option<IpNet> = opts.allow_cidr;
 
+        let Ok(seed) = Seed::from_os() else {
+            let _ = carbyne_sys::write_stderr_all(b"the OS gave no random numbers\n");
+            return 1;
+        };
+        let otlp_cfg = opts.otlp.map(|url| {
+            OtlpConfig::new(seed.derive(b"otlp", 0), url)
+                .filter(|cfg| !cfg.origin.tls && IpAddr::parse_str(cfg.origin.host).is_ok())
+        });
+        if matches!(otlp_cfg, Some(None)) {
+            let _ = carbyne_sys::write_stderr_all(
+                b"--otlp needs a URL like http://127.0.0.1:4318, with an IP address\n",
+            );
+            return 2;
+        }
+
+        let otlp_cfg = otlp_cfg.flatten();
+        let trace_cfg = TraceConfig::new(
+            seed.derive(b"trace", 0),
+            Sampler::parent_or_ratio(f64::from(opts.trace_pct.unwrap_or(1)) / 100.0),
+        );
+
         let mut cfg = ShardedConfig::for_args(
             &args,
             max_shards,
@@ -888,6 +929,7 @@ mod os_server {
             runtime_bytes
                 .saturating_add(plan.pools.arena_bytes(&srv_cfg))
                 .saturating_add(APP_MISC_BYTES)
+                .saturating_add(if otlp_cfg.is_some() { OTLP_BYTES } else { 0 })
                 .next_multiple_of(2 * 1024 * 1024)
         };
 
@@ -978,10 +1020,16 @@ mod os_server {
                     let _ = carbyne_sys::write_stdout_all(msg.as_bytes());
                 }
 
-                let tel = metrics
+                let mut tel = metrics
                     .telemetry
                     .claim(shard.shard_id())
                     .ok_or_else(OsError::invalid_input)?;
+                if otlp_cfg.is_some() {
+                    tel = tel
+                        .trace_in(shard.arena_mut(), &trace_cfg)
+                        .map_err(|_| OsError::out_of_memory())?;
+                }
+
                 let (requests, denied) = (
                     tel.counter(metrics.requests, []),
                     tel.counter(metrics.denied, []),
@@ -1201,6 +1249,34 @@ mod os_server {
                     ));
                 }
 
+                // Set once this shard's connections are done, so that their spans still go out.
+                let conns_done: &_ = shard
+                    .arena_mut()
+                    .alloc_val(AtomicBool::new(false))
+                    .map_err(|_| OsError::out_of_memory())?;
+                if let Some(cfg) = otlp_cfg {
+                    let io = PoolIo::new(ctx, io_pool, &OsSocketFactory, clock_ref);
+                    let spans = OtlpExporter::spans_in(shard.arena_mut(), tel, cfg)
+                        .and_then(|e| shard.arena_mut().alloc_val(e))
+                        .map_err(|_| OsError::out_of_memory())?;
+                    let spawned = shard.spawn(async move {
+                        spans.run(io, Some(conns_done)).await;
+                        if EXPORTING.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            EXPORTED.store(true, Ordering::Release);
+                        }
+                    });
+                    if spawned.is_ok() {
+                        let _ = EXPORTING.fetch_add(1, Ordering::Relaxed);
+                    }
+
+                    if shard.shard_id() == ShardId::ZERO {
+                        let metrics = OtlpExporter::metrics_in(shard.arena_mut(), tel, cfg)
+                            .and_then(|e| shard.arena_mut().alloc_val(e))
+                            .map_err(|_| OsError::out_of_memory())?;
+                        let _ = shard.spawn(metrics.run(io, Some(&EXPORTED)));
+                    }
+                }
+
                 if let Some(fd) = ledger_fd {
                     let ledger = shard.arena_mut().ledger();
                     let sid = shard.shard_id().as_u16();
@@ -1377,6 +1453,7 @@ mod os_server {
                         }
 
                         let _ = listener;
+                        conns_done.store(true, Ordering::Release);
                     });
                 } else if let Some(tls_cfg) = tls_cfg_opt {
                     let mut rng = SecureRng::from_os()?;
@@ -1393,6 +1470,7 @@ mod os_server {
                                 handler,
                             )
                             .await;
+                        conns_done.store(true, Ordering::Release);
                     });
                 } else {
                     let _ = shard.spawn(async move {
@@ -1406,6 +1484,7 @@ mod os_server {
                                 handler,
                             )
                             .await;
+                        conns_done.store(true, Ordering::Release);
                     });
                 }
 

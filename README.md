@@ -85,7 +85,7 @@ Every crate in the workspace has API docs on docs.rs:
 | [carbyne-text](https://docs.rs/carbyne-text) | String search, UTF-8 validation, float codecs, and `SourceSpan` |
 | [carbyne-encoding](https://docs.rs/carbyne-encoding) | Base/varint, JSON, TOML, YAML 1.2, CBOR, and CSV codecs |
 | [carbyne-compress](https://docs.rs/carbyne-compress) | LZ4, Deflate/Gzip, Zstd, and USTAR/PAX tar |
-| [carbyne-ops](https://docs.rs/carbyne-ops) | Per-shard metrics, Prometheus and OpenMetrics text, histograms, rate limiters, backoff, and circuit breakers |
+| [carbyne-ops](https://docs.rs/carbyne-ops) | Per-shard metrics and trace spans, Prometheus and OpenTelemetry encoding, histograms, rate limiters, backoff, and circuit breakers |
 | [carbyne-debug](https://docs.rs/carbyne-debug) | Hexdump, diffs, and ELF64/DWARF viewer |
 | [carbyne-cli](https://docs.rs/carbyne-cli) | Arg parser, SemVer, ANSI styling, tables/sparklines, and config |
 | [carbyne-io](https://docs.rs/carbyne-io) | Batch completion I/O and `Lease`-owned DMA buffers |
@@ -94,7 +94,7 @@ Every crate in the workspace has API docs on docs.rs:
 | [carbyne-crypto](https://docs.rs/carbyne-crypto) | Constant-time classical and post-quantum cryptography |
 | [carbyne-dns](https://docs.rs/carbyne-dns) | Async cached DNS stub resolver |
 | [carbyne-tls](https://docs.rs/carbyne-tls) | Post-quantum TLS 1.3 and X.509 verifier |
-| [carbyne-http](https://docs.rs/carbyne-http) | HTTP/1.0, HTTP/1.1, and HTTP/2 server, client, and router |
+| [carbyne-http](https://docs.rs/carbyne-http) | HTTP/1.0, HTTP/1.1, and HTTP/2 server, client, and router, and exporters for metrics and traces |
 | [carbyne-storage](https://docs.rs/carbyne-storage) | Crash-safe checksummed WAL and atomic checkpoints |
 | [carbyne-sim](https://docs.rs/carbyne-sim) | Deterministic cluster simulator, fault injection, and shrinker |
 

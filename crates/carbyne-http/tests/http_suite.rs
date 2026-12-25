@@ -45,6 +45,16 @@ use carbyne_time::UnixTimestamp;
 #[cfg(not(miri))]
 use carbyne_time::{Deadline, Duration, ManualClock};
 
+#[cfg(not(miri))]
+mod http_otlp;
+#[cfg(not(miri))]
+mod http_trace;
+#[cfg(not(miri))]
+#[path = "../../carbyne-ops/tests/otlp_reader.rs"]
+mod otlp_reader;
+#[cfg(not(miri))]
+mod span_lines;
+
 carbyne_sys::entry!(main);
 
 const fn check(cond: bool, code: i32) -> Result<(), i32> {
@@ -503,8 +513,45 @@ fn test_hpack_and_h2_invariants() -> Result<(), i32> {
         231,
     )?;
 
+    test_h2_unindexed_headers(limits)?;
+
     // 3. HTTP/2 CVE & protocol error matrix (separate frame to keep stack lean).
     test_h2_cves(limits)
+}
+
+/// Secrets never enter the compression table, where a guess could be told from its size. Trace
+/// headers do not either, since no later request has the same.
+fn test_h2_unindexed_headers(limits: HttpLimits) -> Result<(), i32> {
+    for (name, indexed) in [
+        ("user-agent", true),
+        ("x-custom", true),
+        ("authorization", false),
+        ("cookie", false),
+        ("set-cookie", false),
+        ("proxy-authorization", false),
+        ("traceparent", false),
+        ("tracestate", false),
+    ] {
+        let mut client = H2Connection::new(H2Role::Client, limits);
+        let mut headers = Headers::<DEFAULT_MAX_HEADERS>::new();
+        let mut sent = [0; 3];
+        for len in &mut sent {
+            let mut raw = [const { MaybeUninit::<u8>::uninit() }; 512];
+            let mut out = ByteBuf::from_uninit_slice(&mut raw);
+            let _ = client
+                .send_request_headers(Method::Get, "http", "a.test", "/", &headers, true, &mut out)
+                .map_err(|_| 232)?;
+            *len = out.len();
+            if headers.is_empty() {
+                headers.append(name, "0af7651916cd43dd").map_err(|_| 233)?;
+            }
+        }
+
+        let [_, first, second] = sent;
+        check((second < first) == indexed, 234)?;
+    }
+
+    Ok(())
 }
 
 fn test_h2_cves(limits: HttpLimits) -> Result<(), i32> {
@@ -1485,7 +1532,9 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
     let telemetry = Registry::new_in(&mut srv_arena, RegistryConfig::new("dst", 1))
         .and_then(Registry::finish)
         .map_err(|_| 517)?;
-    server.observe(telemetry.claim(ShardId::ZERO).ok_or(518)?);
+    let tel = telemetry.claim(ShardId::ZERO).ok_or(518)?;
+    let tel = span_lines::trace(tel, &mut srv_arena, seed_val).ok_or(518)?;
+    server.observe(tel);
 
     // Future-size regression guard: keep `serve_connection` compact (`<= 1 KiB` medium slab).
     {
@@ -1953,6 +2002,14 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
     let page = core::str::from_utf8(page.as_bytes()).map_err(|_| 545)?;
     check_dst_metrics(page, total_reqs.get(), chaotic_rst)?;
 
+    // Whatever the network does, each request that is counted has a span, and none is leaked.
+    let mut spans = ByteBuf::new_in(&mut srv_arena, 32 * 1024).map_err(|_| 543)?;
+    let mut text = ByteBuf::new_in(&mut srv_arena, 32 * 1024).map_err(|_| 543)?;
+    let lines = span_lines::describe(&[tel], &mut spans, &mut text).ok_or(546)?;
+    let counted = sum_samples(page, "http_server_request_duration_seconds_count", &[]);
+    check(lines.lines().count() as u64 == counted, 547)?;
+    check(span_lines::all_slots_free(tel), 548)?;
+
     Ok((done_mask.get(), total_reqs.get()))
 }
 
@@ -2034,7 +2091,7 @@ fn check_dst_metrics(page: &str, handled: u64, chaotic_rst: bool) -> Result<(), 
     }
 
     check(sum_samples(page, COUNT, &[]) == handled + 2, 565)?;
-    check(!page.contains("error_type="), 566)?;
+    check(sum_samples(page, COUNT, &["error_type="]) == 0, 566)?;
 
     // The partial head waited out its 500 ms, and nothing else came near that.
     check(
@@ -2445,6 +2502,10 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
         let telemetry = Registry::new_in(&mut arena, RegistryConfig::new("m6", 2))
             .and_then(Registry::finish)
             .map_err(|_| 776)?;
+        let srv_tel = telemetry.claim(ShardId::ZERO).ok_or(776)?;
+        let srv_tel = span_lines::trace(srv_tel, &mut arena, 1).ok_or(776)?;
+        let cli_tel = telemetry.claim(ShardId::new(1)).ok_or(776)?;
+        let cli_tel = span_lines::trace(cli_tel, &mut arena, 2).ok_or(776)?;
         let srv_mono_ns: &_ = arena.alloc_val(Cell::new(1_000_000u64)).map_err(|_| 777)?;
         let cli_mono_ns: &_ = arena.alloc_val(Cell::new(1_000_000u64)).map_err(|_| 778)?;
 
@@ -2476,7 +2537,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                 ServerPools::for_connections(4, true),
             )
             .map_err(|_| 779)?;
-            http_srv_val.observe(telemetry.claim(ShardId::ZERO).ok_or(779)?);
+            http_srv_val.observe(srv_tel);
             let http_srv: &_ = arena.alloc_val(http_srv_val).map_err(|_| 780)?;
             let (wss_srv_tls, wss_srv_hs, wss_srv_rx) =
                 arena.carve_tls_workspace().map_err(|_| 781)?;
@@ -2609,7 +2670,6 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
             };
 
             let conn_pool_val = ConnPool::new_in(&mut arena, pcfg).map_err(|_| 785)?;
-            let cli_tel = telemetry.claim(ShardId::new(1)).ok_or(785)?;
             conn_pool_val.observe(cli_tel);
             let conn_pool: &ConnPool<'_> = arena.alloc_val(conn_pool_val).map_err(|_| 786)?;
             let (wss_cli_tls, wss_cli_hs, wss_cli_rx) =
@@ -2885,6 +2945,42 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
             sum_samples(page, "carbyne_websocket_connections", &[]) == 0,
             1442,
         )?;
+
+        let mut spans = ByteBuf::new_in(&mut arena, 16 * 1024).map_err(|_| 798)?;
+        let mut text = ByteBuf::new_in(&mut arena, 16 * 1024).map_err(|_| 798)?;
+        let lines = span_lines::describe(&[cli_tel, srv_tel], &mut spans, &mut text).ok_or(798)?;
+        span_lines::same_lines(
+            lines,
+            &[
+                "0<1 INTERNAL TLS handshake tls.resumed=0",
+                "1 CLIENT GET http.request.method=GET server.address=api.carbyne.internal \
+                 server.port=8443 url.full=https://api.carbyne.internal/hello \
+                 network.protocol.version=2 http.response.status_code=200",
+                "2 CLIENT GET http.request.method=GET server.address=api.carbyne.internal \
+                 server.port=8443 url.full=https://api.carbyne.internal/hello \
+                 network.protocol.version=2 http.response.status_code=200",
+                "3 CLIENT GET http.request.method=GET server.address=api.carbyne.internal \
+                 server.port=8443 url.full=https://api.carbyne.internal/hello \
+                 network.protocol.version=2 http.response.status_code=200",
+                "4<5 INTERNAL TLS handshake tls.resumed=0",
+                "5 CLIENT GET http.request.method=GET server.address=api.carbyne.internal \
+                 server.port=8443 url.full=https://api.carbyne.internal/hello \
+                 network.protocol.version=2 http.response.status_code=200",
+                "6<1 SERVER GET http.request.method=GET url.scheme=https \
+                 network.protocol.version=2 server.address=api.carbyne.internal \
+                 server.port=443 url.path=/hello http.response.status_code=200",
+                "7<2 SERVER GET http.request.method=GET url.scheme=https \
+                 network.protocol.version=2 server.address=api.carbyne.internal \
+                 server.port=443 url.path=/hello http.response.status_code=200",
+                "8<3 SERVER GET http.request.method=GET url.scheme=https \
+                 network.protocol.version=2 server.address=api.carbyne.internal \
+                 server.port=443 url.path=/hello http.response.status_code=200",
+                "9<5 SERVER GET http.request.method=GET url.scheme=https \
+                 network.protocol.version=2 server.address=api.carbyne.internal \
+                 server.port=443 url.path=/hello http.response.status_code=200",
+            ],
+            1443,
+        )?;
         Ok(sim.digest())
     }
 
@@ -2953,6 +3049,8 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
     let telemetry = Registry::new_in(&mut arena, RegistryConfig::new("stale", 1))
         .and_then(Registry::finish)
         .map_err(|_| 822)?;
+    let tel = telemetry.claim(ShardId::ZERO).ok_or(829)?;
+    let tel = span_lines::trace(tel, &mut arena, 1).ok_or(829)?;
 
     // Mint Ed25519 Root CA -> Leaf cert for `h1.carbyne.local`.
     let mut krng = SecureRng::from_seed(Seed::from_u64(0xCAFE_1111));
@@ -3127,7 +3225,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
     if let Some((ctx1, pool1)) = sim.shard_handles(1, ShardId::ZERO) {
         let cp_val =
             ConnPool::new_in(&mut arena, ConnPoolConfig::cleartext_http1(4)).map_err(|_| 828)?;
-        cp_val.observe(telemetry.claim(ShardId::ZERO).ok_or(829)?);
+        cp_val.observe(tel);
         let conn_pool: &ConnPool<'_> = arena.alloc_val(cp_val).map_err(|_| 829)?;
         let cli_clock: &_ = arena.alloc_val(SimClock { mono_ns }).map_err(|_| 830)?;
         let (h2c_tls, h2c_hs, h2c_rx) = arena.carve_tls_workspace().map_err(|_| 831)?;
@@ -3351,7 +3449,25 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
     check(count(&["error_type=\"connection_lost\""]) == 1, 845)?;
     check(count(&[]) == 3, 845)?;
     let closed = "carbyne_http_client_pool_closed_connections_total";
-    check(sum_samples(page, closed, &["\"stale\""]) == 1, 846)
+    check(sum_samples(page, closed, &["\"stale\""]) == 1, 846)?;
+
+    let mut spans = ByteBuf::new_in(&mut arena, 8 * 1024).map_err(|_| 847)?;
+    let mut text = ByteBuf::new_in(&mut arena, 8 * 1024).map_err(|_| 847)?;
+    let lines = span_lines::describe(&[tel], &mut spans, &mut text).ok_or(847)?;
+    span_lines::same_lines(
+        lines,
+        &[
+            "0 CLIENT GET http.request.method=GET server.address=10.0.0.1 server.port=8081 \
+             url.full=http://10.0.0.1/stale network.protocol.version=1.1 \
+             http.response.status_code=200",
+            "1 CLIENT GET ERROR http.request.method=GET server.address=10.0.0.1 \
+             server.port=8081 url.full=http://10.0.0.1/stale error.type=connection_lost",
+            "2 CLIENT GET http.request.method=GET server.address=10.0.0.1 server.port=8081 \
+             http.request.resend_count=1 url.full=http://10.0.0.1/stale \
+             network.protocol.version=1.1 http.response.status_code=200",
+        ],
+        848,
+    )
 }
 
 fn test_m6_audit_sans_io_regressions() -> Result<(), i32> {
@@ -4234,6 +4350,8 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
     let telemetry = Registry::new_in(&mut arena, reg_cfg)
         .and_then(Registry::finish)
         .map_err(|_| 983)?;
+    let cli_tel = telemetry.claim(ShardId::new(1)).ok_or(985)?;
+    let cli_tel = span_lines::trace(cli_tel, &mut arena, 1).ok_or(985)?;
 
     if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::ZERO) {
         let srv_val = HttpServer::new_with_pools_in(
@@ -4282,7 +4400,6 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
         let tx_raw = arena.alloc_uninit::<u8>(1024).map_err(|_| 985)?;
         let body_buf = arena.alloc_uninit::<u8>(256).map_err(|_| 985)?;
         let batch_buf = arena.alloc_uninit::<u8>(128).map_err(|_| 985)?;
-        let cli_tel = telemetry.claim(ShardId::new(1)).ok_or(985)?;
 
         let _ = sim.spawn_on(1, ShardId::ZERO, async move {
             let mut crng = SecureRng::from_seed(Seed::from_u64(0x4212));
@@ -4427,7 +4544,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
             let batch = [
                 ClientRequest::get("/who")
                     .host("foo.example.test")
-                    .observe(cli_tel),
+                    .observe(&cli_tel),
                 ClientRequest::get("/who").host("other.example.test"),
             ];
             let mut statuses = [StatusCode::OK; 2];
@@ -4601,7 +4718,23 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
     let host = "server_address=\"foo.example.test\",server_port=\"443\"";
     check(sent(&[host, "status_code=\"200\",otel"]) == 1, 994)?;
     check(sent(&[host, "error_type=\"421\""]) == 1, 994)?;
-    check(sent(&[]) == 2, 994)
+    check(sent(&[]) == 2, 994)?;
+
+    let mut spans = ByteBuf::new_in(&mut arena, 8 * 1024).map_err(|_| 995)?;
+    let mut text = ByteBuf::new_in(&mut arena, 8 * 1024).map_err(|_| 995)?;
+    let lines = span_lines::describe(&[cli_tel], &mut spans, &mut text).ok_or(995)?;
+    span_lines::same_lines(
+        lines,
+        &[
+            "0 CLIENT GET http.request.method=GET server.address=foo.example.test \
+             server.port=443 url.full=https://foo.example.test/who \
+             network.protocol.version=2 http.response.status_code=200",
+            "1 CLIENT GET ERROR http.request.method=GET server.address=foo.example.test \
+             server.port=443 url.full=https://other.example.test/who \
+             network.protocol.version=2 http.response.status_code=421 error.type=421",
+        ],
+        996,
+    )
 }
 
 /// A metrics port and a route of an ordinary server both answer a scrape with the whole page.
@@ -5464,7 +5597,9 @@ fn test_unfinished_requests_dst(args: &ProcessArgs) -> Result<(), i32> {
         .map_err(|_| 1394)?;
     let srv = HttpServer::new_in(&mut own, pool0, ServerConfig::STANDARD, 1).map_err(|_| 1394)?;
     let srv: &_ = own.alloc_val(srv).map_err(|_| 1394)?;
-    srv.observe(telemetry.claim(ShardId::ZERO).ok_or(1394)?);
+    let tel = telemetry.claim(ShardId::ZERO).ok_or(1394)?;
+    let tel = span_lines::trace(tel, &mut own, 1).ok_or(1394)?;
+    srv.observe(tel);
     let clock: &_ = own
         .alloc_val(ManualClock::new(
             carbyne_time::Instant::EPOCH,
@@ -5571,7 +5706,28 @@ fn test_unfinished_requests_dst(args: &ProcessArgs) -> Result<(), i32> {
     let active = |page| sum_samples(page, "http_server_active_requests", &["\"POST\""]);
     let open = |page| sum_samples(page, "carbyne_http_server_connections", &[]);
     check((active(during), open(during)) == (1, 1), 1398)?;
-    check((active(after), open(after)) == (0, 0), 1399)
+    check((active(after), open(after)) == (0, 0), 1399)?;
+
+    // Nobody knows when the request ended whose connection was dropped, so it has no span.
+    let mut spans = ByteBuf::new_in(&mut own, 8 * 1024).map_err(|_| 1389)?;
+    let mut text = ByteBuf::new_in(&mut own, 8 * 1024).map_err(|_| 1389)?;
+    let lines = span_lines::describe(&[tel], &mut spans, &mut text).ok_or(1389)?;
+    span_lines::same_lines(
+        lines,
+        &[
+            "0 SERVER POST ERROR http.request.method=POST url.scheme=http \
+             network.protocol.version=2 server.address=x server.port=80 url.path=/ \
+             error.type=aborted",
+            "1 SERVER GET / http.request.method=GET url.scheme=http \
+             network.protocol.version=2 server.address=x server.port=80 url.path=/ \
+             http.route=/ http.response.status_code=200",
+            "2 SERVER PUT ERROR http.request.method=PUT url.scheme=http \
+             network.protocol.version=2 server.address=x server.port=80 url.path=/ \
+             error.type=aborted",
+        ],
+        1388,
+    )?;
+    check(span_lines::all_slots_free(tel), 1387)
 }
 
 /// Client requests that end in every way but a plain success, and requests on a connection that
@@ -5634,6 +5790,7 @@ fn test_client_metrics_dst(args: &ProcessArgs) -> Result<(), i32> {
         .and_then(Registry::finish)
         .map_err(|_| 1405)?;
     let tel = telemetry.claim(ShardId::ZERO).ok_or(1405)?;
+    let tel = span_lines::trace(tel, &mut own, 2).ok_or(1405)?;
     let conns = ConnPool::new_in(&mut own, ConnPoolConfig::cleartext_http1(2)).map_err(|_| 1405)?;
     conns.observe(tel);
     let conns: &_ = own.alloc_val(conns).map_err(|_| 1405)?;
@@ -5709,7 +5866,7 @@ fn test_client_metrics_dst(args: &ProcessArgs) -> Result<(), i32> {
 
         let named = ClientRequest::get("/ok")
             .host("svc.local:8080")
-            .observe(tel);
+            .observe(&tel);
         let unobserved = if ctx1.connect(&direct, addr, None).await.is_ok() {
             let _ = http1_request(ctx1, &direct, pool1, &named, first).await;
             let other = quick.host("other");
@@ -5739,7 +5896,40 @@ fn test_client_metrics_dst(args: &ProcessArgs) -> Result<(), i32> {
     let _ = sim.spawn_on(1, ShardId::ZERO, client);
 
     let _ = sim.run_until(carbyne_time::Instant::from_nanos(5_000_000_000), 400_000);
-    result.get()
+    result.get()?;
+
+    let mut spans = ByteBuf::new_in(&mut own, 16 * 1024).map_err(|_| 1422)?;
+    let mut text = ByteBuf::new_in(&mut own, 16 * 1024).map_err(|_| 1422)?;
+    let lines = span_lines::describe(&[tel], &mut spans, &mut text).ok_or(1422)?;
+    span_lines::same_lines(
+        lines,
+        &[
+            "0 CLIENT GET http.request.method=GET server.address=10.0.0.1 server.port=8080 \
+             url.full=http://10.0.0.1:8080/ok network.protocol.version=1.1 \
+             http.response.status_code=200",
+            "1 CLIENT HEAD ERROR http.request.method=HEAD server.address=10.0.0.1 \
+             server.port=8080 url.full=http://10.0.0.1:8080/missing \
+             network.protocol.version=1.1 http.response.status_code=404 error.type=404",
+            "2 CLIENT GET http.request.method=GET server.address=10.0.0.1 server.port=8080 \
+             url.full=http://10.0.0.1:8080/ok network.protocol.version=1.1 \
+             http.response.status_code=200",
+            "3 CLIENT GET ERROR http.request.method=GET server.address=10.0.0.1 \
+             server.port=8082 url.full=http://10.0.0.1:8082/ok \
+             error.type=connection_refused",
+            "4 CLIENT GET ERROR http.request.method=GET server.address=10.0.0.1 \
+             server.port=8081 url.full=http://10.0.0.1:8081/ok error.type=timeout",
+            "5<6 INTERNAL TLS handshake ERROR error.type=protocol",
+            "6 CLIENT GET ERROR http.request.method=GET server.address=10.0.0.1 \
+             server.port=8080 url.full=https://10.0.0.1:8080/ok error.type=protocol",
+            "7 CLIENT GET http.request.method=GET server.address=10.0.0.1 server.port=8081 \
+             url.full=http://10.0.0.1:8081/ok",
+            "8 CLIENT GET http.request.method=GET server.address=svc.local \
+             server.port=8080 url.full=http://svc.local:8080/ok \
+             network.protocol.version=1.1 http.response.status_code=200",
+        ],
+        1423,
+    )?;
+    check(span_lines::all_slots_free(tel), 1424)
 }
 
 #[cfg(not(miri))]
@@ -5937,6 +6127,10 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_client_metrics_dst(args)?;
     #[cfg(not(miri))]
     test_websocket_ends_dst(args)?;
+    #[cfg(not(miri))]
+    http_trace::test_traced_requests_dst(args)?;
+    #[cfg(not(miri))]
+    http_otlp::test_otlp_exporter_dst(args)?;
     #[cfg(not(miri))]
     test_tls_sni_vhosts_and_421_misdirected_dst()?;
     let _ = args;
