@@ -6134,6 +6134,8 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     #[cfg(not(miri))]
     http_otlp::test_otlp_exporter_dst(args)?;
     #[cfg(not(miri))]
+    http_otlp::test_otlp_outage_dst(args)?;
+    #[cfg(not(miri))]
     otel_env::test_otel_env(*args)?;
     #[cfg(not(miri))]
     test_tls_sni_vhosts_and_421_misdirected_dst()?;

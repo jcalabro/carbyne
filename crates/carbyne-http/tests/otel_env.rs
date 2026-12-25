@@ -13,13 +13,14 @@ use carbyne_rand::Seed;
 use carbyne_runtime::trace::{Level, OverflowPolicy, Tracer};
 use carbyne_sys::{EnvEntry, ProcessArgs, ShardId};
 use carbyne_time::ManualClock;
+use carbyne_tls::{ClientPemFiles, TlsError, X509Error};
 
 use crate::check;
 
 /// What to set, and lines that [`describe`] then has to write.
 type Case = (&'static [&'static str], &'static [&'static str]);
 
-const CASES: [Case; 40] = [
+const CASES: [Case; 45] = [
     // The defaults of the specification.
     (
         &["PATH=/bin", "OTEL_SERVICE_NAME=", "OTEL_SDK_DISABLED"],
@@ -131,7 +132,8 @@ const CASES: [Case; 40] = [
         ],
         &["ignored OTEL_EXPORTER_OTLP_TRACES_HEADERS OTEL_EXPORTER_OTLP_LOGS_HEADERS"],
     ),
-    // The exporter's limit and that of what feeds it both hold. Zero means that there is none.
+    // The exporter's limit and that of what feeds it both hold. Zero means that there is none,
+    // but one attempt still has to end.
     (
         &[
             "OTEL_EXPORTER_OTLP_TIMEOUT=20000",
@@ -139,9 +141,9 @@ const CASES: [Case; 40] = [
             "OTEL_BLRP_EXPORT_TIMEOUT=2000",
         ],
         &[
-            "traces http://127.0.0.1:4318/v1/traces 30000 5000 512",
-            "metrics http://127.0.0.1:4318/v1/metrics 20000 60000",
-            "logs http://127.0.0.1:4318/v1/logs 2000 1000 512",
+            "traces http://127.0.0.1:4318/v1/traces 30000 5000 512 attempt=40000",
+            "metrics http://127.0.0.1:4318/v1/metrics 20000 60000 attempt=20000",
+            "logs http://127.0.0.1:4318/v1/logs 2000 1000 512 attempt=20000",
             "ignored",
         ],
     ),
@@ -268,21 +270,65 @@ const CASES: [Case; 40] = [
         &["OTEL_RESOURCE_ATTRIBUTES=telemetry.sdk.name=x"],
         &["resource", "ignored OTEL_RESOURCE_ATTRIBUTES"],
     ),
+    // Compression.
+    (
+        &[
+            "OTEL_EXPORTER_OTLP_COMPRESSION=GZip",
+            "OTEL_EXPORTER_OTLP_METRICS_COMPRESSION=none",
+            "OTEL_EXPORTER_OTLP_LOGS_COMPRESSION=zstd",
+        ],
+        &[
+            "traces http://127.0.0.1:4318/v1/traces 10000 5000 512 gzip",
+            "metrics http://127.0.0.1:4318/v1/metrics 10000 60000",
+            "logs http://127.0.0.1:4318/v1/logs 10000 1000 512 gzip",
+            "ignored OTEL_EXPORTER_OTLP_LOGS_COMPRESSION",
+        ],
+    ),
+    // Certificates. Each file for one signal replaces only its counterpart for all.
+    (
+        &[
+            "OTEL_EXPORTER_OTLP_CERTIFICATE=/ca.pem",
+            "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE= /a b.pem ",
+            "OTEL_EXPORTER_OTLP_CLIENT_KEY=/a.key",
+            "OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE=/logs.pem",
+            "OTEL_EXPORTER_OTLP_METRICS_CLIENT_CERTIFICATE=/m.pem",
+            "OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY=/m.key",
+        ],
+        &[
+            "traces http://127.0.0.1:4318/v1/traces 10000 5000 512 \
+             roots=/ca.pem cert=/a b.pem key=/a.key",
+            "metrics http://127.0.0.1:4318/v1/metrics 10000 60000 \
+             roots=/ca.pem cert=/m.pem key=/m.key",
+            "logs http://127.0.0.1:4318/v1/logs 10000 1000 512 \
+             roots=/logs.pem cert=/a b.pem key=/a.key",
+            "ignored",
+        ],
+    ),
+    (
+        &["OTEL_EXPORTER_OTLP_CERTIFICATE=/a\0b"],
+        &[
+            "traces http://127.0.0.1:4318/v1/traces 10000 5000 512",
+            "ignored OTEL_EXPORTER_OTLP_CERTIFICATE",
+        ],
+    ),
+    (&["OTEL_PROPAGATORS=TraceContext"], &["ignored"]),
     // What carbyne does not do.
+    (
+        &["OTEL_PROPAGATORS=tracecontext,baggage"],
+        &["ignored OTEL_PROPAGATORS"],
+    ),
     (
         &[
             "OTEL_EXPORTER_OTLP_PROTOCOL=grpc",
             "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL=HTTP/protobuf",
-            "OTEL_EXPORTER_OTLP_COMPRESSION=none",
-            "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION=gzip",
         ],
-        &["ignored OTEL_EXPORTER_OTLP_PROTOCOL OTEL_EXPORTER_OTLP_TRACES_COMPRESSION"],
+        &["ignored OTEL_EXPORTER_OTLP_PROTOCOL"],
     ),
     (
         &[
             "OTEL_EXPORTER_OTLP_ENDPONT=http://a",
             "OTEL_EXPORTER_OTLP_ENDPOINT_=http://a",
-            "OTEL_EXPORTER_OTLP_CERTIFICATE=/ca.pem",
+            "OTEL_EXPORTER_OTLP_INSECURE=true",
             "OTEL_SERVICE_NAME=a",
             "OTEL_SERVICE_NAME=b",
             "MY_OTEL_SERVICE_NAME=c",
@@ -291,7 +337,7 @@ const CASES: [Case; 40] = [
             "service a",
             "traces http://127.0.0.1:4318/v1/traces 10000 5000 512",
             "ignored OTEL_EXPORTER_OTLP_ENDPONT OTEL_EXPORTER_OTLP_ENDPOINT_ \
-             OTEL_EXPORTER_OTLP_CERTIFICATE OTEL_SERVICE_NAME",
+             OTEL_EXPORTER_OTLP_INSECURE OTEL_SERVICE_NAME",
         ],
     ),
     // Samplers, by what they are the same as.
@@ -374,7 +420,7 @@ fn read<'a>(arena: &mut Arena<'a>, entries: &[&'a [u8]]) -> Option<OtelEnv<'a>> 
 }
 
 /// Writes a line about each signal: where an exporter sends it to, the timeout, the delay, the
-/// size of a batch, and the headers.
+/// size of a batch, the headers, and then what differs from the default.
 fn describe_signal<'a>(
     arena: &mut Arena<'a>,
     setup: Setup<'a>,
@@ -424,6 +470,22 @@ fn describe_signal<'a>(
     for header in cfg.headers.map_or(&[][..], |headers| headers.as_slice()) {
         let (name, value) = (header.name.as_str(), header.value.as_str()?);
         write!(out, " [{}: {value}]", LowerCase(name)).ok()?;
+    }
+
+    if cfg.gzip {
+        write!(out, " gzip").ok()?;
+    }
+
+    let attempt = cfg.request_timeout.as_millis();
+    if attempt != 10_000 {
+        write!(out, " attempt={attempt}").ok()?;
+    }
+
+    let ClientPemFiles { roots, cert, key } = cfg.tls_files;
+    for (name, file) in [("roots", roots), ("cert", cert), ("key", key)] {
+        if let Some(file) = file {
+            write!(out, " {name}={}", file.to_str().ok()?).ok()?;
+        }
     }
 
     writeln!(out).ok()
@@ -516,6 +578,7 @@ pub(crate) fn test_otel_env(args: ProcessArgs) -> Result<(), i32> {
 
     test_merging(&mut arena.checkpoint())?;
     test_limits(&mut arena.checkpoint())?;
+    test_files(&mut arena.checkpoint())?;
 
     let mut runner = PropRunner::new(args, "carbyne-http", "http_suite");
     let run = runner.check("otel_env_ignored", 200, 2, |rng| {
@@ -539,7 +602,7 @@ fn test_merging(arena: &mut Arena<'_>) -> Result<(), i32> {
 
 /// Values that are too long to write down above.
 fn test_limits(arena: &mut Arena<'_>) -> Result<(), i32> {
-    for (count, fits) in [(62, true), (63, false)] {
+    for (count, fits) in [(61, true), (62, false)] {
         let mut scope = arena.checkpoint();
         let mut raw = ByteBuf::new_in(&mut scope, 4_096).map_err(|_| 1515)?;
         let _ = write!(raw, "OTEL_EXPORTER_OTLP_HEADERS=x-0=0");
@@ -565,9 +628,29 @@ fn test_limits(arena: &mut Arena<'_>) -> Result<(), i32> {
     check(read(&mut scope, &[raw]).is_none(), 1519)
 }
 
+/// Only `https` looks at the files, and says so if it cannot.
+fn test_files(arena: &mut Arena<'_>) -> Result<(), i32> {
+    let env = read(
+        arena,
+        &[
+            b"OTEL_EXPORTER_OTLP_CERTIFICATE=/no/such/file",
+            b"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=https://collector/",
+        ],
+    )
+    .ok_or(1580)?;
+    let (traces, logs) = env.traces.zip(env.logs).ok_or(1580)?;
+    let scratch = &mut [0; 64];
+    check(matches!(logs.tls_in(arena, scratch), Ok(None)), 1581)?;
+    let failed = traces.tls_in(arena, scratch).err();
+    check(
+        failed == Some(TlsError::X509(X509Error::FileUnreadable)),
+        1582,
+    )
+}
+
 /// To ignore a variable means to do exactly what happens without it.
 fn check_ignored(arena: &mut Arena<'_>, rng: &mut PropRng) -> Result<(), i32> {
-    const NAMES: [&str; 12] = [
+    const NAMES: [&str; 16] = [
         "OTEL_SDK_DISABLED",
         "OTEL_SERVICE_NAME",
         "OTEL_RESOURCE_ATTRIBUTES",
@@ -579,9 +662,13 @@ fn check_ignored(arena: &mut Arena<'_>, rng: &mut PropRng) -> Result<(), i32> {
         "OTEL_EXPORTER_OTLP_HEADERS",
         "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
         "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT",
+        "OTEL_EXPORTER_OTLP_COMPRESSION",
+        "OTEL_EXPORTER_OTLP_TRACES_COMPRESSION",
+        "OTEL_EXPORTER_OTLP_CLIENT_KEY",
+        "OTEL_PROPAGATORS",
         "OTEL_BSP_MAX_QUEUE_SIZE",
     ];
-    const PIECES: [&str; 26] = [
+    const PIECES: [&str; 29] = [
         "true",
         "http://",
         "https://",
@@ -607,6 +694,9 @@ fn check_ignored(arena: &mut Arena<'_>, rng: &mut PropRng) -> Result<(), i32> {
         "none",
         "always_on",
         "traceidratio",
+        "tracecontext",
+        "gzip",
+        "\0",
         "\u{e9}",
     ];
 

@@ -1,5 +1,7 @@
 //! Settings from the standard `OTEL_*` environment variables.
 
+use core::ffi::CStr;
+
 use carbyne_alloc::{AllocError, Arena};
 use carbyne_bytes::ByteBuf;
 use carbyne_encoding::percent;
@@ -7,6 +9,7 @@ use carbyne_ops::{RegistryConfig, Sampler};
 use carbyne_rand::Seed;
 use carbyne_sys::EnvEntry;
 use carbyne_time::Duration;
+use carbyne_tls::ClientPemFiles;
 
 use crate::otlp::{MAX_OTLP_HEADERS, OtlpConfig};
 use crate::types::{DEFAULT_MAX_HEADERS, Headers};
@@ -34,11 +37,15 @@ const NO_LIMIT: Duration = Duration::from_nanos(u32::MAX as u64 * 1_000_000);
 /// - `OTEL_TRACES_SAMPLER` (all but the `jaeger_remote` and `xray` ones) and
 ///   `OTEL_TRACES_SAMPLER_ARG`
 /// - `OTEL_*_EXPORTER`: `otlp` or `none`, and `prometheus` for metrics
-/// - `OTEL_EXPORTER_OTLP_ENDPOINT`, `_HEADERS`, `_TIMEOUT`, `_PROTOCOL` (only `http/protobuf`),
-///   and `_COMPRESSION` (only `none`), also as `OTEL_EXPORTER_OTLP_*_ENDPOINT` and so on
+/// - `OTEL_EXPORTER_OTLP_ENDPOINT`, `_HEADERS`, `_TIMEOUT`, `_COMPRESSION`, `_CERTIFICATE`,
+///   `_CLIENT_CERTIFICATE`, `_CLIENT_KEY`, and `_PROTOCOL` (only `http/protobuf`), also as
+///   `OTEL_EXPORTER_OTLP_*_ENDPOINT` and so on. The files are for [`OtlpConfig::tls_in`]
 /// - `OTEL_BSP_SCHEDULE_DELAY`, `_EXPORT_TIMEOUT`, `_MAX_EXPORT_BATCH_SIZE`, `_MAX_QUEUE_SIZE`
 /// - `OTEL_BLRP_SCHEDULE_DELAY`, `_EXPORT_TIMEOUT`, `_MAX_EXPORT_BATCH_SIZE`
 /// - `OTEL_METRIC_EXPORT_INTERVAL`, `_TIMEOUT`
+/// - `OTEL_PROPAGATORS` (only `tracecontext`)
+///
+/// The three `_EXPORT_TIMEOUT`s are 30 seconds unless set, and no other timeout can exceed them.
 #[derive(Debug, Clone, Copy)]
 pub struct OtelEnv<'a> {
     /// Name of this service.
@@ -88,6 +95,7 @@ impl<'a> OtelEnv<'a> {
             .get(["OTEL_SERVICE_NAME"], Some)
             .or_else(|| named.map(|(_, name)| *name));
         let sampler = sampler(&mut vars);
+        let _ = vars.get(["OTEL_PROPAGATORS"], |v| only(v, "tracecontext"));
         let max_spans = vars.get(["OTEL_BSP_MAX_QUEUE_SIZE"], count_of);
 
         let mut all = OtlpConfig::local(seed);
@@ -224,11 +232,28 @@ fn otlp_in<'a>(
     cfg = found.unwrap_or(cfg);
     let headers = vars.get(name("HEADERS"), |raw| headers_in(arena, raw).transpose());
     cfg.headers = headers.transpose()?.or(cfg.headers);
-    cfg.timeout = vars.get(name("TIMEOUT"), timeout).unwrap_or(cfg.timeout);
+    if let Some(limit) = vars.get(name("TIMEOUT"), timeout) {
+        cfg.timeout = limit;
+        // Whoever raises it may have a slow collector. But no limit at all is about giving up.
+        if limit != NO_LIMIT {
+            cfg.request_timeout = cfg.request_timeout.max(limit);
+        }
+    }
 
-    // There is one choice for each, so the only question is whether it was asked for.
-    for (option, only) in [("PROTOCOL", "http/protobuf"), ("COMPRESSION", "none")] {
-        let _ = vars.get(name(option), |v| v.eq_ignore_ascii_case(only).then_some(()));
+    let gzip = [("gzip", true), ("none", false)];
+    cfg.gzip = vars
+        .get(name("COMPRESSION"), |v| one_of(v, gzip))
+        .unwrap_or(cfg.gzip);
+    let _ = vars.get(name("PROTOCOL"), |v| only(v, "http/protobuf"));
+
+    let ClientPemFiles { roots, cert, key } = &mut cfg.tls_files;
+    for (option, file) in [
+        ("CERTIFICATE", roots),
+        ("CLIENT_CERTIFICATE", cert),
+        ("CLIENT_KEY", key),
+    ] {
+        let path = vars.get(name(option), |path| path_in(arena, path).transpose());
+        *file = path.transpose()?.or(*file);
     }
 
     Ok(cfg)
@@ -279,10 +304,19 @@ fn has_otlp(list: &str, metrics: bool) -> Option<bool> {
     Some(found)
 }
 
-fn flag(raw: &str) -> Option<bool> {
-    [("true", true), ("false", false)]
+fn one_of<T>(raw: &str, choices: [(&str, T); 2]) -> Option<T> {
+    choices
         .into_iter()
         .find_map(|(name, value)| name.eq_ignore_ascii_case(raw).then_some(value))
+}
+
+/// Where there is one choice, the only question is whether it was asked for.
+fn only(raw: &str, choice: &str) -> Option<()> {
+    raw.eq_ignore_ascii_case(choice).then_some(())
+}
+
+fn flag(raw: &str) -> Option<bool> {
+    one_of(raw, [("true", true), ("false", false)])
 }
 
 fn millis(raw: &str) -> Option<Duration> {
@@ -296,6 +330,15 @@ fn timeout(raw: &str) -> Option<Duration> {
 
 fn count_of(raw: &str) -> Option<u32> {
     raw.parse().ok().filter(|&count| count > 0)
+}
+
+fn path_in<'a>(arena: &mut Arena<'a>, raw: &str) -> Result<Option<&'a CStr>, AllocError> {
+    let path = arena.alloc_zeroed::<u8>(raw.len() + 1)?;
+    if let Some(start) = path.get_mut(..raw.len()) {
+        start.copy_from_slice(raw.as_bytes());
+    }
+
+    Ok(CStr::from_bytes_with_nul(path).ok())
 }
 
 fn attributes_in<'a>(

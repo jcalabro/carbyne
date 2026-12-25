@@ -28,6 +28,7 @@ pub mod hpack_table;
 mod observe;
 pub mod otel_env;
 pub mod otlp;
+mod platform;
 pub mod pool;
 pub mod router;
 pub mod semantics;

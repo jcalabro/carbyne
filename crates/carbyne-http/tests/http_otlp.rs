@@ -5,9 +5,10 @@ use core::fmt::Write;
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use carbyne_alloc::{Align, MemoryMap};
+use carbyne_alloc::{Align, AllocError, Arena, MemoryMap};
 use carbyne_bytes::{ByteBuf, InlineStr};
 use carbyne_collections::InlineVec;
+use carbyne_compress::deflate::gzip_decompress;
 use carbyne_http::{Headers, OtlpConfig, OtlpExporter, PoolIo};
 use carbyne_io::{IoPool, ShardId, StreamBuf, TcpListenerCap};
 use carbyne_ops::semconv::{
@@ -17,7 +18,7 @@ use carbyne_ops::semconv::{
 use carbyne_ops::{
     Label, Registry, RegistryConfig, Sampler, ShardTelemetry, SpanKind, TraceConfig, TraceContext,
 };
-use carbyne_rand::Seed;
+use carbyne_rand::{Rng, Seed};
 use carbyne_runtime::ShardCtx;
 use carbyne_runtime::trace::{Field, Level, OverflowPolicy, Tracer};
 use carbyne_sim::{SimConfig, SimEngine};
@@ -50,6 +51,8 @@ enum Reply {
     /// A response body of 20 KB.
     Long,
     HangUp,
+    /// Takes the request and never says anything.
+    Silence,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -72,6 +75,7 @@ struct Seen {
     sum: u64,
     /// When the values were read, in milliseconds since the process started.
     read_ms: u64,
+    gzip: bool,
     head_ok: bool,
 }
 
@@ -79,14 +83,23 @@ type Log = RefCell<InlineVec<Seen, 64>>;
 
 const OK: Reply = Reply::Head("200 OK\r\ncontent-length: 0\r\n\r\n");
 
-/// Answers one connection at a time, the first requests with `replies` and all others with 200.
+/// For a request, and for what comes out if it is compressed.
+fn buffers_in<'a>(arena: &mut Arena<'a>) -> Result<[ByteBuf<'a>; 2], AllocError> {
+    Ok([
+        ByteBuf::new_in(arena, 256 * 1024)?,
+        ByteBuf::new_in(arena, 256 * 1024)?,
+    ])
+}
+
+/// Answers one connection at a time, with what `reply` makes of the number of the request and the
+/// time in milliseconds.
 #[allow(clippy::future_not_send)]
 async fn collect<'a>(
     ctx: ShardCtx<'a>,
     pool: &'a IoPool<'a>,
     ln: &TcpListenerCap,
-    replies: &[Reply],
-    body: &mut ByteBuf<'_>,
+    reply: impl Fn(usize, u64) -> Reply,
+    [body, unzipped]: &mut [ByteBuf<'_>; 2],
     log: &Log,
 ) {
     let filler = [b'x'; 1000];
@@ -102,7 +115,7 @@ async fn collect<'a>(
         while let Ok(1..) = ctx.recv_into_stream(&conn, &mut stream, None).await {
             let _ = body.put_slice(stream.readable());
             stream.clear();
-            let Some(mut seen) = parse(body.as_bytes()) else {
+            let Some(mut seen) = parse(body.as_bytes(), unzipped) else {
                 continue;
             };
 
@@ -112,11 +125,11 @@ async fn collect<'a>(
             let number = log.borrow().len();
             let _ = log.borrow_mut().try_push(seen);
             let rejects;
-            let parts: &[&[u8]] = match replies.get(number).unwrap_or(&OK) {
+            let parts: &[&[u8]] = match reply(number, seen.at_ms) {
                 Reply::Head(head) => &[b"HTTP/1.1 ", head.as_bytes()],
                 Reply::Rejects(count) => {
                     // partial_success { rejected: count, error_message: "no" }
-                    rejects = [0x0a, 6, 8, *count, 0x12, 2, b'n', b'o'];
+                    rejects = [0x0a, 6, 8, count, 0x12, 2, b'n', b'o'];
                     &[b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\n", &rejects]
                 }
                 Reply::Long => &{
@@ -125,6 +138,7 @@ async fn collect<'a>(
                     parts
                 },
                 Reply::HangUp => break,
+                Reply::Silence => continue,
             };
             let soon = ctx.deadline_in(Duration::from_secs_saturating(5));
             if raw_send(ctx, &conn, pool, parts, soon).await.is_none() {
@@ -137,7 +151,7 @@ async fn collect<'a>(
 }
 
 /// Reads a request once it is complete.
-fn parse(request: &[u8]) -> Option<Seen> {
+fn parse(request: &[u8], unzipped: &mut ByteBuf<'_>) -> Option<Seen> {
     const START: u64 = UNIX_START as u64 * 1_000_000_000;
 
     let end = request.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
@@ -149,6 +163,14 @@ fn parse(request: &[u8]) -> Option<Seen> {
     }
 
     let has = |line| head.lines().any(|l| l == line);
+    let gzip = has("content-encoding: gzip");
+    let body = if gzip {
+        unzipped.clear();
+        let _ = gzip_decompress(body, unzipped, 256 * 1024).ok()?;
+        unzipped.as_bytes()
+    } else {
+        body
+    };
     let head_ok = has("content-type: application/x-protobuf")
         && has("x-key: 7")
         && head.contains("\r\nuser-agent: OTel-OTLP-Exporter-Carbyne/")
@@ -161,6 +183,7 @@ fn parse(request: &[u8]) -> Option<Seen> {
     };
     let mut seen = Seen {
         signal,
+        gzip,
         head_ok,
         ..Seen::default()
     };
@@ -294,23 +317,28 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
     let replies: &_ = own
         .alloc_val(SCRIPT.map(|(_, reply)| reply))
         .map_err(|_| 1473)?;
-    let [mut spans_body, mut metrics_body, mut logs_body] = [
-        ByteBuf::new_in(&mut own, 256 * 1024).map_err(|_| 1473)?,
-        ByteBuf::new_in(&mut own, 256 * 1024).map_err(|_| 1473)?,
-        ByteBuf::new_in(&mut own, 256 * 1024).map_err(|_| 1473)?,
-    ];
+    let mut spans_bufs = buffers_in(&mut own).map_err(|_| 1473)?;
+    let mut metrics_bufs = buffers_in(&mut own).map_err(|_| 1473)?;
+    let mut logs_bufs = buffers_in(&mut own).map_err(|_| 1473)?;
     let _ = sim.spawn_on(0, ShardId::ZERO, async move {
-        collect(ctx0, pool0, &spans_ln, replies, &mut spans_body, &logs[0]).await;
+        let reply = |i, _| replies.get(i).copied().unwrap_or(OK);
+        collect(ctx0, pool0, &spans_ln, reply, &mut spans_bufs, &logs[0]).await;
     });
     let _ = sim.spawn_on(0, ShardId::ZERO, async move {
-        collect(ctx0, pool0, &metrics_ln, &[], &mut metrics_body, &logs[1]).await;
+        collect(
+            ctx0,
+            pool0,
+            &metrics_ln,
+            |_, _| OK,
+            &mut metrics_bufs,
+            &logs[1],
+        )
+        .await;
     });
     let _ = sim.spawn_on(0, ShardId::ZERO, async move {
-        let replies = &[
-            OK,
-            Reply::Head("503 No\r\nretry-after: 20\r\ncontent-length: 0\r\n\r\n"),
-        ];
-        collect(ctx0, pool0, &logs_ln, replies, &mut logs_body, &logs[2]).await;
+        let busy = Reply::Head("503 No\r\nretry-after: 20\r\ncontent-length: 0\r\n\r\n");
+        let reply = |i, _| if i == 1 { busy } else { OK };
+        collect(ctx0, pool0, &logs_ln, reply, &mut logs_bufs, &logs[2]).await;
     });
 
     let clock: &_ = own.alloc_val(ShardClock(ctx1)).map_err(|_| 1474)?;
@@ -344,6 +372,7 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
         cfg.span_batch = 4;
         cfg.log_batch = 4;
         cfg.request_bytes = 0;
+        cfg.gzip = i > 0;
         cfg.timeout = Duration::from_secs_saturating(if i == 2 { 3 } else { 30 });
         Some(cfg)
     };
@@ -388,9 +417,9 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
         }
 
         // The collector wants to be left alone for a day and gets five minutes. Sixteen spans
-        // wait for it, and there is no room for the last four.
+        // wait for it, and there is no room for the last four. The first one goes ahead alone.
         finish_spans(ctx1, tel, 20);
-        while spans.borrow().len() < SCRIPT.len() + 4 {
+        while spans.borrow().len() < SCRIPT.len() + 5 {
             let _ = ctx1.sleep(Duration::from_millis_saturating(100)).await;
         }
 
@@ -462,11 +491,199 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
     let mut page = ByteBuf::new_in(&mut own, 512 * 1024).map_err(|_| 1489)?;
     let page = scrape_page(telemetry, &mut page).ok_or(1489)?;
     let took = "otel_sdk_exporter_operation_duration_seconds_count";
-    check(sum_samples(page, took, &["span_exporter"]) == 13, 1490)?;
+    check(sum_samples(page, took, &["span_exporter"]) == 14, 1490)?;
     let refused = ["span_exporter", "status_code=\"503\"", "error_type=\"503\""];
     check(sum_samples(page, took, &refused) == 1, 1491)?;
     // Its own requests are not observed.
     check(!page.contains("\nhttp_client_"), 1492)
+}
+
+/// What happens while the collector is away, from second 20 to 80.
+struct Outage {
+    reply: Reply,
+    /// [`OtlpConfig::timeout`] and [`OtlpConfig::request_timeout`], in seconds.
+    timeouts: (u64, u64),
+    /// Second at which the service stops. Until then, it makes twenty spans each second.
+    stop_at: u64,
+    /// How many spans may get lost.
+    lost: Range<u64>,
+    /// How many requests the collector may get while it is away.
+    requests: Range<usize>,
+    /// Longest time in milliseconds from the stop to the end of the exporter.
+    ends_in: u64,
+    /// Whether the exporter compresses, and whether that makes the requests smaller.
+    gzip: Option<bool>,
+}
+
+pub(crate) fn test_otlp_outage_dst(args: &ProcessArgs) -> Result<(), i32> {
+    let busy = Reply::Head("503 No\r\nretry-after: 100\r\ncontent-length: 0\r\n\r\n");
+    let outages = [
+        // One batch is lost, and one more span for each time that it is given up.
+        Outage {
+            reply: Reply::HangUp,
+            timeouts: (10, 10),
+            stop_at: 100,
+            lost: 101..108,
+            requests: 20..40,
+            ends_in: 300,
+            gzip: None,
+        },
+        Outage {
+            reply: Reply::Silence,
+            timeouts: (10, 10),
+            stop_at: 100,
+            lost: 101..108,
+            requests: 4..8,
+            ends_in: 300,
+            gzip: Some(true),
+        },
+        // With enough patience, nothing is lost. The exporter was about to wait some more when it
+        // was told to stop, but it tries once more before it does.
+        Outage {
+            reply: Reply::HangUp,
+            timeouts: (120, 10),
+            stop_at: 81,
+            lost: 0..1,
+            requests: 12..30,
+            ends_in: 300,
+            gzip: Some(false),
+        },
+        // It does not take long to stop even if the collector does not answer.
+        Outage {
+            reply: Reply::Silence,
+            timeouts: (120, 3),
+            stop_at: 60,
+            lost: 780..821,
+            requests: 6..14,
+            ends_in: 6_300,
+            gzip: Some(true),
+        },
+        // If the collector wants to be left alone, it is.
+        Outage {
+            reply: busy,
+            timeouts: (10, 10),
+            stop_at: 60,
+            lost: 780..821,
+            requests: 1..2,
+            ends_in: 100,
+            gzip: None,
+        },
+    ];
+    for (code, outage) in (1520..).step_by(10).zip(&outages) {
+        run_outage(args, outage).map_err(|step| code + step)?;
+    }
+
+    Ok(())
+}
+
+fn run_outage(args: &ProcessArgs, outage: &Outage) -> Result<(), i32> {
+    let mut map = MemoryMap::new(16 * 1024 * 1024, args).map_err(|_| 0)?;
+    let mut arena = map.arena();
+    let mut own = arena
+        .split(6 * 1024 * 1024, Align::PAGE_4K)
+        .map_err(|_| 0)?;
+    let mut sim_cfg = SimConfig::new(Seed::from_u64(0x4F55_5441), 2, 1);
+    sim_cfg.node_partition_bytes = 2 * 1024 * 1024;
+    sim_cfg.net.max_sockets = 128;
+    let mut sim = SimEngine::new_in(&mut arena, sim_cfg).map_err(|_| 1)?;
+    let (ctx0, pool0) = sim.shard_handles(0, ShardId::ZERO).ok_or(1)?;
+    let (ctx1, pool1) = sim.shard_handles(1, ShardId::ZERO).ok_or(1)?;
+    let (ln, addr) = sim.bind_tcp_listener(0, 4318).map_err(|_| 1)?;
+    let sockets: &_ = own.alloc_val(sim.socket_factory(1)).map_err(|_| 1)?;
+
+    let reg = Registry::new_in(&mut own, RegistryConfig::new("outage", 1)).map_err(|_| 2)?;
+    let telemetry = reg.finish().map_err(|_| 2)?;
+    let tel = telemetry.claim(ShardId::ZERO).ok_or(2)?;
+    let cfg = TraceConfig::new(Seed::from_u64(1), Sampler::ratio(1.0));
+    let tel = tel.trace_in(&mut own, &cfg).map_err(|_| 2)?;
+
+    let log: &Log = own.alloc_val(Log::default()).map_err(|_| 3)?;
+    let mut buffers = buffers_in(&mut own).map_err(|_| 3)?;
+    let reply = outage.reply;
+    let away = |at_ms: u64| (20_000..80_000).contains(&at_ms);
+    let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+        let reply = |_, at_ms| if away(at_ms) { reply } else { OK };
+        collect(ctx0, pool0, &ln, reply, &mut buffers, log).await;
+    });
+
+    let url = own.alloc_val(InlineStr::<48>::new()).map_err(|_| 4)?;
+    let _ = write!(url, "http://{}:4318/otlp", addr.ip());
+    let mut cfg = OtlpConfig::new(Seed::from_u64(3), url.as_str()).ok_or(4)?;
+    let (timeout, request_timeout) = outage.timeouts;
+    cfg.timeout = Duration::from_secs_saturating(timeout);
+    cfg.request_timeout = Duration::from_secs_saturating(request_timeout);
+    cfg.gzip = outage.gzip.is_some();
+    let random = outage.gzip == Some(false);
+    if random {
+        // So that requests are almost full, and too large when compressed.
+        cfg.request_bytes = 0;
+    }
+
+    let exporter = OtlpExporter::spans_in(&mut own, tel, cfg).map_err(|_| 4)?;
+    let exporter = own.alloc_val(exporter).map_err(|_| 4)?;
+    let clock: &_ = own.alloc_val(ShardClock(ctx1)).map_err(|_| 4)?;
+    let io = PoolIo::new(ctx1, pool1, sockets, clock);
+    let stop: &_ = own.alloc_val(AtomicBool::new(false)).map_err(|_| 4)?;
+    let ended_ms: &_ = own.alloc_val(Cell::new(0)).map_err(|_| 4)?;
+    let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+        exporter.run(io, Some(stop)).await;
+        ended_ms.set(ctx1.now().as_nanos() / 1_000_000);
+    });
+
+    let stop_at = outage.stop_at;
+    let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+        let mut rng = Rng::from_seed(Seed::from_u64(4));
+        for tick in 1..=stop_at * 20 {
+            let mut text = [0; 800];
+            if random {
+                rng.fill_bytes(&mut text);
+            }
+
+            for byte in &mut text {
+                *byte = b' ' + *byte % 94;
+            }
+
+            let now = ctx1.now();
+            let (_, span) = tel.start_span(SpanKind::Internal, TraceContext::NONE, now);
+            if let Some(span) = span {
+                span.add("text", core::str::from_utf8(&text).unwrap_or(""));
+                span.end(now);
+            }
+
+            let next = Instant::EPOCH.saturating_add(Duration::from_millis_saturating(tick * 50));
+            let _ = ctx1.sleep(next.saturating_duration_since(ctx1.now())).await;
+        }
+
+        stop.store(true, Ordering::Release);
+    });
+    let _ = sim.run_until(Instant::from_nanos(200_000_000_000), 4_000_000);
+
+    let log = log.borrow();
+    let made = stop_at * 20;
+    let arrived = telemetry.total(SPAN_EXPORTER_EXPORTED, [0, 0]);
+    let requests = log.iter().filter(|seen| away(seen.at_ms)).count();
+    let ends_in = ended_ms.get().wrapping_sub(stop_at * 1_000);
+    let ok = [
+        telemetry.total(SPAN_PROCESSOR_PROCESSED, [0, ErrorType::QueueFull as u64]) == 0,
+        outage.lost.contains(&made.wrapping_sub(arrived)),
+        outage.requests.contains(&requests),
+        ends_in <= outage.ends_in,
+        log.iter().all(|seen| {
+            // A few random spans still fit when compressed.
+            seen.gzip == outage.gzip.is_some_and(|small| small || seen.items < 40)
+        }),
+    ];
+    if ok != [true; 5] {
+        let mut line = InlineStr::<128>::new();
+        let _ = writeln!(
+            line,
+            "{arrived} of {made} in {requests}, end in {ends_in}: {ok:?}"
+        );
+        let _ = carbyne_sys::write_stderr_all(line.as_bytes());
+        return Err(5);
+    }
+
+    Ok(())
 }
 
 /// The message of a record says how long it is, so sums tell which records are in a request.
@@ -482,6 +699,7 @@ fn check_logs(logs: &[Seen]) -> Result<(), i32> {
         let ok = (due..due + 300).contains(&seen.at_ms)
             && (seen.items as u64, seen.sum) == (items, lengths)
             && seen.head_ok
+            && seen.gzip
             && seen.signal == Signal::Logs;
         if !ok {
             let mut line = InlineStr::<128>::new();
@@ -508,10 +726,11 @@ fn check_requests(spans: &[Seen], metrics: &[Seen], jobs: u64) -> Result<(), i32
         (40_000..60_000, 4),
         (8_900..9_100, 4),
         (0..100, 4),
-        (300_000..300_300, 4),
+        (300_000..300_300, 1),
         (0..100, 4),
         (0..100, 4),
         (0..100, 4),
+        (0..100, 3),
         (0..200, 4),
         (0..100, 3),
     ];
@@ -524,6 +743,7 @@ fn check_requests(spans: &[Seen], metrics: &[Seen], jobs: u64) -> Result<(), i32
             && seen.items == items
             && (seen.sum == before.sum) == again
             && seen.head_ok
+            && !seen.gzip
             && seen.signal == Signal::Spans;
         if !ok {
             let mut line = InlineStr::<128>::new();
@@ -540,7 +760,7 @@ fn check_requests(spans: &[Seen], metrics: &[Seen], jobs: u64) -> Result<(), i32
         spans
             .iter()
             .map(|s| s.conn)
-            .eq([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3, 3]),
+            .eq([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3]),
         1495,
     )?;
 
@@ -553,7 +773,8 @@ fn check_requests(spans: &[Seen], metrics: &[Seen], jobs: u64) -> Result<(), i32
         for seen in report {
             check((due..due + 300).contains(&seen.at_ms), 1498)?;
             check((due..=seen.at_ms).contains(&seen.read_ms), 1498)?;
-            check(seen.head_ok && seen.signal == Signal::Metrics, 1499)?;
+            let ok = seen.head_ok && seen.gzip && seen.signal == Signal::Metrics;
+            check(ok, 1499)?;
         }
     }
 

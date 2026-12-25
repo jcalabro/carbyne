@@ -28,6 +28,7 @@ carbyne-sys = { workspace = true }
 carbyne-alloc = { workspace = true }
 carbyne-collections = { workspace = true }
 carbyne-bytes = { workspace = true }
+carbyne-compress = { workspace = true }
 carbyne-time = { workspace = true }
 carbyne-rand = { workspace = true }
 carbyne-text = { workspace = true }

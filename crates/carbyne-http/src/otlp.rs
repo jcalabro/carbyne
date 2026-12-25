@@ -8,6 +8,8 @@ use core::task::{Context, Poll};
 use carbyne_alloc::{AllocError, Arena};
 use carbyne_bytes::{ByteBuf, FixedStr};
 use carbyne_collections::CapError;
+use carbyne_compress::Level;
+use carbyne_compress::deflate::GzipEncoder;
 use carbyne_dns::DnsSocketFactory;
 use carbyne_net::Uri;
 use carbyne_ops::semconv::{
@@ -19,6 +21,7 @@ use carbyne_rand::{SecureRng, Seed};
 use carbyne_runtime::trace::Tracer;
 use carbyne_runtime::{ShardCtx, race};
 use carbyne_time::{Clock, Duration, Instant, UnixTimestamp, parse_http_date_with_pivot};
+use carbyne_tls::ClientPemFiles;
 
 use crate::client::{ClientError, ClientRequest, ClientResponse};
 use crate::pool::{ConnPool, ConnPoolConfig, Origin, PoolIo};
@@ -26,8 +29,8 @@ use crate::types::{DEFAULT_MAX_HEADERS, Headers, WellKnownHeader};
 
 const USER_AGENT: &str = concat!("OTel-OTLP-Exporter-Carbyne/", env!("CARGO_PKG_VERSION"));
 
-/// How long the collector gets to answer one request.
-const ATTEMPT_TIMEOUT: Duration = Duration::from_nanos(10_000_000_000);
+/// Pause of an exporter that can never send anything.
+const IDLE: Duration = Duration::from_nanos(10_000_000_000);
 
 const BACKOFF: BackoffConfig = BackoffConfig {
     initial: Duration::from_nanos(1_000_000_000),
@@ -47,8 +50,13 @@ const MIN_DELAY: Duration = Duration::from_nanos(1_000_000);
 /// How often a waiting exporter looks whether it should stop.
 const STOP_CHECK: Duration = Duration::from_nanos(50_000_000);
 
-/// Most headers that [`OtlpConfig::headers`] may have. The exporter adds two.
-pub const MAX_OTLP_HEADERS: usize = DEFAULT_MAX_HEADERS - 2;
+/// How much of a request is compressed before the shard gets to do other things. This takes some
+/// 3 microseconds, and 25 if more comes in than goes out.
+const GZIP_STEP: usize = 2 * 1024;
+const GZIP_STEP_BEHIND: usize = 16 * 1024;
+
+/// Most headers that [`OtlpConfig::headers`] may have. The exporter adds three.
+pub const MAX_OTLP_HEADERS: usize = DEFAULT_MAX_HEADERS - 3;
 
 /// Room for a response. A collector has little to say.
 const RESPONSE_BYTES: usize = 16 * 1024;
@@ -81,6 +89,9 @@ pub struct OtlpConfig<'a> {
     /// [`PoolIo::with_dns`], and `https` needs [`PoolIo::with_tls`].
     pub origin: Origin<'a>,
 
+    /// What `tls_in` reads. The exporter itself does not look at files.
+    pub tls_files: ClientPemFiles<'a>,
+
     /// Sent along with every request, such as an API key. [`MAX_OTLP_HEADERS`] at most.
     pub headers: Option<&'a Headers<'a, DEFAULT_MAX_HEADERS>>,
 
@@ -100,11 +111,22 @@ pub struct OtlpConfig<'a> {
     /// Time from one report of all metrics to the next.
     pub metric_interval: Duration,
 
-    /// How long to keep trying to send the same data before it is given up.
+    /// How long to keep trying to send the same data. Then it is dropped, and until the collector
+    /// takes something again, only one span or log record at a time is put at risk. The others
+    /// wait as long as there is room for them.
     pub timeout: Duration,
+
+    /// The part of [`Self::timeout`] that one request may take. An exporter that is told to stop
+    /// can take twice as long if the collector does not answer.
+    pub request_timeout: Duration,
 
     /// Memory for one request, 64 KiB at least. What does not fit goes into the next request.
     pub request_bytes: usize,
+
+    /// Compresses requests to about a tenth, for a microsecond of CPU time per span or record.
+    /// That is worth it if the collector is on another machine, and not if it is on this one.
+    /// Takes 240 KiB more memory and half of [`Self::request_bytes`].
+    pub gzip: bool,
 }
 
 impl core::fmt::Debug for OtlpConfig<'_> {
@@ -168,6 +190,11 @@ impl<'a> OtlpConfig<'a> {
             seed,
             path: Path::Base(""),
             origin: Origin::http("127.0.0.1", 4318),
+            tls_files: ClientPemFiles {
+                roots: None,
+                cert: None,
+                key: None,
+            },
             headers: None,
             span_delay: Duration::from_nanos(5_000_000_000),
             span_batch: 512,
@@ -175,7 +202,9 @@ impl<'a> OtlpConfig<'a> {
             log_batch: 512,
             metric_interval: Duration::from_nanos(60_000_000_000),
             timeout: Duration::from_nanos(10_000_000_000),
+            request_timeout: Duration::from_nanos(10_000_000_000),
             request_bytes: 256 * 1024,
+            gzip: false,
         }
     }
 }
@@ -252,9 +281,14 @@ pub struct OtlpExporter<'a> {
     conns: ConnPool<'a>,
     rng: SecureRng,
     request: ByteBuf<'a>,
+    gzip: Option<Gzip<'a>>,
     response: ByteBuf<'a>,
-    /// Not to send anything before.
+    /// When the collector wants to hear from us again.
     quiet_until: Instant,
+    /// That, or later if our own patience is what we wait for.
+    retry_at: Instant,
+    /// Whether the collector failed to take the last request, for a reason that will pass.
+    down: bool,
 }
 
 impl core::fmt::Debug for OtlpExporter<'_> {
@@ -264,6 +298,34 @@ impl core::fmt::Debug for OtlpExporter<'_> {
             .field("origin", &self.cfg.origin)
             .field("target", &self.target)
             .finish_non_exhaustive()
+    }
+}
+
+/// The compressed version of a request.
+struct Gzip<'a> {
+    encoder: GzipEncoder<'a>,
+    body: ByteBuf<'a>,
+    headers: Headers<'a, DEFAULT_MAX_HEADERS>,
+}
+
+impl Gzip<'_> {
+    /// Returns false if the result is not even half as large as `request` may be. Then it is no
+    /// use.
+    async fn compress(&mut self, ctx: ShardCtx<'_>, request: &[u8], step: usize) -> bool {
+        self.body.clear();
+        let Ok(mut stream) = self.encoder.start(request, &mut self.body) else {
+            return false;
+        };
+        loop {
+            match stream.step(step) {
+                Ok(true) => return true,
+                // To yield is not enough, since a shard sees to its I/O only when no task can run.
+                Ok(false) => {
+                    let _ = ctx.sleep(Duration::from_nanos(1)).await;
+                }
+                Err(_) => return false,
+            }
+        }
     }
 }
 
@@ -339,6 +401,19 @@ impl<'a> OtlpExporter<'a> {
             let _ = headers.push(h.name, h.value);
         }
 
+        let request_bytes = cfg.request_bytes.max(min_request);
+        let gzip = if cfg.gzip {
+            let mut headers = headers.clone();
+            let _ = headers.append("content-encoding", "gzip");
+            Some(Gzip {
+                encoder: GzipEncoder::new_in(arena, Level::Default)?,
+                body: ByteBuf::new_in(arena, request_bytes / 2)?,
+                headers,
+            })
+        } else {
+            None
+        };
+
         let conns = ConnPoolConfig {
             enable_tls: cfg.origin.tls,
             enable_h2: cfg.origin.tls,
@@ -354,28 +429,30 @@ impl<'a> OtlpExporter<'a> {
             headers,
             conns: ConnPool::new_in(arena, conns)?,
             rng: SecureRng::from_seed(cfg.seed.derive(domain, shard)),
-            request: ByteBuf::new_in(arena, cfg.request_bytes.max(min_request))?,
+            request: ByteBuf::new_in(arena, request_bytes)?,
+            gzip,
             response: ByteBuf::new_in(arena, response)?,
             quiet_until: Instant::EPOCH,
+            retry_at: Instant::EPOCH,
+            down: false,
         })
     }
 
-    /// Sends until `stop` is set. Then it sends what is left, without trying anything twice, and
-    /// returns. Set `stop` when the shard's servers are done, or the spans of their last requests
-    /// are lost. For metrics, that means the servers of all shards.
+    /// Sends until `stop` is set. Then it sends what is left, up to the first request that fails,
+    /// and returns. Set `stop` when the shard's servers are done, or the spans of their last
+    /// requests are lost. For metrics, that means the servers of all shards.
     pub async fn run<F, C>(&mut self, io: PoolIo<'_, '_, '_, F, C>, stop: Option<&AtomicBool>)
     where
         F: DnsSocketFactory + ?Sized,
         C: Clock + ?Sized,
     {
         match self.signal {
-            Signal::Spans | Signal::Logs => {
-                while self.wait_for_batch(io.ctx, stop).await {
-                    self.send_batches(&io, stop).await;
+            Signal::Spans | Signal::Logs => loop {
+                let more = self.wait_for_batch(io.ctx, stop).await;
+                if !self.send_batches(&io, stop).await || !more {
+                    break;
                 }
-
-                self.send_batches(&io, stop).await;
-            }
+            },
             Signal::Metrics => {
                 let started = unix_nanos(io.clock.unix_now());
                 let interval = self.cfg.metric_interval.max(MIN_DELAY);
@@ -402,6 +479,15 @@ impl<'a> OtlpExporter<'a> {
         (batch.max(1), delay.max(MIN_DELAY))
     }
 
+    /// How many spans or records could be sent now.
+    fn waiting(&self) -> u32 {
+        match (self.signal, self.logs) {
+            (Signal::Metrics, _) => 0,
+            (_, Some(logs)) => logs.records(),
+            _ => self.tel.finished_spans(),
+        }
+    }
+
     /// Waits for a full batch, but not longer than a span or record may have to wait. Returns
     /// false if `stop` is set.
     async fn wait_for_batch(&self, ctx: ShardCtx<'_>, stop: Option<&AtomicBool>) -> bool {
@@ -418,20 +504,32 @@ impl<'a> OtlpExporter<'a> {
         !is_set(stop)
     }
 
-    /// Sends the spans that have finished by now, or the records that have been written.
-    async fn send_batches<F, C>(&mut self, io: &PoolIo<'_, '_, '_, F, C>, stop: Option<&AtomicBool>)
+    /// Waits until the next request may be sent. Returns false if `stop` is set and the collector
+    /// does not want to hear from us before.
+    async fn wait_for_turn(&self, ctx: ShardCtx<'_>, stop: Option<&AtomicBool>) -> bool {
+        sleep_until(ctx, self.retry_at, stop).await || ctx.now() >= self.quiet_until
+    }
+
+    /// Sends the spans that have finished by now, or the records that have been written. Returns
+    /// false if `stop` is set and there is no point in sending more.
+    async fn send_batches<F, C>(
+        &mut self,
+        io: &PoolIo<'_, '_, '_, F, C>,
+        stop: Option<&AtomicBool>,
+    ) -> bool
     where
         F: DnsSocketFactory + ?Sized,
         C: Clock + ?Sized,
     {
         let (batch, _) = self.batch();
-        let mut left = match self.logs {
-            Some(logs) => logs.records(),
-            None => self.tel.finished_spans(),
-        };
-        while left > 0 && sleep_until(io.ctx, self.quiet_until, stop).await {
+        let mut left = self.waiting();
+        while left > 0 {
+            if !self.wait_for_turn(io.ctx, stop).await {
+                return false;
+            }
+
             self.request.clear();
-            let limit = left.min(batch);
+            let limit = if self.down { 1 } else { left.min(batch) };
             let now = io.ctx.now();
             let taken = if let Some(logs) = self.logs {
                 logs.take_logs(self.tel, limit, &mut self.response, &mut self.request)
@@ -442,18 +540,20 @@ impl<'a> OtlpExporter<'a> {
             let Ok(taken) = taken else {
                 // Not one fits behind the resource. That will not change, but whoever waits for
                 // this shard should not notice.
-                let _ = sleep_until(io.ctx, now.saturating_add(ATTEMPT_TIMEOUT), stop).await;
-                return;
+                let _ = sleep_until(io.ctx, now.saturating_add(IDLE), stop).await;
+                return true;
             };
             if taken == 0 {
-                return;
+                return true;
             }
 
             left = left.saturating_sub(taken);
             if !self.export(io, taken, stop).await && is_set(stop) {
-                return;
+                return false;
             }
         }
+
+        true
     }
 
     async fn send_metrics<F, C>(
@@ -467,7 +567,7 @@ impl<'a> OtlpExporter<'a> {
     {
         let now = unix_nanos(io.clock.unix_now());
         let mut export = self.tel.shared().export_metrics(started, now);
-        while sleep_until(io.ctx, self.quiet_until, stop).await {
+        while self.wait_for_turn(io.ctx, stop).await {
             self.request.clear();
             let points = export.fill(&mut self.request).unwrap_or(0);
             if points == 0 || !self.export(io, points, stop).await {
@@ -490,12 +590,27 @@ impl<'a> OtlpExporter<'a> {
     {
         let started = io.ctx.now();
         let deadline = started.saturating_add(self.cfg.timeout);
+        let is_behind = self.waiting() >= self.batch().0;
+        let chunk = if is_behind {
+            GZIP_STEP_BEHIND
+        } else {
+            GZIP_STEP
+        };
+        let zipped = match &mut self.gzip {
+            Some(gzip) => gzip.compress(io.ctx, self.request.as_bytes(), chunk).await,
+            None => false,
+        };
+        let (headers, body) = match &self.gzip {
+            Some(gzip) if zipped => (&gzip.headers, &gzip.body),
+            _ => (&self.headers, &self.request),
+        };
         let mut backoff = Backoff::new(BACKOFF);
         let last = loop {
+            let last_try = is_set(stop);
             let left = deadline.saturating_duration_since(io.ctx.now());
-            let request = ClientRequest::post(self.target, self.request.as_bytes())
-                .headers(&self.headers)
-                .timeout(left.min(ATTEMPT_TIMEOUT));
+            let request = ClientRequest::post(self.target, body.as_bytes())
+                .headers(headers)
+                .timeout(left.min(self.cfg.request_timeout));
             self.response.clear();
             let answer = self
                 .conns
@@ -508,13 +623,22 @@ impl<'a> OtlpExporter<'a> {
                 )
                 .await;
             let outcome = judge(answer, io.clock.unix_now());
+            self.down = outcome.retry.is_some();
             let Some(asked) = outcome.retry else {
+                self.retry_at = Instant::EPOCH;
                 break outcome;
             };
 
+            let now = io.ctx.now();
             let delay = backoff.next_delay(&mut self.rng).unwrap_or(BACKOFF.max);
-            self.quiet_until = io.ctx.now().saturating_add(delay.max(asked));
-            if self.quiet_until > deadline || !sleep_until(io.ctx, self.quiet_until, stop).await {
+            self.quiet_until = now.saturating_add(asked);
+            self.retry_at = now.saturating_add(delay.max(asked));
+            if last_try || self.retry_at > deadline || !self.wait_for_turn(io.ctx, stop).await {
+                break outcome;
+            }
+
+            // The last report has newer values than this one.
+            if is_set(stop) && self.signal == Signal::Metrics {
                 break outcome;
             }
         };

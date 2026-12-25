@@ -10,7 +10,7 @@
 //!
 //! Prometheus scrapes `GET /metrics` on a port of its own, `--metrics-port` (default `9464`).
 //! With `--otel`, metrics and traces also go to an OpenTelemetry collector on this machine, or
-//! wherever the standard `OTEL_*` environment variables say.
+//! wherever the standard `OTEL_*` environment variables say, if that is an IP address.
 //!
 //! Routes:
 //!   `GET  /`           -> `200 OK` `"hello from carbyne-http\n"`
@@ -76,8 +76,15 @@ mod os_server {
     /// Per-shard allowance for what this binary carves besides `ServerPools`.
     const APP_MISC_BYTES: usize = 1024 * 1024;
 
-    /// Per-shard memory for `--otel`: 2,048 spans and two requests.
-    const OTEL_BYTES: usize = 3 * 1024 * 1024;
+    /// Per-shard memory for `--otel`: two requests, also compressed, and the memory for that.
+    const OTEL_BYTES: usize = 2 * 1024 * 1024;
+
+    /// More of it for each span, and for TLS with the authorities that a system trusts.
+    const OTEL_SPAN_BYTES: usize = 1_200;
+    const OTEL_TLS_BYTES: usize = 2 * 1024 * 1024;
+
+    /// Enough to read those authorities from a file, at startup.
+    const PEM_BYTES: usize = 512 * 1024;
 
     /// Period between per-shard memory-ledger snapshots.
     const LEDGER_INTERVAL_NS: u64 = 250_000_000;
@@ -668,16 +675,52 @@ mod os_server {
             say(&["ignoring ", name, "\n"]);
         }
 
-        let reachable =
-            |cfg: OtlpConfig<'_>| !cfg.origin.tls && IpAddr::parse_str(cfg.origin.host).is_ok();
+        let reachable = |cfg: OtlpConfig<'_>| IpAddr::parse_str(cfg.origin.host).is_ok();
         if !otel.traces.is_none_or(reachable) || !otel.metrics.is_none_or(reachable) {
-            say(&["--otel needs an http endpoint with an IP address\n"]);
+            say(&["--otel needs an endpoint with an IP address\n"]);
             return None;
         }
 
         cfg.service = otel.service.unwrap_or(cfg.service);
         cfg.resource = resource;
         Some(otel)
+    }
+
+    /// Memory that each shard needs to do what `otel` asks for.
+    fn otel_bytes(otel: &OtelEnv<'_>, max_spans: u32) -> usize {
+        let tls = [otel.traces, otel.metrics]
+            .into_iter()
+            .flatten()
+            .filter(|cfg| cfg.origin.tls)
+            .count();
+        (max_spans as usize)
+            .saturating_mul(OTEL_SPAN_BYTES)
+            .saturating_add(OTEL_BYTES + tls * OTEL_TLS_BYTES)
+    }
+
+    /// `io` with the TLS settings of `cfg`.
+    fn with_otel_tls<'a, 'rt>(
+        io: PoolIo<'rt, 'a, 'a, OsSocketFactory, OsClock>,
+        arena: &mut Arena<'a>,
+        cfg: OtlpConfig<'a>,
+        args: &ProcessArgs,
+    ) -> Result<PoolIo<'rt, 'a, 'a, OsSocketFactory, OsClock>, OsError> {
+        if !cfg.origin.tls {
+            return Ok(io);
+        }
+
+        let mut map = MemoryMap::new(PEM_BYTES, args).map_err(|_| OsError::out_of_memory())?;
+        let scratch = map
+            .arena()
+            .alloc_zeroed(PEM_BYTES)
+            .map_err(|_| OsError::out_of_memory())?;
+        let tls_cfg = cfg.tls_in(arena, scratch).map_err(|err| {
+            let mut line = InlineStr::<1024>::new();
+            let _ = writeln!(line, "--otel: {err}: {:?}", cfg.tls_files);
+            let _ = carbyne_sys::write_stderr_all(line.as_bytes());
+            OsError::io()
+        })?;
+        Ok(PoolIo { tls_cfg, ..io })
     }
 
     fn generate_ephemeral_certs(now: UnixTimestamp) -> Result<EphemeralCerts, ()> {
@@ -977,7 +1020,7 @@ mod os_server {
             runtime_bytes
                 .saturating_add(plan.pools.arena_bytes(&srv_cfg))
                 .saturating_add(APP_MISC_BYTES)
-                .saturating_add(if otel.is_some() { OTEL_BYTES } else { 0 })
+                .saturating_add(otel.map_or(0, |otel| otel_bytes(&otel, trace_cfg.max_spans)))
                 .next_multiple_of(2 * 1024 * 1024)
         };
 
@@ -1294,15 +1337,17 @@ mod os_server {
                 if let Some(otel) = otel {
                     let io = PoolIo::new(ctx, io_pool, &OsSocketFactory, clock_ref);
                     let spans = match otel.traces {
-                        Some(cfg) => Some(
-                            OtlpExporter::spans_in(shard.arena_mut(), tel, cfg)
+                        Some(cfg) => {
+                            let io = with_otel_tls(io, shard.arena_mut(), cfg, &args)?;
+                            let spans = OtlpExporter::spans_in(shard.arena_mut(), tel, cfg)
                                 .and_then(|e| shard.arena_mut().alloc_val(e))
-                                .map_err(|_| OsError::out_of_memory())?,
-                        ),
+                                .map_err(|_| OsError::out_of_memory())?;
+                            Some((spans, io))
+                        }
                         None => None,
                     };
                     let spawned = shard.spawn(async move {
-                        if let Some(spans) = spans {
+                        if let Some((spans, io)) = spans {
                             spans.run(io, Some(conns_done)).await;
                         }
 
@@ -1321,6 +1366,7 @@ mod os_server {
                     if let Some(cfg) = otel.metrics
                         && shard.shard_id() == ShardId::ZERO
                     {
+                        let io = with_otel_tls(io, shard.arena_mut(), cfg, &args)?;
                         let metrics = OtlpExporter::metrics_in(shard.arena_mut(), tel, cfg)
                             .and_then(|e| shard.arena_mut().alloc_val(e))
                             .map_err(|_| OsError::out_of_memory())?;

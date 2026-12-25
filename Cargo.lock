@@ -161,6 +161,7 @@ dependencies = [
  "carbyne-bytes",
  "carbyne-cli",
  "carbyne-collections",
+ "carbyne-compress",
  "carbyne-crypto",
  "carbyne-dns",
  "carbyne-encoding",
