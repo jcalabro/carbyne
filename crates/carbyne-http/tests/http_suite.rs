@@ -50,6 +50,8 @@ mod http_otlp;
 #[cfg(not(miri))]
 mod http_trace;
 #[cfg(not(miri))]
+mod otel_env;
+#[cfg(not(miri))]
 #[path = "../../carbyne-ops/tests/otlp_reader.rs"]
 mod otlp_reader;
 #[cfg(not(miri))]
@@ -6131,6 +6133,8 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     http_trace::test_traced_requests_dst(args)?;
     #[cfg(not(miri))]
     http_otlp::test_otlp_exporter_dst(args)?;
+    #[cfg(not(miri))]
+    otel_env::test_otel_env(*args)?;
     #[cfg(not(miri))]
     test_tls_sni_vhosts_and_421_misdirected_dst()?;
     let _ = args;

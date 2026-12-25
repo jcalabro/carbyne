@@ -483,6 +483,12 @@ pub struct EnvEntry<'a> {
 }
 
 impl<'a> EnvEntry<'a> {
+    /// `raw` as an entry, such as `KEY=value`.
+    #[must_use]
+    pub const fn new(raw: &'a [u8]) -> Self {
+        Self { raw }
+    }
+
     #[must_use]
     pub const fn as_bytes(self) -> &'a [u8] {
         self.raw

@@ -257,7 +257,7 @@ fn test_sampling(arena: &mut Arena<'_>) -> Result<(), i32> {
     }
 
     // A public server starts over, and strangers cannot make it record.
-    let tel = shard(&mut scope, Sampler::ratio(0.0), 4, 512, 2)?;
+    let tel = shard(&mut scope, Sampler::restart(0.0), 4, 512, 2)?;
     let (context, span) = tel.start_span(SpanKind::Server, caller, now);
     if span.is_some() || context.is_sampled() || context.trace_id() == TRACE_ID {
         return Err(6);
@@ -268,7 +268,7 @@ fn test_sampling(arena: &mut Arena<'_>) -> Result<(), i32> {
         return Err(13);
     }
 
-    let tel = shard(&mut scope, Sampler::ratio(1.0), 4, 512, 3)?;
+    let tel = shard(&mut scope, Sampler::restart(1.0), 4, 512, 3)?;
     let (context, span) = tel.start_span(SpanKind::Server, quiet, now);
     let span = span.ok_or(7)?;
     if context.trace_id() == TRACE_ID || !context.tracestate().is_empty() {
@@ -287,6 +287,42 @@ fn test_sampling(arena: &mut Arena<'_>) -> Result<(), i32> {
 
     drop(child);
     span.end(now);
+
+    // The share alone decides which of the callers' traces are recorded. They stay their traces.
+    let tel = shard(&mut scope, Sampler::ratio(0.25), 4, 512, 5)?;
+    for (low, records) in [
+        (1, true),
+        ((1 << 62) - 1, true),
+        (1 << 62, false),
+        (u64::MAX, false),
+    ] {
+        for sampled in [true, false] {
+            let sent = TraceContext::new(TRACE_ID << 64 | u128::from(low), SPAN_ID, sampled);
+            let caller = TraceContext::parse(&sent.traceparent(), "v=1");
+            let (context, span) = tel.start_span(SpanKind::Server, caller, now);
+            if span.is_some() != records
+                || context.is_sampled() != records
+                || (context.span_id() == SPAN_ID) == records
+                || context.trace_id() != caller.trace_id()
+                || context.tracestate() != "v=1"
+            {
+                return Err(15);
+            }
+
+            if span.is_some_and(|span| span.context(caller) != context) {
+                return Err(16);
+            }
+
+            let (_, below) = tel.start_span(SpanKind::Client, context, now);
+            let skipped = tel.skip_span(caller);
+            if below.is_some() != records
+                || skipped.is_sampled() != records
+                || skipped.span_id() != SPAN_ID
+            {
+                return Err(17);
+            }
+        }
+    }
 
     // The share is kept, and the same traces are picked by every service with the same share.
     let count = 20_000;
@@ -531,12 +567,13 @@ fn test_span_model(args: ProcessArgs, arena: &mut Arena<'_>) -> Result<(), i32> 
     let mut runner = PropRunner::new(args, "carbyne-ops", "ops_suite");
     let run = runner.check("span_store_model", 100, 1, |rng| {
         let mut scope = arena.checkpoint();
-        let follows = rng.next_bool();
-        let sampler = if follows {
-            Sampler::parent_or_ratio(1.0)
-        } else {
-            Sampler::ratio(1.0)
-        };
+        let (sampler, follows) = *rng
+            .choose(&[
+                (Sampler::parent_or_ratio(1.0), true),
+                (Sampler::ratio(1.0), true),
+                (Sampler::restart(1.0), false),
+            ])
+            .ok_or(1)?;
         let span_bytes = 256 + rng.range_u64(300) as u16;
         let tel = shard(
             &mut scope,

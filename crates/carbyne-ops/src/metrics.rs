@@ -155,6 +155,13 @@ impl<'a> RegistryConfig<'a> {
             latency_bounds: &LATENCY_BOUNDS,
         }
     }
+
+    /// Whether [`Self::resource`] may have one more attribute, with this key.
+    #[must_use]
+    pub fn accepts(&self, key: &str) -> bool {
+        let taken = self.resource.iter().map(|(key, _)| *key);
+        valid_label(key, taken.chain(exposition::RESOURCE_KEYS))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -462,8 +469,8 @@ impl<'r, 'a> Registry<'r, 'a> {
         }
 
         for (i, (key, _)) in cfg.resource.iter().enumerate() {
-            let earlier = cfg.resource.iter().take(i).map(|(k, _)| *k);
-            if !valid_label(key, earlier.chain(exposition::RESOURCE_KEYS)) {
+            let resource = cfg.resource.get(..i).unwrap_or(&[]);
+            if !(RegistryConfig { resource, ..cfg }).accepts(key) {
                 return Err(RegistryError::InvalidLabel);
             }
         }

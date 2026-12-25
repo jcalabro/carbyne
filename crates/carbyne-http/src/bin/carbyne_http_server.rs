@@ -9,7 +9,8 @@
 //!   (positional `[port] [shards]` is also supported; defaults: `127.0.0.1:8080`, `4` shards)
 //!
 //! Prometheus scrapes `GET /metrics` on a port of its own, `--metrics-port` (default `9464`).
-//! `--otlp http://127.0.0.1:4318` also sends metrics and traces to an OpenTelemetry collector.
+//! With `--otel`, metrics and traces also go to an OpenTelemetry collector on this machine, or
+//! wherever the standard `OTEL_*` environment variables say.
 //!
 //! Routes:
 //!   `GET  /`           -> `200 OK` `"hello from carbyne-http\n"`
@@ -38,7 +39,7 @@ mod os_server {
     use carbyne_encoding::base64;
     use carbyne_encoding::json::{JsonError, JsonReader, JsonWriter};
     use carbyne_http::{
-        HttpServer, HttpTransport, OtlpConfig, OtlpExporter, PoolIo, RadixRouter, Request,
+        HttpServer, HttpTransport, OtelEnv, OtlpConfig, OtlpExporter, PoolIo, RadixRouter, Request,
         ResponseBuilder, RouteParams, ServerConfig, ServerPools, StatusCode, WellKnownHeader,
         WsCloseCode, WsLimits, WsMessageKind, serve_metrics,
     };
@@ -67,16 +68,16 @@ mod os_server {
 
     static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
-    /// Shards that still send spans, and whether all have finished. The last report of the
-    /// metrics waits for that, so that it has every count.
-    static EXPORTING: AtomicU32 = AtomicU32::new(0);
-    static EXPORTED: AtomicBool = AtomicBool::new(false);
+    /// Shards that still serve requests or send spans, and whether all have finished. The last
+    /// report of the metrics waits for that, so that it has every count.
+    static RECORDING: AtomicU32 = AtomicU32::new(0);
+    static RECORDED: AtomicBool = AtomicBool::new(false);
 
     /// Per-shard allowance for what this binary carves besides `ServerPools`.
     const APP_MISC_BYTES: usize = 1024 * 1024;
 
-    /// Per-shard memory for `--otlp`: 2,048 spans and two requests.
-    const OTLP_BYTES: usize = 3 * 1024 * 1024;
+    /// Per-shard memory for `--otel`: 2,048 spans and two requests.
+    const OTEL_BYTES: usize = 3 * 1024 * 1024;
 
     /// Period between per-shard memory-ledger snapshots.
     const LEDGER_INTERVAL_NS: u64 = 250_000_000;
@@ -97,8 +98,7 @@ mod os_server {
     }
 
     impl<'a> AppMetrics<'a> {
-        fn new_in(arena: &mut Arena<'a>, shards: u16) -> Result<Self, RegistryError> {
-            let cfg = RegistryConfig::new("carbyne_http_server", shards);
+        fn new_in(arena: &mut Arena<'a>, cfg: RegistryConfig<'a>) -> Result<Self, RegistryError> {
             let mut reg = Registry::new_in(arena, cfg)?;
             let requests = reg.counter(
                 "app.requests",
@@ -232,13 +232,9 @@ mod os_server {
             #[arg(opt, value_name = "PORT")]
             metrics_port: Option<u16>,
 
-            /// Send metrics and traces to the OpenTelemetry collector at URL, http and by IP address
-            #[arg(opt, value_name = "URL")]
-            otlp: Option<&'a str>,
-
-            /// Percentage of requests to trace with --otlp (default 1)
-            #[arg(opt, value_name = "PCT")]
-            trace_pct: Option<u32>,
+            /// Send metrics and traces to an OpenTelemetry collector, as the OTEL_* variables say
+            #[arg(flag)]
+            otel: bool,
 
             /// Number of worker shards
             #[arg(opt, short = 's', long = "shards", value_name = "N")]
@@ -649,6 +645,41 @@ mod os_server {
         }
     }
 
+    /// Reads the `OTEL_*` variables, and says which of them have no effect. `None` if this binary
+    /// cannot reach the collector they name.
+    fn read_otel_env<'a>(
+        arena: &mut Arena<'a>,
+        args: ProcessArgs,
+        seed: Seed,
+        cfg: &mut RegistryConfig<'a>,
+    ) -> Option<OtelEnv<'a>> {
+        let say = |parts: &[&str]| {
+            for part in parts {
+                let _ = carbyne_sys::write_stderr_all(part.as_bytes());
+            }
+        };
+        let read = OtelEnv::read_in(arena, seed, args.envs())
+            .and_then(|otel| Ok((otel, otel.resource_in(arena, &[])?)));
+        let Ok((otel, resource)) = read else {
+            say(&["the OTEL_* variables are too long\n"]);
+            return None;
+        };
+        for name in otel.ignored {
+            say(&["ignoring ", name, "\n"]);
+        }
+
+        let reachable =
+            |cfg: OtlpConfig<'_>| !cfg.origin.tls && IpAddr::parse_str(cfg.origin.host).is_ok();
+        if !otel.traces.is_none_or(reachable) || !otel.metrics.is_none_or(reachable) {
+            say(&["--otel needs an http endpoint with an IP address\n"]);
+            return None;
+        }
+
+        cfg.service = otel.service.unwrap_or(cfg.service);
+        cfg.resource = resource;
+        Some(otel)
+    }
+
     fn generate_ephemeral_certs(now: UnixTimestamp) -> Result<EphemeralCerts, ()> {
         let mut krng = SecureRng::from_os().map_err(|_| ())?;
         let root_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
@@ -874,26 +905,43 @@ mod os_server {
 
         let parsed_cidr: Option<IpNet> = opts.allow_cidr;
 
+        let shards = max_shards.min(u16::try_from(MAX_SHARDS).unwrap_or(u16::MAX));
+        let metrics_bytes = REGISTRY_BYTES + usize::from(shards) * SHARD_CELL_BYTES;
+        let Ok(mut metrics_map) = MemoryMap::new(metrics_bytes, &args) else {
+            let _ = carbyne_sys::write_stderr_all(b"failed to map metric memory\n");
+            return 1;
+        };
+        let mut metrics_arena = metrics_map.arena();
+        let mut metrics_cfg = RegistryConfig::new("carbyne_http_server", shards);
         let Ok(seed) = Seed::from_os() else {
             let _ = carbyne_sys::write_stderr_all(b"the OS gave no random numbers\n");
             return 1;
         };
-        let otlp_cfg = opts.otlp.map(|url| {
-            OtlpConfig::new(seed.derive(b"otlp", 0), url)
-                .filter(|cfg| !cfg.origin.tls && IpAddr::parse_str(cfg.origin.host).is_ok())
-        });
-        if matches!(otlp_cfg, Some(None)) {
-            let _ = carbyne_sys::write_stderr_all(
-                b"--otlp needs a URL like http://127.0.0.1:4318, with an IP address\n",
-            );
-            return 2;
-        }
+        let otel = if opts.otel {
+            let otlp_seed = seed.derive(b"otlp", 0);
+            let Some(otel) = read_otel_env(&mut metrics_arena, args, otlp_seed, &mut metrics_cfg)
+            else {
+                return 2;
+            };
 
-        let otlp_cfg = otlp_cfg.flatten();
-        let trace_cfg = TraceConfig::new(
+            Some(otel)
+        } else {
+            None
+        };
+        let Ok(metrics) = AppMetrics::new_in(&mut metrics_arena, metrics_cfg) else {
+            let _ = carbyne_sys::write_stderr_all(b"failed to set up metrics\n");
+            return 1;
+        };
+
+        let traces = otel.is_some_and(|otel| otel.traces.is_some());
+        let sampler = otel.and_then(|otel| otel.sampler);
+        let mut trace_cfg = TraceConfig::new(
             seed.derive(b"trace", 0),
-            Sampler::parent_or_ratio(f64::from(opts.trace_pct.unwrap_or(1)) / 100.0),
+            sampler.unwrap_or(Sampler::parent_or_ratio(1.0)),
         );
+        if let Some(count) = otel.and_then(|otel| otel.max_spans) {
+            trace_cfg.max_spans = count;
+        }
 
         let mut cfg = ShardedConfig::for_args(
             &args,
@@ -929,7 +977,7 @@ mod os_server {
             runtime_bytes
                 .saturating_add(plan.pools.arena_bytes(&srv_cfg))
                 .saturating_add(APP_MISC_BYTES)
-                .saturating_add(if otlp_cfg.is_some() { OTLP_BYTES } else { 0 })
+                .saturating_add(if otel.is_some() { OTEL_BYTES } else { 0 })
                 .next_multiple_of(2 * 1024 * 1024)
         };
 
@@ -979,17 +1027,6 @@ mod os_server {
         };
         let metrics_handle = metrics_listener.into_raw();
 
-        let shards = max_shards.min(u16::try_from(MAX_SHARDS).unwrap_or(u16::MAX));
-        let metrics_bytes = REGISTRY_BYTES + usize::from(shards) * SHARD_CELL_BYTES;
-        let Ok(mut metrics_map) = MemoryMap::new(metrics_bytes, &args) else {
-            let _ = carbyne_sys::write_stderr_all(b"failed to map metric memory\n");
-            return 1;
-        };
-        let Ok(metrics) = AppMetrics::new_in(&mut metrics_map.arena(), shards) else {
-            let _ = carbyne_sys::write_stderr_all(b"failed to set up metrics\n");
-            return 1;
-        };
-
         let Ok(mut maps) = ShardedMaps::new_numa_local(2 * 1024 * 1024, &cfg) else {
             let _ = carbyne_sys::write_stderr_all(b"failed to map shard arenas\n");
             return 1;
@@ -1024,7 +1061,7 @@ mod os_server {
                     .telemetry
                     .claim(shard.shard_id())
                     .ok_or_else(OsError::invalid_input)?;
-                if otlp_cfg.is_some() {
+                if traces {
                     tel = tel
                         .trace_in(shard.arena_mut(), &trace_cfg)
                         .map_err(|_| OsError::out_of_memory())?;
@@ -1254,26 +1291,40 @@ mod os_server {
                     .arena_mut()
                     .alloc_val(AtomicBool::new(false))
                     .map_err(|_| OsError::out_of_memory())?;
-                if let Some(cfg) = otlp_cfg {
+                if let Some(otel) = otel {
                     let io = PoolIo::new(ctx, io_pool, &OsSocketFactory, clock_ref);
-                    let spans = OtlpExporter::spans_in(shard.arena_mut(), tel, cfg)
-                        .and_then(|e| shard.arena_mut().alloc_val(e))
-                        .map_err(|_| OsError::out_of_memory())?;
+                    let spans = match otel.traces {
+                        Some(cfg) => Some(
+                            OtlpExporter::spans_in(shard.arena_mut(), tel, cfg)
+                                .and_then(|e| shard.arena_mut().alloc_val(e))
+                                .map_err(|_| OsError::out_of_memory())?,
+                        ),
+                        None => None,
+                    };
                     let spawned = shard.spawn(async move {
-                        spans.run(io, Some(conns_done)).await;
-                        if EXPORTING.fetch_sub(1, Ordering::AcqRel) == 1 {
-                            EXPORTED.store(true, Ordering::Release);
+                        if let Some(spans) = spans {
+                            spans.run(io, Some(conns_done)).await;
+                        }
+
+                        while !conns_done.load(Ordering::Acquire) {
+                            let _ = ctx.sleep(Duration::from_nanos(50_000_000)).await;
+                        }
+
+                        if RECORDING.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            RECORDED.store(true, Ordering::Release);
                         }
                     });
                     if spawned.is_ok() {
-                        let _ = EXPORTING.fetch_add(1, Ordering::Relaxed);
+                        let _ = RECORDING.fetch_add(1, Ordering::Relaxed);
                     }
 
-                    if shard.shard_id() == ShardId::ZERO {
+                    if let Some(cfg) = otel.metrics
+                        && shard.shard_id() == ShardId::ZERO
+                    {
                         let metrics = OtlpExporter::metrics_in(shard.arena_mut(), tel, cfg)
                             .and_then(|e| shard.arena_mut().alloc_val(e))
                             .map_err(|_| OsError::out_of_memory())?;
-                        let _ = shard.spawn(metrics.run(io, Some(&EXPORTED)));
+                        let _ = shard.spawn(metrics.run(io, Some(&RECORDED)));
                     }
                 }
 

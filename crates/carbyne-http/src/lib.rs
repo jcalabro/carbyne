@@ -26,6 +26,7 @@ pub mod h2;
 pub mod hpack;
 pub mod hpack_table;
 mod observe;
+pub mod otel_env;
 pub mod otlp;
 pub mod pool;
 pub mod router;
@@ -55,7 +56,8 @@ pub use h2::{
 pub use hpack::{
     HpackDecodeErr, HpackDecoder, HpackEncoder, HpackError, huffman_decode, huffman_encode,
 };
-pub use otlp::{OtlpConfig, OtlpExporter};
+pub use otel_env::OtelEnv;
+pub use otlp::{MAX_OTLP_HEADERS, OtlpConfig, OtlpExporter};
 pub use pool::{ConnPool, ConnPoolConfig, ConnPoolStats, Origin, PoolIo};
 pub use router::{
     MAX_ROUTE_PARAMS, MethodMask, RadixRouter, RouteError, RouteMatch, RouteParams, RouteResult,

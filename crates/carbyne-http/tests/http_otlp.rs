@@ -156,7 +156,7 @@ fn parse(request: &[u8]) -> Option<Seen> {
     let signal = match head.lines().next()? {
         "POST /otlp/v1/traces HTTP/1.1" => Signal::Spans,
         "POST /otlp/v1/metrics HTTP/1.1" => Signal::Metrics,
-        "POST /otlp/v1/logs HTTP/1.1" => Signal::Logs,
+        "POST /in/?key=a/b HTTP/1.1" => Signal::Logs,
         _ => return None,
     };
     let mut seen = Seen {
@@ -325,20 +325,26 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
     let urls = own
         .alloc_with(4, |_| InlineStr::<48>::new())
         .map_err(|_| 1474)?;
-    for (url, port) in urls.iter_mut().zip([4318, 4319, 4320, 4321]) {
-        let _ = write!(url, "http://{}:{port}/otlp/", addr.ip());
+    for (url, end) in urls
+        .iter_mut()
+        .zip(["4318/otlp/", "4319/otlp/", "4320", "4321/in/?key=a/b"])
+    {
+        let _ = write!(url, "http://{}:{end}", addr.ip());
     }
 
     let config = |i: usize| {
-        let mut cfg = OtlpConfig::new(Seed::from_u64(3), urls.get(i)?.as_str())?;
+        let url = urls.get(i)?.as_str();
+        let seed = Seed::from_u64(3);
+        let mut cfg = if i == 3 {
+            OtlpConfig::new(seed, "http://localhost")?.with_url(url)?
+        } else {
+            OtlpConfig::new(seed, url)?
+        };
         cfg.headers = Some(headers);
         cfg.span_batch = 4;
         cfg.log_batch = 4;
         cfg.request_bytes = 0;
-        if i == 2 {
-            cfg.timeout = Duration::from_secs_saturating(3);
-        }
-
+        cfg.timeout = Duration::from_secs_saturating(if i == 2 { 3 } else { 30 });
         Some(cfg)
     };
     let stop: &_ = own.alloc_val(AtomicBool::new(false)).map_err(|_| 1474)?;
@@ -394,6 +400,23 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
         stop.store(true, Ordering::Release);
     });
 
+    // Without any delay, an exporter still lets others run, and stops when told to.
+    let quiet = Tracer::new_in(&mut own, 512, clock, Level::Info, policy).map_err(|_| 1474)?;
+    let quiet: &_ = own.alloc_val(RefCell::new(quiet)).map_err(|_| 1474)?;
+    let quiet_stop: &_ = own.alloc_val(AtomicBool::new(false)).map_err(|_| 1474)?;
+    let mut cfg = config(0).ok_or(1475)?;
+    cfg.log_delay = Duration::ZERO;
+    let exporter = OtlpExporter::logs_in(&mut own, tel, cfg, quiet).map_err(|_| 1475)?;
+    let exporter = own.alloc_val(exporter).map_err(|_| 1475)?;
+    let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+        exporter.run(io, Some(quiet_stop)).await;
+        quiet_stop.store(false, Ordering::Release);
+    });
+    let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+        let _ = ctx1.sleep(Duration::from_millis_saturating(100)).await;
+        quiet_stop.store(true, Ordering::Release);
+    });
+
     let _ = sim.spawn_on(1, ShardId::ZERO, async move {
         // One record waits for a second, and four go at once. The collector sends those back, and
         // while it wants to be left alone, the oldest of a hundred more make room for the rest.
@@ -408,6 +431,7 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
         ended.get().iter().all(|at| (369_000..370_000).contains(at)),
         1477,
     )?;
+    check(!quiet_stop.load(Ordering::Acquire), 1476)?;
     check(pool1.in_use() == 0, 1477)?;
     check_requests(&logs[0].borrow(), &logs[1].borrow(), JOBS)?;
     check_logs(&logs[2].borrow())?;

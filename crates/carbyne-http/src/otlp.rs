@@ -41,8 +41,14 @@ const BACKOFF: BackoffConfig = BackoffConfig {
 /// Longest `Retry-After` that is obeyed. A nonsensical one must not end the export for good.
 const MAX_RETRY_AFTER: Duration = Duration::from_nanos(300_000_000_000);
 
+/// Shortest pause between two rounds, so that an exporter with nothing to do yields.
+const MIN_DELAY: Duration = Duration::from_nanos(1_000_000);
+
 /// How often a waiting exporter looks whether it should stop.
 const STOP_CHECK: Duration = Duration::from_nanos(50_000_000);
+
+/// Most headers that [`OtlpConfig::headers`] may have. The exporter adds two.
+pub const MAX_OTLP_HEADERS: usize = DEFAULT_MAX_HEADERS - 2;
 
 /// Room for a response. A collector has little to say.
 const RESPONSE_BYTES: usize = 16 * 1024;
@@ -56,18 +62,26 @@ const MIN_REQUEST_BYTES: usize = 64 * 1024;
 /// The same for logs. A record takes up to 64 KiB, and some more as OTLP.
 const MIN_LOGS_REQUEST_BYTES: usize = 128 * 1024;
 
-/// Where an [`OtlpExporter`] sends to, and when.
+/// Path that requests go to.
 #[derive(Debug, Clone, Copy)]
+enum Path<'a> {
+    /// The path of each signal goes behind it. Without a slash at the end.
+    Base(&'a str),
+    /// With the query, if there is one.
+    Exact(&'a str),
+}
+
+/// Where an [`OtlpExporter`] sends to, and when.
+#[derive(Clone, Copy)]
 pub struct OtlpConfig<'a> {
     seed: Seed,
-    /// Path of the endpoint, without a slash at the end.
-    prefix: &'a str,
+    path: Path<'a>,
 
     /// The collector, as [`Self::new`] found it in the endpoint. A host name needs
     /// [`PoolIo::with_dns`], and `https` needs [`PoolIo::with_tls`].
     pub origin: Origin<'a>,
 
-    /// Sent along with every request, such as an API key. 62 at most.
+    /// Sent along with every request, such as an API key. [`MAX_OTLP_HEADERS`] at most.
     pub headers: Option<&'a Headers<'a, DEFAULT_MAX_HEADERS>>,
 
     /// Longest time that a finished span waits before it is sent.
@@ -93,34 +107,87 @@ pub struct OtlpConfig<'a> {
     pub request_bytes: usize,
 }
 
+impl core::fmt::Debug for OtlpConfig<'_> {
+    /// Leaves out the seed and the headers, which are secrets.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OtlpConfig")
+            .field("origin", &self.origin)
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> OtlpConfig<'a> {
-    /// `endpoint` is the base URL of a collector, such as `http://127.0.0.1:4318`. `None` if it
-    /// is not an `http` or `https` URL.
+    /// `endpoint` is the base URL of a collector, such as `http://127.0.0.1:4318`. Traces go to
+    /// `/v1/traces` below it, metrics to `/v1/metrics`, and logs to `/v1/logs`. `None` if it is
+    /// not an `http` or `https` URL.
+    ///
+    /// With `http`, `localhost` means 127.0.0.1 and needs no DNS.
     ///
     /// TLS keys come from `seed`, so it has to be a secret, such as [`Seed::from_os`]. All
     /// shards may share one configuration.
     #[must_use]
     pub fn new(seed: Seed, endpoint: &'a str) -> Option<Self> {
-        let uri = Uri::parse(endpoint).ok()?;
-        let origin = Origin::from_uri(&uri)?;
-        if origin.host.is_empty() || uri.query().is_some() {
-            return None;
-        }
+        Self::local(seed).with_endpoint(endpoint)
+    }
 
+    /// The same settings, but requests go to `url` exactly as it is. An exporter of another
+    /// signal then needs another configuration.
+    #[must_use]
+    pub fn with_url(self, url: &'a str) -> Option<Self> {
+        let (uri, origin) = parse_url(url)?;
+        let len = |part: Option<&str>| part.map_or(0, |part| part.len() + 1);
+        let end = url.len() - len(uri.fragment());
+        let start = end - len(uri.query()) - uri.path().len();
+        let path = match url.get(start..end)? {
+            "" => "/",
+            path if path.starts_with('/') => path,
+            _ => return None,
+        };
+        let path = Path::Exact(path);
         Some(Self {
-            seed,
-            prefix: uri.path().trim_end_matches('/'),
+            path,
             origin,
+            ..self
+        })
+    }
+
+    pub(crate) fn with_endpoint(self, endpoint: &'a str) -> Option<Self> {
+        let (uri, origin) = parse_url(endpoint)?;
+        let path = Path::Base(uri.path().trim_end_matches('/'));
+        uri.query().is_none().then_some(Self {
+            path,
+            origin,
+            ..self
+        })
+    }
+
+    /// Where collectors listen unless told otherwise.
+    pub(crate) const fn local(seed: Seed) -> Self {
+        Self {
+            seed,
+            path: Path::Base(""),
+            origin: Origin::http("127.0.0.1", 4318),
             headers: None,
             span_delay: Duration::from_nanos(5_000_000_000),
             span_batch: 512,
             log_delay: Duration::from_nanos(1_000_000_000),
             log_batch: 512,
             metric_interval: Duration::from_nanos(60_000_000_000),
-            timeout: Duration::from_nanos(30_000_000_000),
+            timeout: Duration::from_nanos(10_000_000_000),
             request_bytes: 256 * 1024,
-        })
+        }
     }
+}
+
+fn parse_url(url: &str) -> Option<(Uri<'_>, Origin<'_>)> {
+    let uri = Uri::parse(url).ok()?;
+    let mut origin = Origin::from_uri(&uri)?;
+    if origin.host.eq_ignore_ascii_case("localhost") && !origin.tls {
+        origin.host = "127.0.0.1";
+    }
+
+    (!origin.host.is_empty()).then_some((uri, origin))
 }
 
 /// What an exporter sends, as a place in [`carbyne_ops::semconv::EXPORTERS`].
@@ -257,9 +324,12 @@ impl<'a> OtlpExporter<'a> {
             Signal::Logs => (MIN_LOGS_REQUEST_BYTES, MAX_RECORD_BYTES),
         };
         arena.section("http.otlp");
-        let room = arena.alloc_uninit(cfg.prefix.len() + path.len())?;
-        let mut target = FixedStr::from_uninit_slice(room);
-        let _ = target.try_push_str(cfg.prefix);
+        let (base, path) = match cfg.path {
+            Path::Base(base) => (base, path),
+            Path::Exact(path) => ("", path),
+        };
+        let mut target = FixedStr::new_in(arena, base.len() + path.len())?;
+        let _ = target.try_push_str(base);
         let _ = target.try_push_str(path);
 
         let mut headers = Headers::new();
@@ -308,10 +378,11 @@ impl<'a> OtlpExporter<'a> {
             }
             Signal::Metrics => {
                 let started = unix_nanos(io.clock.unix_now());
-                let mut next = io.ctx.now().saturating_add(self.cfg.metric_interval);
+                let interval = self.cfg.metric_interval.max(MIN_DELAY);
+                let mut next = io.ctx.now().saturating_add(interval);
                 while sleep_until(io.ctx, next, stop).await {
                     self.send_metrics(&io, started, stop).await;
-                    next = next.saturating_add(self.cfg.metric_interval);
+                    next = next.saturating_add(interval);
                     next = next.max(io.ctx.now());
                 }
 
@@ -323,12 +394,12 @@ impl<'a> OtlpExporter<'a> {
     }
 
     /// How many go into one request, and how long to wait for them.
-    const fn batch(&self) -> (u32, Duration) {
+    fn batch(&self) -> (u32, Duration) {
         let (batch, delay) = match self.signal {
             Signal::Logs => (self.cfg.log_batch, self.cfg.log_delay),
             _ => (self.cfg.span_batch, self.cfg.span_delay),
         };
-        (if batch == 0 { 1 } else { batch }, delay)
+        (batch.max(1), delay.max(MIN_DELAY))
     }
 
     /// Waits for a full batch, but not longer than a span or record may have to wait. Returns

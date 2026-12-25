@@ -210,9 +210,17 @@ fn whole_entries(state: &str) -> &str {
 /// Chooses which traces are recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sampler {
-    /// Share of new traces to record, out of 2^63.
+    /// Share of traces to record, out of 2^63.
     share: u64,
-    follows_callers: bool,
+    callers: Callers,
+}
+
+/// What a caller from elsewhere decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Callers {
+    Nothing,
+    Trace,
+    TraceAndRecording,
 }
 
 impl Sampler {
@@ -220,15 +228,22 @@ impl Sampler {
     /// linked to the caller's. For servers that strangers can reach: nobody outside can choose
     /// what is recorded.
     #[must_use]
+    pub const fn restart(share: f64) -> Self {
+        Self::new(share, Callers::Nothing)
+    }
+
+    /// Continues the caller's trace, but records `share` (0 to 1) of all traces, whether the
+    /// caller does or not. `OpenTelemetry` calls this `traceidratio`.
+    #[must_use]
     pub const fn ratio(share: f64) -> Self {
-        Self::new(share, false)
+        Self::new(share, Callers::Trace)
     }
 
     /// Continues the caller's trace and records it if the caller does. Records `share` (0 to 1)
     /// of the traces that start here. For servers that only your own services call.
     #[must_use]
     pub const fn parent_or_ratio(share: f64) -> Self {
-        Self::new(share, true)
+        Self::new(share, Callers::TraceAndRecording)
     }
 
     #[allow(
@@ -236,13 +251,13 @@ impl Sampler {
         clippy::cast_sign_loss,
         clippy::cast_precision_loss
     )]
-    const fn new(share: f64, follows_callers: bool) -> Self {
+    const fn new(share: f64, callers: Callers) -> Self {
         const ALL: u64 = 1 << 63;
         // The cast gives zero for negative numbers and NaN.
         let scaled = (share * ALL as f64) as u64;
         Self {
             share: if scaled > ALL { ALL } else { scaled },
-            follows_callers,
+            callers,
         }
     }
 
@@ -497,14 +512,27 @@ impl<'a> SpanStore<'a> {
         self.rng.borrow_mut().next_u64().max(1)
     }
 
-    /// Whether a span under `parent` begins a trace.
-    const fn starts_trace(&self, parent: &TraceContext<'_>) -> bool {
-        parent.is_none() || parent.remote && !self.sampler.follows_callers
+    /// The place under which a new span continues a trace, and whether that is recorded. `None`
+    /// if the span begins a trace.
+    const fn continued<'p>(&self, parent: TraceContext<'p>) -> Option<TraceContext<'p>> {
+        if parent.is_none() {
+            return None;
+        }
+
+        match self.sampler.callers {
+            Callers::Nothing if parent.remote => None,
+            Callers::Trace => {
+                let [_, low] = parent.trace_id;
+                let sampled = self.sampler.takes(low);
+                Some(TraceContext { sampled, ..parent })
+            }
+            _ => Some(parent),
+        }
     }
 
     /// What to pass on from a place under `parent` that has no span.
     pub(crate) fn skip<'p>(&self, parent: TraceContext<'p>) -> TraceContext<'p> {
-        if !self.starts_trace(&parent) {
+        if let Some(parent) = self.continued(parent) {
             return parent;
         }
 
@@ -523,7 +551,7 @@ impl<'a> SpanStore<'a> {
         parent: TraceContext<'p>,
         now: Instant,
     ) -> (TraceContext<'p>, Option<SpanRecord<'a>>) {
-        if !self.starts_trace(&parent) {
+        if let Some(parent) = self.continued(parent) {
             if !parent.sampled {
                 return (parent, None);
             }
