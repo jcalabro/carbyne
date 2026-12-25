@@ -972,6 +972,22 @@ mod os_server {
                     None
                 };
 
+                shard.arena_mut().section("app.handler");
+                let handler: &_ = shard
+                    .arena_mut()
+                    .alloc_val(move |req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
+                        if let Some(trie) = allow_trie
+                            && !check_cidr_allow(trie, req)
+                        {
+                            let _ = CIDR_DENIED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                            res.empty(StatusCode::FORBIDDEN);
+                            return;
+                        }
+
+                        router.dispatch(req, res, handle_route);
+                    })
+                    .map_err(|_| OsError::out_of_memory())?;
+
                 // Build optional shard-local `TlsServerConfig` from either `--cert`/`--key` PEMs or ephemeral certs.
                 shard.arena_mut().section("app.tls_config");
                 let tls_cfg_opt: Option<&_> = if use_tls {
@@ -1305,17 +1321,7 @@ mod os_server {
                                 &mut rng,
                                 Some(&SHUTDOWN),
                                 None,
-                                move |req, res| {
-                                    if let Some(trie) = allow_trie
-                                        && !check_cidr_allow(trie, req)
-                                    {
-                                        let _ = CIDR_DENIED_TOTAL.fetch_add(1, Ordering::Relaxed);
-                                        res.empty(StatusCode::FORBIDDEN);
-                                        return;
-                                    }
-
-                                    router.dispatch(req, res, handle_route);
-                                },
+                                handler,
                             )
                             .await;
                     });
@@ -1328,17 +1334,7 @@ mod os_server {
                                 clock_ref,
                                 Some(&SHUTDOWN),
                                 None,
-                                move |req, res| {
-                                    if let Some(trie) = allow_trie
-                                        && !check_cidr_allow(trie, req)
-                                    {
-                                        let _ = CIDR_DENIED_TOTAL.fetch_add(1, Ordering::Relaxed);
-                                        res.empty(StatusCode::FORBIDDEN);
-                                        return;
-                                    }
-
-                                    router.dispatch(req, res, handle_route);
-                                },
+                                handler,
                             )
                             .await;
                     });

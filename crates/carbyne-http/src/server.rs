@@ -21,7 +21,7 @@ use carbyne_io::{
 use carbyne_net::{Authority, SocketAddr, Uri, normalize_path};
 use carbyne_rand::SecureRng;
 use carbyne_runtime::sync::Semaphore;
-use carbyne_runtime::{ArenaRuntimeExt, ShardCtx};
+use carbyne_runtime::{ArenaRuntimeExt, MEDIUM_TASK_BYTES, ShardCtx};
 use carbyne_sys::ErrorKind;
 use carbyne_time::{Clock, Deadline, Duration, Instant, UnixTimestamp, format_http_date};
 use carbyne_tls::{
@@ -600,6 +600,7 @@ pub struct HttpServer<'a> {
     date_cache: Cell<DateCache>,
     resp_scratch: RefCell<&'a mut [MaybeUninit<u8>]>,
     active_conns: Cell<u32>,
+    refused_conns: Cell<u64>,
     /// Free-buffer count below which idle connections park without buffers.
     idle_reserve: usize,
     bufs: BufPools<'a>,
@@ -618,6 +619,16 @@ impl core::fmt::Debug for HttpServer<'_> {
             .field("h2_capacity", &self.h2_capacity())
             .finish_non_exhaustive()
     }
+}
+
+/// Fails the build if `task` outgrows the runtime's 1 KiB task slots. Servers size that slab
+/// for their connection count, so a larger task would compete for the few 4 KiB slots instead.
+const fn fits_medium_slot<T>(task: T) -> T {
+    const {
+        assert!(size_of::<T>() <= MEDIUM_TASK_BYTES);
+    }
+
+    task
 }
 
 struct ActiveConnGuard<'s> {
@@ -677,6 +688,7 @@ impl<'a> HttpServer<'a> {
             date_cache: Cell::new(DateCache::new()),
             resp_scratch: RefCell::new(resp_scratch),
             active_conns: Cell::new(0),
+            refused_conns: Cell::new(0),
             idle_reserve: io_pool
                 .capacity()
                 .saturating_mul(usize::from(cfg.idle_hold_min_free_pct))
@@ -750,6 +762,13 @@ impl<'a> HttpServer<'a> {
         self.active_conns.get()
     }
 
+    /// Connections a listener closed because the shard had no task slot left for them.
+    #[must_use]
+    #[inline]
+    pub const fn refused_connections(&self) -> u64 {
+        self.refused_conns.get()
+    }
+
     #[must_use]
     #[inline]
     pub fn active_h2_connections(&self) -> usize {
@@ -779,6 +798,9 @@ impl<'a> HttpServer<'a> {
     ///
     /// Handles transient `accept` errors, `EMFILE` backoff, spawn-failure FD cleanup, and
     /// graceful drain of active connections before returning.
+    ///
+    /// Every connection borrows `handler`, so what it captures does not add to a connection's
+    /// memory. Carve a capturing handler from the shard arena with `alloc_val`.
     pub async fn serve_listener<C, F>(
         &'a self,
         ctx: ShardCtx<'a>,
@@ -786,10 +808,10 @@ impl<'a> HttpServer<'a> {
         clock: &'a C,
         shutdown: Option<&AtomicBool>,
         max_conns: Option<u64>,
-        handler: F,
+        handler: &'a F,
     ) where
         C: Clock + ?Sized,
-        F: Fn(&Request<'_>, &mut ResponseBuilder<'_>) + Copy + 'a,
+        F: Fn(&Request<'_>, &mut ResponseBuilder<'_>),
     {
         let mut accepted = 0u64;
         let mut incoming = ctx.accept_stream(listener);
@@ -808,12 +830,13 @@ impl<'a> HttpServer<'a> {
                 Ok(conn) => {
                     accepted += 1;
                     let raw_handle = conn.raw_handle();
-                    let spawned = ctx.spawn(async move {
+                    let task = async move {
                         let mut h = handler;
                         let _ = self.serve_connection(ctx, conn, clock, &mut h).await;
-                    });
+                    };
 
-                    if spawned.is_err() {
+                    if ctx.spawn(fits_medium_slot(task)).is_err() {
+                        self.refused_conns.set(self.refused_conns.get() + 1);
                         let _ = ctx.close_raw(raw_handle, None).await;
                     }
                 }
@@ -1206,10 +1229,10 @@ impl<'a> HttpServer<'a> {
         rng: &mut SecureRng,
         shutdown: Option<&AtomicBool>,
         max_conns: Option<u64>,
-        handler: F,
+        handler: &'a F,
     ) where
         C: Clock + ?Sized,
-        F: FnMut(&Request<'_>, &mut ResponseBuilder<'_>) + Copy + 'a,
+        F: Fn(&Request<'_>, &mut ResponseBuilder<'_>),
     {
         let mut accepted: u64 = 0;
         let mut incoming = ctx.accept_stream(listener);
@@ -1242,6 +1265,7 @@ impl<'a> HttpServer<'a> {
                     });
 
                     if spawned.is_err() {
+                        self.refused_conns.set(self.refused_conns.get() + 1);
                         let _ = ctx.close_raw(raw_handle, None).await;
                     }
                 }

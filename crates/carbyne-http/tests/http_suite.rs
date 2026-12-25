@@ -1474,33 +1474,37 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
     let c_h2_reuse = engine.net_mut().open_tcp_socket(0).map_err(|_| 527)?;
     let c_h2_mux = engine.net_mut().open_tcp_socket(0).map_err(|_| 528)?;
 
+    let handler: &_ = arena
+        .alloc_val(|req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
+            total_reqs.set(total_reqs.get() + 1);
+            router.dispatch(req, res, |route, params, req, res| match route {
+                1 => res.text(StatusCode::OK, "world"),
+                2 => {
+                    res.set_status(StatusCode::OK);
+                    let _ = res.write_body(req.body);
+                }
+                3 => {
+                    res.set_status(StatusCode::OK);
+                    let _ = res.write_body(params.get("id").unwrap_or("?").as_bytes());
+                }
+                4 => {
+                    // 4 KiB payload to exercise HTTP/2 flow-control backpressure & resumption.
+                    res.set_status(StatusCode::OK);
+                    let chunk = [b'Z'; 512];
+                    for _ in 0..8 {
+                        let _ = res.write_body(&chunk);
+                    }
+                }
+                _ => res.empty(StatusCode::NOT_FOUND),
+            });
+        })
+        .map_err(|_| 529)?;
+
     // Server accept loop via `HttpServer::serve_listener` (9 connections).
     engine
         .spawn_on(0, ShardId::ZERO, async move {
             server
-                .serve_listener(ctx, &listener, clock, None, Some(9), |req, res| {
-                    total_reqs.set(total_reqs.get() + 1);
-                    router.dispatch(req, res, |route, params, req, res| match route {
-                        1 => res.text(StatusCode::OK, "world"),
-                        2 => {
-                            res.set_status(StatusCode::OK);
-                            let _ = res.write_body(req.body);
-                        }
-                        3 => {
-                            res.set_status(StatusCode::OK);
-                            let _ = res.write_body(params.get("id").unwrap_or("?").as_bytes());
-                        }
-                        4 => {
-                            // 4 KiB payload to exercise HTTP/2 flow-control backpressure & resumption.
-                            res.set_status(StatusCode::OK);
-                            let chunk = [b'Z'; 512];
-                            for _ in 0..8 {
-                                let _ = res.write_body(&chunk);
-                            }
-                        }
-                        _ => res.empty(StatusCode::NOT_FOUND),
-                    });
-                })
+                .serve_listener(ctx, &listener, clock, None, Some(9), handler)
                 .await;
         })
         .map_err(|_| 529)?;
@@ -3525,8 +3529,8 @@ fn test_m6_audit_async_ws_h2_and_server_dst(args: &ProcessArgs) -> Result<(), i3
         let router: &_ = arena.alloc_val(r).map_err(|_| 959)?;
         let ws_srv_backing = arena.alloc_uninit::<u8>(40 * 1024).map_err(|_| 960)?;
 
-        let _ = sim.spawn_on(0, ShardId::ZERO, async move {
-            srv.serve_listener(ctx0, &http_ln, clk, None, Some(3), |req, res| {
+        let handler: &_ = arena
+            .alloc_val(|req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
                 router.dispatch(req, res, |id, _params, req, res| match id {
                     1 => {
                         let host = req.host().unwrap_or("none");
@@ -3543,7 +3547,11 @@ fn test_m6_audit_async_ws_h2_and_server_dst(args: &ProcessArgs) -> Result<(), i3
                     _ => res.empty(StatusCode::NOT_FOUND),
                 });
             })
-            .await;
+            .map_err(|_| 959)?;
+
+        let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+            srv.serve_listener(ctx0, &http_ln, clk, None, Some(3), handler)
+                .await;
             let _ = ctx0.close_raw(http_ln.into_raw(), None).await;
         });
 
@@ -4004,7 +4012,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
                 &mut srng,
                 None,
                 Some(3),
-                |req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
+                &|req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
                     res.set_status(StatusCode::OK);
                     let _ = res.write_body(req.authority.unwrap_or("").as_bytes());
                 },
@@ -4500,7 +4508,7 @@ fn run_buffer_economy(
             clock,
             None,
             Some(conns as u64 + 1),
-            |req, res| {
+            &|req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
                 res.set_status(StatusCode::OK);
                 let _ = res.write_body(if req.body.is_empty() { b"hi" } else { req.body });
             },
@@ -4643,10 +4651,9 @@ fn run_buffer_economy(
     check(pool0.in_use() == 0, 1309)
 }
 
-/// Six keep-alive clients on two nodes (a simulated shard runs seven connections) send
-/// eight requests each at once to a shard that lets in
-/// `admit_per_tick` admissions a tick. Returns how many admissions had to wait and the fewest
-/// I/O buffers in use while a request from the middle of the run was handled.
+/// Six keep-alive clients on two nodes send eight requests each at once to a shard that lets
+/// in `admit_per_tick` admissions a tick. Returns how many admissions had to wait and the
+/// fewest I/O buffers in use while a request from the middle of the run was handled.
 #[cfg(not(miri))]
 fn run_admission(args: &ProcessArgs, admit_per_tick: u32) -> Result<(u64, usize), i32> {
     const CLIENTS: u32 = 6;
@@ -4685,25 +4692,22 @@ fn run_admission(args: &ProcessArgs, admit_per_tick: u32) -> Result<(u64, usize)
         .map_err(|_| 1335)?;
     let srv: &_ = arena.alloc_val(srv_val).map_err(|_| 1335)?;
 
-    let _ = sim.spawn_on(0, ShardId::ZERO, async move {
-        srv.serve_listener(
-            ctx0,
-            &ln,
-            clock,
-            None,
-            Some(u64::from(CLIENTS)),
-            |_req, res| {
-                // In this window every connection has had a request, and so a read buffer,
-                // and none has had its last.
-                if (CLIENTS * 2..CLIENTS * (ROUNDS - 2)).contains(&served.get()) {
-                    min_bufs.set(min_bufs.get().min(pool0.in_use()));
-                }
+    let handler: &_ = arena
+        .alloc_val(|_req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
+            // In this window every connection has had a request, and so a read buffer,
+            // and none has had its last.
+            if (CLIENTS * 2..CLIENTS * (ROUNDS - 2)).contains(&served.get()) {
+                min_bufs.set(min_bufs.get().min(pool0.in_use()));
+            }
 
-                res.set_status(StatusCode::OK);
-                let _ = res.write_body(b"hi");
-            },
-        )
-        .await;
+            res.set_status(StatusCode::OK);
+            let _ = res.write_body(b"hi");
+        })
+        .map_err(|_| 1335)?;
+
+    let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+        srv.serve_listener(ctx0, &ln, clock, None, Some(u64::from(CLIENTS)), handler)
+            .await;
         let _ = ctx0.close_raw(ln.into_raw(), None).await;
     });
 
@@ -4751,6 +4755,94 @@ fn test_admission_dst(args: &ProcessArgs) -> Result<(), i32> {
     let (waited, bufs) = run_admission(args, 1)?;
     check(waited >= 40, 1341)?;
     check(bufs < 6, 1342)
+}
+
+/// Opens `conns` connections and keeps them open, to a server whose handler captures 256 bytes.
+/// Returns how many got an answer and how many the listener refused.
+#[cfg(not(miri))]
+fn run_capturing_handler(args: &ProcessArgs, conns: usize) -> Result<(usize, u64), i32> {
+    let mut map = MemoryMap::new(32 * 1024 * 1024, args).map_err(|_| 1350)?;
+    let mut arena = map.arena();
+    let mut sim_cfg = SimConfig::new(Seed::from_u64(0x4341_5054), 2, 1);
+    sim_cfg.io_bufs_per_shard = 128;
+    sim_cfg.io_buf_size = 4_096;
+    sim_cfg.node_partition_bytes = 2 * 1024 * 1024;
+    sim_cfg.net.max_sockets = 128;
+    sim_cfg.net.packet_pool_cap = 512;
+    let mut sim = SimEngine::new_in(&mut arena, sim_cfg).map_err(|_| 1351)?;
+    let (ln, addr) = sim.bind_tcp_listener(0, 8080).map_err(|_| 1352)?;
+
+    let clock: &_ = arena
+        .alloc_val(ManualClock::new(
+            carbyne_time::Instant::EPOCH,
+            UnixTimestamp::from_secs(1_764_960_000),
+        ))
+        .map_err(|_| 1353)?;
+    let served: &_ = arena.alloc_val(Cell::new(0usize)).map_err(|_| 1353)?;
+    let backing = arena.alloc_uninit::<u8>(1_024).map_err(|_| 1353)?;
+    let socks: &[Option<carbyne_io::TcpConn>] = arena
+        .alloc_with(conns, |_| sim.open_tcp_socket(1).ok())
+        .map_err(|_| 1353)?;
+
+    let (ctx0, pool0) = sim.shard_handles(0, ShardId::ZERO).ok_or(1354)?;
+    let (ctx1, pool1) = sim.shard_handles(1, ShardId::ZERO).ok_or(1354)?;
+    let srv_val = HttpServer::new_with_pools_in(
+        &mut arena,
+        pool0,
+        ServerConfig::STANDARD,
+        ServerPools::cleartext(0),
+    )
+    .map_err(|_| 1355)?;
+    let srv: &_ = arena.alloc_val(srv_val).map_err(|_| 1355)?;
+
+    let page = [b'p'; 256];
+    let handler: &_ = arena
+        .alloc_val(move |_req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
+            res.set_status(StatusCode::OK);
+            let _ = res.write_body(&page);
+        })
+        .map_err(|_| 1355)?;
+
+    let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+        srv.serve_listener(ctx0, &ln, clock, None, Some(conns as u64), handler)
+            .await;
+        let _ = ctx0.close_raw(ln.into_raw(), None).await;
+    });
+
+    let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+        const GET: &[u8] = b"GET /a HTTP/1.1\r\nhost: x\r\n\r\n";
+        let dl = ctx1.deadline_in(Duration::from_secs_saturating(5));
+        let mut out = ByteBuf::from_uninit_slice(backing);
+
+        for sock in socks.iter().flatten() {
+            if ctx1.connect(sock, addr, Some(dl)).await.is_ok()
+                && let Some((200, at)) = raw_exchange(ctx1, sock, pool1, &[GET], &mut out, dl).await
+                && out.as_bytes().get(at..) == Some(&page[..])
+            {
+                served.set(served.get() + 1);
+            }
+        }
+
+        for sock in socks.iter().flatten() {
+            let _ = ctx1.close_raw(sock.raw_handle(), None).await;
+        }
+    });
+
+    let _ = sim.run_until(carbyne_time::Instant::from_nanos(6_000_000_000), 2_000_000);
+    check(srv.active_connections() == 0, 1356)?;
+    Ok((served.get(), srv.refused_connections()))
+}
+
+/// What a handler captures does not count against a connection's 1 KiB task slot. A simulated
+/// shard has sixteen of those and eight of 4 KiB.
+#[cfg(not(miri))]
+fn test_capturing_handler_dst(args: &ProcessArgs) -> Result<(), i32> {
+    check(run_capturing_handler(args, 14)? == (14, 0), 1360)?;
+
+    // Past every slot, each connection is either answered or counted as refused.
+    let (served, refused) = run_capturing_handler(args, 40)?;
+    check(served >= 16 && refused >= 16, 1361)?;
+    check(served as u64 + refused == 40, 1362)
 }
 
 /// Idle connections give their buffers back under pressure and keep them otherwise.
@@ -4802,6 +4894,8 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_buffer_economy_dst(args)?;
     #[cfg(not(miri))]
     test_admission_dst(args)?;
+    #[cfg(not(miri))]
+    test_capturing_handler_dst(args)?;
     #[cfg(not(miri))]
     test_tls_sni_vhosts_and_421_misdirected_dst()?;
     let _ = args;

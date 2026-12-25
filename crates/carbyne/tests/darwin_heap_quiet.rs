@@ -235,7 +235,10 @@ mod darwin_audit {
         use core::sync::atomic::{AtomicBool, Ordering as AtmOrd};
 
         use carbyne::bytes::ByteBuf;
-        use carbyne::http::{ClientRequest, HttpServer, ServerConfig, StatusCode, http1_request};
+        use carbyne::http::{
+            ClientRequest, HttpServer, Request, ResponseBuilder, ServerConfig, StatusCode,
+            http1_request,
+        };
         use carbyne::io::{
             IoPoolConfig, RawIoHandle, bind_tcp_listener, mkdir_at_sync, open_dir_sync,
             open_tcp_socket, unlink_at_sync,
@@ -333,7 +336,7 @@ mod darwin_audit {
                             clock_ref,
                             Some(&SHUTDOWN),
                             None,
-                            |_req, res| {
+                            &|_req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
                                 res.text(StatusCode::OK, "ok");
                             },
                         )

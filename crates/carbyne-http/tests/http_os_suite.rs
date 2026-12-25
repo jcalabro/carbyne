@@ -79,6 +79,22 @@ mod os_reactor_tests {
                 .arena_mut()
                 .alloc_val(clock)
                 .map_err(|_| OsError::out_of_memory())?;
+            let handler: &_ = shard
+                .arena_mut()
+                .alloc_val(|req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
+                    router.dispatch(req, res, |route, params, req, res| match route {
+                        1 => {
+                            res.set_status(StatusCode::OK);
+                            let _ = res.write_body(params.get("id").unwrap_or("?").as_bytes());
+                        }
+                        2 => {
+                            res.set_status(StatusCode::OK);
+                            let _ = res.write_body(req.body);
+                        }
+                        _ => res.empty(StatusCode::NOT_FOUND),
+                    });
+                })
+                .map_err(|_| OsError::out_of_memory())?;
             let h2_cli: &mut _ = shard
                 .arena_mut()
                 .alloc_val(H2Connection::new(H2Role::Client, HttpLimits::STANDARD))
@@ -98,20 +114,7 @@ mod os_reactor_tests {
                         clock_ref,
                         Some(&E2E_SHUTDOWN),
                         None,
-                        |req, res| {
-                            router.dispatch(req, res, |route, params, req, res| match route {
-                                1 => {
-                                    res.set_status(StatusCode::OK);
-                                    let _ =
-                                        res.write_body(params.get("id").unwrap_or("?").as_bytes());
-                                }
-                                2 => {
-                                    res.set_status(StatusCode::OK);
-                                    let _ = res.write_body(req.body);
-                                }
-                                _ => res.empty(StatusCode::NOT_FOUND),
-                            });
-                        },
+                        handler,
                     )
                     .await;
             });
