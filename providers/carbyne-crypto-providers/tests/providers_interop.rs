@@ -15,7 +15,7 @@ use carbyne_time::UnixTimestamp;
 use carbyne_tls::{
     ArenaTlsExt as _, CertBuilderParams, CipherPolicy, CipherSuite, ClientConfig, ConnectedRecord,
     KeyExchangePolicy, NamedGroup, ServerConfigWith, ServerName, TlsConnWith,
-    TlsHandshakeScratchWith, TlsIdentity, TlsSigningKey, TrustStore, build_cert_der,
+    TlsHandshakeScratchWith, TlsIdentity, TlsSigningKey, TrustPolicy, TrustStore, build_cert_der,
 };
 
 const NOT_BEFORE: i64 = 1_700_000_000;
@@ -113,7 +113,7 @@ fn run_handshake<C: CryptoProvider, S: CryptoProvider>(
     let identity = TlsIdentity::new(&[leaf_der], signer).expect("identity");
     let sni = ServerName::parse("providers.carbyne.internal").expect("sni");
 
-    let mut ccfg = ClientConfig::new(&roots);
+    let mut ccfg = ClientConfig::new(TrustPolicy::Custom(&roots));
     ccfg.kex = kex;
     ccfg.ciphers = ciphers;
 
