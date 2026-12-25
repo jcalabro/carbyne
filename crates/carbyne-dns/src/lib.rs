@@ -23,13 +23,14 @@
 //! - Transport: EDNS with a fallback to plain DNS (RFC 6891), TCP when a reply is truncated, and
 //!   failover across nameservers with jittered backoff.
 //! - Cache: a bounded SipHash-1-3 LRU. Negative answers need an SOA, and an NXDOMAIN covers every
-//!   type of its name (RFC 2308).
+//!   type of its name (RFC 2308). Identical lookups that overlap share one query.
 //! - System configuration: `/etc/resolv.conf` and `/etc/hosts` on Linux, `mDNSResponder` on Darwin.
 //! - `localhost`, `.invalid`, and `.onion` never reach a nameserver (RFC 6761, RFC 7686).
 //!
 //! It does not validate DNSSEC. [`ResolverConfig`] holds every tunable.
 
 pub mod cache;
+mod merge;
 pub mod platform;
 pub mod resolver;
 pub mod server;

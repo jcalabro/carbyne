@@ -20,11 +20,12 @@ use carbyne_net::{
 };
 use carbyne_ops::{Backoff, BackoffConfig, Counter, JitterMode};
 use carbyne_rand::Rng;
-use carbyne_runtime::ShardCtx;
+use carbyne_runtime::{ShardCtx, with_deadline};
 use carbyne_sys::{ErrorKind, OsError};
 use carbyne_time::{Deadline, Duration, Instant};
 
 use crate::cache::{CachedOutcome, DnsCache, DnsCacheHit, MAX_CACHED_IPS};
+use crate::merge::{Answer, Flights, Lead, Role};
 
 /// Maximum CNAME chain hops followed when extracting answers.
 pub const MAX_CNAME_DEPTH: usize = 8;
@@ -89,6 +90,7 @@ pub struct DnsStats {
     pub cache_hits: Counter,
     pub cache_neg_hits: Counter,
     pub cache_misses: Counter,
+    pub merged_lookups: Counter,
     pub udp_queries: Counter,
     pub tcp_fallbacks: Counter,
     pub retries: Counter,
@@ -102,6 +104,8 @@ pub struct DnsStatsSnapshot {
     pub cache_hits: u64,
     pub cache_neg_hits: u64,
     pub cache_misses: u64,
+    /// Lookups answered by an identical one that was already under way.
+    pub merged_lookups: u64,
     pub udp_queries: u64,
     pub tcp_fallbacks: u64,
     pub retries: u64,
@@ -116,6 +120,7 @@ impl DnsStats {
             cache_hits: self.cache_hits.get(),
             cache_neg_hits: self.cache_neg_hits.get(),
             cache_misses: self.cache_misses.get(),
+            merged_lookups: self.merged_lookups.get(),
             udp_queries: self.udp_queries.get(),
             tcp_fallbacks: self.tcp_fallbacks.get(),
             retries: self.retries.get(),
@@ -192,6 +197,9 @@ pub struct ResolverConfig {
     pub neg_max_ttl: Duration,
     pub max_tcp_response_bytes: usize,
     pub max_concurrent_queries: u32,
+    /// Lookups that can wait at once for an identical one under way instead of sending their own
+    /// queries. Zero turns merging off.
+    pub max_merged_lookups: u32,
 }
 
 impl ResolverConfig {
@@ -217,6 +225,7 @@ impl ResolverConfig {
             neg_max_ttl: Duration::from_secs_saturating(300),
             max_tcp_response_bytes: MAX_TCP_DNS_RESPONSE_BYTES,
             max_concurrent_queries: 4,
+            max_merged_lookups: 64,
         }
     }
 
@@ -322,15 +331,17 @@ impl Drop for TcpScratchGuard<'_, '_> {
 
 /// Async cached DNS stub resolver over UDP with TCP fallback.
 ///
-/// Query methods take `&self`, allowing multiple concurrent lookups on a single shard. Up to
-/// `ResolverConfig::max_concurrent_queries` can be waiting on nameservers; cached answers are not
-/// limited. Dropping a lookup midway releases its buffers and sockets.
+/// Query methods take `&self`, allowing multiple concurrent lookups on a single shard. Identical
+/// ones share a query. Up to `ResolverConfig::max_concurrent_queries` can be waiting on
+/// nameservers; cached and shared answers are not limited. Dropping a lookup midway releases its
+/// buffers and sockets.
 pub struct DnsResolver<'a> {
     cfg: ResolverConfig,
     hosts_bytes: &'a [u8],
     cache: RefCell<DnsCache<'a>>,
     tcp_scratch: RefCell<Option<&'a mut [u8]>>,
     query_pool: &'a Pool<'a, QueryScratch>,
+    flights: Flights<'a>,
     stats: RefCell<DnsStats>,
     ns_cursor: Cell<usize>,
 }
@@ -374,15 +385,16 @@ fn transport_error(err: OsError) -> DnsError {
     }
 }
 
-/// Reports `outcome` to the caller, appending its addresses to `out`.
-fn settle(outcome: &CachedOutcome, out: &mut IpList) -> Result<usize, DnsError> {
-    match outcome {
-        CachedOutcome::Addresses(ips) => {
-            Ok(ips.as_slice().iter().map(|&ip| push_unique(out, ip)).sum())
-        }
-        CachedOutcome::NxDomain => Err(DnsError::NxDomain),
-        CachedOutcome::NoData => Err(DnsError::NoRecords),
-    }
+/// Reports `answer` to the caller, appending its addresses to `out`.
+fn settle(answer: Answer, out: &mut IpList) -> Result<usize, DnsError> {
+    answer.map(|ips| ips.as_slice().iter().map(|&ip| push_unique(out, ip)).sum())
+}
+
+/// How [`DnsResolver::share`] ends.
+enum Shared<'t, 'a> {
+    Answered(Result<usize, DnsError>),
+    /// The caller must look the name up and hand this to [`DnsResolver::finish`].
+    Lead(Lead<'t, 'a>),
 }
 
 /// Answers names that must not be sent to a nameserver: `localhost` (RFC 6761 §6.3), `.invalid`
@@ -431,6 +443,7 @@ impl<'a> DnsResolver<'a> {
         let tcp_scratch = arena.alloc_zeroed::<u8>(tcp_cap)?;
         let qpool_val = arena.carve_pool::<QueryScratch>(max_q)?;
         let query_pool: &'a Pool<'a, QueryScratch> = arena.alloc_val(qpool_val)?;
+        let flights = Flights::new_in(arena, max_q, cfg.max_merged_lookups)?;
 
         Ok(Self {
             cfg,
@@ -438,6 +451,7 @@ impl<'a> DnsResolver<'a> {
             cache: RefCell::new(cache),
             tcp_scratch: RefCell::new(Some(tcp_scratch)),
             query_pool,
+            flights,
             stats: RefCell::new(DnsStats::default()),
             ns_cursor: Cell::new(0),
         })
@@ -634,19 +648,19 @@ impl<'a> DnsResolver<'a> {
             self.search_candidate_count(hostname)
         };
 
-        // Cached answers need no query slot, so one is taken only when a query must be sent.
+        // Known answers need no query slot, so one is taken only when a query must be sent.
         let mut slot = None;
         for cand_idx in 0..total_candidates {
-            {
+            let lead = {
                 let Some(cand) = self.search_candidate_at(hostname, cand_idx) else {
                     continue;
                 };
 
-                match self.take_cached(&cand, qtype, io.ctx.now(), out) {
-                    Some(Err(DnsError::NxDomain)) => continue,
-                    Some(res) => return res,
-                    None => {}
-                }
+                let lead = match self.share(io.ctx, &cand, qtype, deadline, out).await {
+                    Shared::Answered(Err(DnsError::NxDomain)) => continue,
+                    Shared::Answered(res) => return res,
+                    Shared::Lead(lead) => lead,
+                };
 
                 if slot.is_none() {
                     slot = self.query_pool.acquire_one_with(QueryScratch::new);
@@ -655,19 +669,88 @@ impl<'a> DnsResolver<'a> {
                 let scratch = slot.as_mut().ok_or(DnsError::PoolExhausted)?;
                 scratch.cname_current = cand;
                 scratch.lookup_deadline = deadline;
-            }
+                lead
+            };
 
             let scratch = slot.as_mut().ok_or(DnsError::PoolExhausted)?;
-            match self
-                .query_name_with_cname_chase(scratch, io, rng, qtype, out)
-                .await
-            {
+            let res = self
+                .query_name_with_cname_chase(scratch, io, rng, qtype)
+                .await;
+            let answer = res.map(|()| scratch.answer_ips.clone());
+            match Self::finish(lead, answer, deadline, io.ctx.now(), out) {
                 Err(DnsError::NxDomain) => {}
                 res => return res,
             }
         }
 
         Err(DnsError::NxDomain)
+    }
+
+    /// Answers from the cache, or from an identical lookup already under way.
+    async fn share(
+        &self,
+        ctx: ShardCtx<'_>,
+        name: &DnsName,
+        qtype: DnsRecordType,
+        deadline: Option<Deadline>,
+        out: &mut IpList,
+    ) -> Shared<'_, 'a> {
+        loop {
+            if let Some(res) = self.take_cached(name, qtype, ctx.now(), out) {
+                return Shared::Answered(res);
+            }
+
+            let follow = match self.flights.join(name, qtype) {
+                Role::Lead(lead) => return Shared::Lead(lead),
+                Role::Follow(follow) => follow,
+            };
+
+            // The leader stalls if its task stops polling it, so wait only about as long as a
+            // query of our own could take.
+            let patience = ctx.deadline_in(self.query_time_limit());
+            let until = deadline.map_or(patience, |dl| dl.min(patience));
+            match with_deadline(ctx, Some(until), follow).await {
+                Ok(Some(answer)) => {
+                    self.stats.borrow_mut().merged_lookups.inc();
+                    return Shared::Answered(settle(answer, out));
+                }
+                // The leader was dropped, so look again.
+                Ok(None) => {}
+                Err(e)
+                    if e.kind() == ErrorKind::TimedOut
+                        && deadline.is_none_or(|dl| !dl.is_expired(ctx.now())) =>
+                {
+                    return Shared::Lead(self.flights.alone());
+                }
+                Err(e) => return Shared::Answered(Err(transport_error(e))),
+            }
+        }
+    }
+
+    /// How long every attempt at every nameserver takes if none of them answers.
+    fn query_time_limit(&self) -> Duration {
+        let resolv = &self.cfg.resolv;
+        let exchanges = resolv.nameservers.len().max(1) * usize::from(resolv.attempts.max(1));
+        self.cfg
+            .per_attempt_timeout
+            .saturating_mul(u64::try_from(exchanges).unwrap_or(u64::MAX))
+    }
+
+    /// Reports `answer` to the caller and to the lookups that followed it.
+    fn finish(
+        lead: Lead<'_, '_>,
+        answer: Answer,
+        deadline: Option<Deadline>,
+        now: Instant,
+        out: &mut IpList,
+    ) -> Result<usize, DnsError> {
+        // If this lookup ran out of time, a follower that started later may still have some. Then
+        // dropping `lead` makes one of them take over.
+        if answer.is_ok() || deadline.is_none_or(|dl| !dl.is_expired(now)) {
+            lead.land(&answer);
+        }
+
+        settle(answer, out)
     }
 
     /// Answers from the cache, if it knows `name`.
@@ -704,44 +787,44 @@ impl<'a> DnsResolver<'a> {
         deadline: Option<Deadline>,
         out: &mut IpList,
     ) -> Result<usize, DnsError> {
-        let now = io.ctx.now();
-        {
+        let lead = {
             let name = parse_query_name(hostname)?;
-            if let Some(res) = self.take_cached(&name, qtype, now, out) {
-                return res;
+            match self.share(io.ctx, &name, qtype, deadline, out).await {
+                Shared::Answered(res) => return res,
+                Shared::Lead(lead) => lead,
             }
-        }
+        };
 
         self.stats.borrow_mut().cache_misses.inc();
+        let now = io.ctx.now();
         let limit = self.cfg.per_attempt_timeout;
         let limit = deadline.map_or(limit, |dl| dl.remaining(now).min(limit));
         let res =
             crate::platform::sys_dns::resolve_system_record(io.ctx, hostname, qtype, limit).await;
 
-        self.record_system_dns_outcome(hostname, qtype, io.ctx.now(), res, out)
+        let now = io.ctx.now();
+        let answer = self.record_system_answer(hostname, qtype, now, res);
+        Self::finish(lead, answer, deadline, now, out)
     }
 
+    /// Caches what the OS answered.
     #[inline(never)]
-    fn record_system_dns_outcome(
+    fn record_system_answer(
         &self,
         hostname: &str,
         qtype: DnsRecordType,
-        done_now: Instant,
+        now: Instant,
         res: Result<(IpList, u32), DnsError>,
-        out: &mut IpList,
-    ) -> Result<usize, DnsError> {
-        let (outcome, ttl) = match res {
-            Ok((ips, ttl)) => (CachedOutcome::Addresses(ips), ttl),
+    ) -> Answer {
+        let (outcome, ttl) = match &res {
+            Ok((ips, ttl)) => (CachedOutcome::Addresses(ips.clone()), *ttl),
             Err(DnsError::NoRecords) => (CachedOutcome::NoData, SYSTEM_NEGATIVE_TTL_SECS),
-            Err(err) => return Err(err),
+            Err(err) => return Err(*err),
         };
 
         let name = parse_query_name(hostname)?;
-        let added = settle(&outcome, out);
-        self.cache
-            .borrow_mut()
-            .put(&name, qtype, outcome, ttl, done_now);
-        added
+        self.cache.borrow_mut().put(&name, qtype, outcome, ttl, now);
+        res.map(|(ips, _)| ips)
     }
 
     const fn search_candidate_count(&self, hostname: &str) -> usize {
@@ -786,15 +869,15 @@ impl<'a> DnsResolver<'a> {
         cand.is_query_domain().then_some(cand)
     }
 
-    /// Queries `scratch.cname_current`, following aliases whose target the server left out.
+    /// Queries `scratch.cname_current`, following aliases whose target the server left out. Leaves
+    /// the addresses in `scratch.answer_ips`.
     async fn query_name_with_cname_chase<F: DnsSocketFactory + ?Sized>(
         &self,
         scratch: &mut QueryScratch,
         io: &DnsIo<'_, '_, F>,
         rng: &mut Rng,
         qtype: DnsRecordType,
-        out: &mut IpList,
-    ) -> Result<usize, DnsError> {
+    ) -> Result<(), DnsError> {
         self.stats.borrow_mut().cache_misses.inc();
         scratch.cname_visited.clear();
         let _ = scratch.cname_visited.try_push(scratch.cname_current);
@@ -802,11 +885,17 @@ impl<'a> DnsResolver<'a> {
         let mut alias_ttl = u32::MAX;
 
         for hop in 0..=MAX_CNAME_DEPTH {
-            if hop > 0
-                && let Some(res) =
-                    self.take_cached(&scratch.cname_current, qtype, io.ctx.now(), out)
-            {
-                return res;
+            if hop > 0 {
+                let QueryScratch {
+                    cname_current,
+                    answer_ips,
+                    ..
+                } = scratch;
+                answer_ips.clear();
+                let now = io.ctx.now();
+                if let Some(res) = self.take_cached(cname_current, qtype, now, answer_ips) {
+                    return res.map(|_| ());
+                }
             }
 
             let parsed = self
@@ -826,7 +915,7 @@ impl<'a> DnsResolver<'a> {
                 continue;
             }
 
-            return self.conclude(scratch, &parsed, alias_ttl, qtype, io.ctx.now(), out);
+            return self.conclude(scratch, &parsed, alias_ttl, qtype, io.ctx.now());
         }
 
         Err(DnsError::CnameLoop)
@@ -841,8 +930,7 @@ impl<'a> DnsResolver<'a> {
         alias_ttl: u32,
         qtype: DnsRecordType,
         now: Instant,
-        out: &mut IpList,
-    ) -> Result<usize, DnsError> {
+    ) -> Result<(), DnsError> {
         let (outcome, ttl) = if parsed.rcode == DnsRcode::NxDomain {
             (CachedOutcome::NxDomain, parsed.neg_ttl)
         } else if scratch.answer_ips.is_empty() {
@@ -852,7 +940,11 @@ impl<'a> DnsResolver<'a> {
             (CachedOutcome::Addresses(ips), Some(parsed.min_ttl))
         };
 
-        let res = settle(&outcome, out);
+        let res = match outcome {
+            CachedOutcome::Addresses(_) => Ok(()),
+            CachedOutcome::NxDomain => Err(DnsError::NxDomain),
+            CachedOutcome::NoData => Err(DnsError::NoRecords),
+        };
         if let Some(ttl) = ttl {
             let mut cache = self.cache.borrow_mut();
             // After a chase, the name first asked for has the same answer while its aliases last.

@@ -516,6 +516,39 @@ mod os_reactor_tests {
             check(after_fds == baseline_fds, 74);
         }
         check(pool.available() == pool.capacity(), 75);
+
+        // Two overlapping lookups ask the system once.
+        let mut rng = Rng::from_seed(Seed::from_u64(0xD15_5759));
+        let resolver = arena
+            .carve_dns_resolver(ResolverConfig::system(), b"", 16, &mut rng)
+            .unwrap();
+        let resolver: &_ = arena.alloc_val(resolver).unwrap();
+        let answered: &_ = arena.alloc_val(Cell::new(0u32)).unwrap();
+        for _ in 0..2 {
+            let mut rng = rng.clone();
+            ctx.spawn(async move {
+                let io = DnsIo::new(ctx, &carbyne_dns::OsSocketFactory, pool);
+                let mut out: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
+                let _ = resolver
+                    .resolve_a(&io, &mut rng, "localhost", &mut out)
+                    .await;
+                check(
+                    out.as_slice().contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    76,
+                );
+                answered.set(answered.get() + 1);
+            })
+            .map_err(|_| ())
+            .unwrap()
+            .detach();
+        }
+
+        while answered.get() < 2 {
+            let _ = reactor.tick(true);
+        }
+
+        let stats = resolver.stats();
+        check(stats.cache_misses == 1 && stats.merged_lookups == 1, 77);
     }
 
     fn main(args: ProcessArgs) -> i32 {

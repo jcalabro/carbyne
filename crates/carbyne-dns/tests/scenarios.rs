@@ -28,7 +28,7 @@ use carbyne_net::{
 };
 use carbyne_prop::{PropRng, PropRunner};
 use carbyne_rand::{Rng, Seed};
-use carbyne_runtime::{ArenaRuntimeExt, race};
+use carbyne_runtime::{ArenaRuntimeExt, Either, race};
 use carbyne_sim::{SimConfig, SimEngine, SimNet, SimSocketFactory, SwarmProfile, map_sim_memory};
 use carbyne_time::{Duration, Instant};
 
@@ -88,6 +88,14 @@ impl Client<'_, '_> {
             .resolve_aaaa(self.io, &mut rng, host, &mut out)
             .await
             .map(|_| out)
+    }
+
+    async fn sleep_ms(&self, ms: u64) {
+        let _ = self
+            .io
+            .ctx
+            .sleep(Duration::from_millis_saturating(ms))
+            .await;
     }
 
     async fn both(&self, host: &str) -> Result<Ips, DnsError> {
@@ -223,6 +231,12 @@ async fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
         }
     })
     .await
+}
+
+async fn join8<T>(run: impl AsyncFn(usize) -> T) -> [T; 8] {
+    let quad = async |i| join2(join2(run(i), run(i + 1)), join2(run(i + 2), run(i + 3))).await;
+    let (((r0, r1), (r2, r3)), ((r4, r5), (r6, r7))) = join2(quad(0), quad(4)).await;
+    [r0, r1, r2, r3, r4, r5, r6, r7]
 }
 
 fn parse_query(packet: &[u8], server: u16, tcp: bool) -> Option<Query<'_>> {
@@ -905,10 +919,7 @@ fn total_timeout_bounds_lookups(prop: &mut PropRng) -> Outcome {
         |_, _| {},
         async move |c| {
             let lookup = async |start: u64| {
-                let _ =
-                    c.io.ctx
-                        .sleep(Duration::from_millis_saturating(start))
-                        .await;
+                c.sleep_ms(start).await;
                 let begin = c.io.ctx.now().as_nanos();
                 let res = c.both("app.test").await;
                 let took_ms = (c.io.ctx.now().as_nanos() - begin) / 1_000_000;
@@ -976,10 +987,227 @@ fn dropped_lookups_close_their_sockets(prop: &mut PropRng) -> Outcome {
     )
 }
 
+/// A burst for one name sends one query and needs one slot, even when the answer is not cacheable.
+fn identical_lookups_share_a_query(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&[]),
+        |cfg| {
+            cfg.max_concurrent_queries = 1;
+            cfg.resolv.attempts = 1;
+        },
+        |q, out| match q.question.name.as_str() {
+            "app.test" => {
+                let answer = record("app.test", 0, DnsRdata::A(APP_IP));
+                reply(q, DnsRcode::NoError, &[answer], &[], out);
+            }
+            "gone.test" => reply(q, DnsRcode::NxDomain, &[], &[], out),
+            _ => reply(q, DnsRcode::ServFail, &[], &[], out),
+        },
+        async |c| {
+            let mut found = Ips::new();
+            let _ = found.try_push(IpAddr::V4(APP_IP));
+            for (hosts, queries, expected) in [
+                (["app.test", "App.Test"], 1, Ok(found)),
+                (["gone.test", "gone.test."], 1, Err(DnsError::NxDomain)),
+                // Both servers are asked.
+                (
+                    ["bad.test", "bad.test"],
+                    2,
+                    Err(DnsError::ServerFailure(DnsRcode::ServFail)),
+                ),
+            ] {
+                let before = c.stats();
+                let got = join8(async |i| c.a(hosts[i % 2]).await).await;
+                let after = c.stats();
+                ensure(got.iter().all(|res| *res == expected), "wrong answer")?;
+                ensure(
+                    after.udp_queries - before.udp_queries == queries,
+                    "a burst was not merged",
+                )?;
+                ensure(
+                    after.merged_lookups - before.merged_lookups == 7,
+                    "wrong merge count",
+                )?;
+            }
+
+            Ok(())
+        },
+    )
+}
+
+/// Lookups beyond `max_merged_lookups` send their own queries.
+fn merging_is_bounded(prop: &mut PropRng) -> Outcome {
+    let limit = prop.next_u32() % 9;
+    run(
+        prop,
+        resolv(&[]),
+        move |cfg| {
+            cfg.max_concurrent_queries = 8;
+            cfg.max_merged_lookups = limit;
+        },
+        |q, out| {
+            let answer = record("app.test", 0, DnsRdata::A(APP_IP));
+            reply(q, DnsRcode::NoError, &[answer], &[], out);
+        },
+        async move |c| {
+            let got = join8(async |_| c.a("app.test").await).await;
+            ensure(got.iter().all(|res| only(res, APP_IP)), "wrong answer")?;
+            let merged = u64::from(limit.min(7));
+            ensure(c.stats().merged_lookups == merged, "wrong merge count")?;
+            ensure(c.stats().udp_queries == 8 - merged, "wrong query count")
+        },
+    )
+}
+
+/// Lookups that start, overlap, and are dropped at random still answer everyone else, and free
+/// what they held.
+fn merged_lookups_survive_cancellation(prop: &mut PropRng) -> Outcome {
+    const NAMES: [&str; 3] = ["h1.test", "h2.test", "h3.test"];
+    let plan = [(); 8].map(|()| {
+        let name = prop.next_u32() as usize % NAMES.len();
+        let start = u64::from(prop.next_u32() % 4);
+        let cancel_after = prop
+            .next_u32()
+            .is_multiple_of(2)
+            .then(|| u64::from(prop.next_u32() % 6));
+        (name, start, cancel_after)
+    });
+    let ip = |host: usize| Ipv4Addr::new(10, 0, 0, u8::try_from(host + 1).unwrap());
+    run(
+        prop,
+        resolv(&[]),
+        |cfg| {
+            cfg.max_concurrent_queries = 3;
+            cfg.max_merged_lookups = 7;
+        },
+        move |q, out| {
+            let host = NAMES.iter().position(|n| q.is(n)).unwrap();
+            let answer = record(NAMES[host], 0, DnsRdata::A(ip(host)));
+            reply(q, DnsRcode::NoError, &[answer], &[], out);
+        },
+        async move |c| {
+            let results = join8(async |i| {
+                let (host, start, cancel_after) = plan[i];
+                c.sleep_ms(start).await;
+                let lookup = c.a(NAMES[host]);
+                let Some(ms) = cancel_after else {
+                    return ensure(only(&lookup.await, ip(host)), "wrong answer");
+                };
+
+                match race(lookup, c.sleep_ms(ms)).await {
+                    Either::Left(res) => ensure(only(&res, ip(host)), "wrong answer"),
+                    Either::Right(()) => Ok(()),
+                }
+            })
+            .await;
+            results.into_iter().collect::<Outcome>()?;
+
+            let before = c.stats();
+            let again = join8(async |i| only(&c.a(NAMES[i % 3]).await, ip(i % 3))).await;
+            ensure(again == [true; 8], "a dropped lookup kept a slot")?;
+            ensure(
+                c.stats().merged_lookups - before.merged_lookups == 5,
+                "a dropped lookup kept its flight",
+            )
+        },
+    )
+}
+
+/// A lookup that joined late does not time out early with the one it followed.
+fn late_follower_keeps_its_deadline(prop: &mut PropRng) -> Outcome {
+    let awake = Cell::new(false);
+    run(
+        prop,
+        resolv(&[]),
+        |cfg| {
+            cfg.total_timeout = Some(Duration::from_millis_saturating(300));
+            cfg.per_attempt_timeout = Duration::from_millis_saturating(30);
+            cfg.resolv.attempts = 20;
+        },
+        move |q, out| {
+            awake.set(awake.get() || q.is("wake.test"));
+            if awake.get() {
+                let answer = record(q.question.name.as_str(), 60, DnsRdata::A(APP_IP));
+                reply(q, DnsRcode::NoError, &[answer], &[], out);
+            }
+        },
+        async |c| {
+            let early = c.a("app.test");
+            let late = async {
+                c.sleep_ms(200).await;
+                c.a("app.test").await
+            };
+            let wake = async {
+                c.sleep_ms(350).await;
+                c.a("wake.test").await
+            };
+            let ((early, late), wake) = join2(join2(early, late), wake).await;
+            ensure(only(&wake, APP_IP), "server did not wake")?;
+            ensure(early == Err(DnsError::Timeout), "expected a timeout")?;
+            ensure(only(&late, APP_IP), "follower lost its remaining time")
+        },
+    )
+}
+
+/// Nor does it wait longer than its own limit when the one it follows may go on.
+fn follower_times_out_before_its_leader(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&[]),
+        |cfg| {
+            cfg.total_timeout = Some(Duration::from_millis_saturating(300));
+            cfg.max_concurrent_queries = 1;
+            cfg.resolv.attempts = 9;
+        },
+        |_, _| {},
+        async |c| {
+            let begin = c.io.ctx.now().as_nanos();
+            let started_at = async |ms| {
+                c.sleep_ms(ms).await;
+                let res = c.a("app.test").await;
+                (res, (c.io.ctx.now().as_nanos() - begin) / 1_000_000)
+            };
+            // Once the first is dropped, the second leads and the third follows it.
+            let (_, (second, third)) = join2(
+                race(c.a("app.test"), c.sleep_ms(100)),
+                join2(started_at(60), started_at(30)),
+            )
+            .await;
+            ensure(second == (Err(DnsError::Timeout), 360), "wrong leader end")?;
+            ensure(third == (Err(DnsError::Timeout), 330), "wrong follower end")
+        },
+    )
+}
+
+/// A lookup that is kept but no longer polled does not hang identical ones.
+fn stalled_leader_is_given_up_on(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&[]),
+        |cfg| cfg.resolv.attempts = 3,
+        |q, out| {
+            let answer = record("app.test", 60, DnsRdata::A(APP_IP));
+            reply(q, DnsRcode::NoError, &[answer], &[], out);
+        },
+        async |c| {
+            let mut stalled = pin!(c.a("app.test"));
+            let started = poll_fn(|cx| Poll::Ready(stalled.as_mut().poll(cx).is_pending())).await;
+            ensure(started, "lookup did not wait")?;
+            let begin = c.io.ctx.now().as_nanos();
+            ensure(only(&c.a("app.test").await, APP_IP), "follower failed")?;
+            let waited_ms = (c.io.ctx.now().as_nanos() - begin) / 1_000_000;
+            // Three attempts of 200 ms at each of two servers.
+            ensure(waited_ms >= 1_200, "gave up on a leader that may answer")?;
+            ensure(only(&stalled.await, APP_IP), "stalled lookup failed")
+        },
+    )
+}
+
 type Scenario = fn(&mut PropRng) -> Outcome;
 
 pub(crate) fn run_all(runner: &mut PropRunner) -> bool {
-    let scenarios: [(&str, Scenario); 21] = [
+    let scenarios: [(&str, Scenario); 27] = [
         ("concurrent_lookups", concurrent_lookups),
         ("cname_nodata_is_cached", cname_nodata_is_cached),
         (
@@ -1015,6 +1243,27 @@ pub(crate) fn run_all(runner: &mut PropRunner) -> bool {
         (
             "dropped_lookups_close_their_sockets",
             dropped_lookups_close_their_sockets,
+        ),
+        (
+            "identical_lookups_share_a_query",
+            identical_lookups_share_a_query,
+        ),
+        ("merging_is_bounded", merging_is_bounded),
+        (
+            "merged_lookups_survive_cancellation",
+            merged_lookups_survive_cancellation,
+        ),
+        (
+            "late_follower_keeps_its_deadline",
+            late_follower_keeps_its_deadline,
+        ),
+        (
+            "follower_times_out_before_its_leader",
+            follower_times_out_before_its_leader,
+        ),
+        (
+            "stalled_leader_is_given_up_on",
+            stalled_leader_is_given_up_on,
         ),
     ];
 
