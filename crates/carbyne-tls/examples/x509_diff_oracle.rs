@@ -62,6 +62,8 @@ mod linux_only {
             Err(X509Error::OcspUnknownStatus) => 25,
             Err(X509Error::PemFormat) => 26,
             Err(X509Error::BufferTooSmall) => 27,
+            Err(X509Error::FileUnreadable) => 28,
+            Err(X509Error::IncompleteIdentity) => 29,
         }
     }
 

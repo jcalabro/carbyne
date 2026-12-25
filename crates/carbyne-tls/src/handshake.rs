@@ -264,13 +264,20 @@ pub enum TlsError {
     Internal,
 }
 
+impl From<X509Error> for TlsError {
+    #[inline]
+    fn from(e: X509Error) -> Self {
+        Self::X509(e)
+    }
+}
+
 impl fmt::Display for TlsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Alert(d) => write!(f, "local TLS fatal alert: {d:?}"),
             Self::PeerAlert(d) => write!(f, "peer TLS fatal alert: {d:?}"),
             Self::Record(e) => write!(f, "TLS record error: {e}"),
-            Self::X509(e) => write!(f, "TLS certificate verification error: {e}"),
+            Self::X509(e) => write!(f, "TLS certificate error: {e}"),
             Self::KeyExchangeFailed => f.write_str("TLS key exchange failed"),
             Self::HandshakeNotComplete => f.write_str("TLS handshake is not complete"),
             Self::Closed => f.write_str("TLS connection is closed"),
@@ -4440,6 +4447,8 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         Ok(())
     }
 
+    /// Not inlined, or every other message would need the stack for this buffer as well.
+    #[inline(never)]
     #[allow(clippy::large_stack_arrays)]
     fn client_on_compressed_certificate(
         &mut self,

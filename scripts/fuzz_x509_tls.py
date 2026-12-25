@@ -70,6 +70,8 @@ X509_ERROR_NAMES: Final[dict[int, str]] = {
     25: "OcspUnknownStatus",
     26: "PemFormat",
     27: "BufferTooSmall",
+    28: "FileUnreadable",
+    29: "IncompleteIdentity",
 }
 
 

@@ -63,6 +63,7 @@ pub use crate::key_schedule::{
     TranscriptHash, compute_finished_verify_data, derive_secret, hkdf_expand_label,
     next_traffic_secret, verify_finished_data,
 };
+pub use crate::platform::ClientPemFiles;
 #[cfg(feature = "native-crypto")]
 pub use crate::record::RecordCipher;
 pub use crate::record::{

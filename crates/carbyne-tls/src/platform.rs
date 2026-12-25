@@ -1,5 +1,21 @@
 //! Target-specific TLS trust store loading (PEM file & Linux system CA bundle).
 
+use core::ffi::CStr;
+
+/// PEM files that say whom a TLS client trusts, and who it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClientPemFiles<'a> {
+    /// Certificates of the authorities to trust, instead of those of the system.
+    pub roots: Option<&'a CStr>,
+
+    /// The client's own certificate, with any intermediate ones behind it, for servers that ask
+    /// for one. Needs [`Self::key`].
+    pub cert: Option<&'a CStr>,
+
+    /// Private key of [`Self::cert`].
+    pub key: Option<&'a CStr>,
+}
+
 #[cfg(all(any(target_os = "linux", target_vendor = "apple"), not(miri)))]
 mod os_pem {
     use core::ffi::CStr;
@@ -8,6 +24,54 @@ mod os_pem {
     use carbyne_sys::os::fs::{OpenFlags, ResolveMode, close, open_at, read};
 
     use crate::x509::{TrustStore, X509Error};
+
+    /// The contents of the file at `path`, which have to fit in `out`.
+    fn read_file<'s>(path: &CStr, out: &'s mut [u8]) -> Result<&'s [u8], X509Error> {
+        let fd = open_at(
+            None,
+            path,
+            OpenFlags::READ.union(OpenFlags::CLOEXEC),
+            ResolveMode::NONE,
+            0,
+        )
+        .map_err(|_| X509Error::FileUnreadable)?;
+        let mut total = 0usize;
+        let mut reached_eof = false;
+
+        while total < out.len() {
+            let Some(dst) = out.get_mut(total..) else {
+                break;
+            };
+
+            match read(fd, dst) {
+                Ok(0) => {
+                    reached_eof = true;
+                    break;
+                }
+                Ok(n) => total += n,
+                Err(_) => {
+                    let _ = close(fd);
+                    return Err(X509Error::FileUnreadable);
+                }
+            }
+        }
+
+        if reached_eof {
+            let _ = close(fd);
+        } else {
+            let mut probe = [0u8; 1];
+            let more = read(fd, &mut probe);
+            let _ = close(fd);
+
+            match more {
+                Ok(0) => {}
+                Ok(_) => return Err(X509Error::BufferTooSmall),
+                Err(_) => return Err(X509Error::FileUnreadable),
+            }
+        }
+
+        Ok(out.get(..total).unwrap_or(&[]))
+    }
 
     impl<'a> TrustStore<'a> {
         /// Loads a PEM CA bundle file at `path` into an indexed [`TrustStore`] (up to `max_roots`).
@@ -20,51 +84,85 @@ mod os_pem {
             max_roots: usize,
             file_scratch: &mut [u8],
         ) -> Result<Self, X509Error> {
-            let fd = open_at(
-                None,
-                path,
-                OpenFlags::READ.union(OpenFlags::CLOEXEC),
-                ResolveMode::NONE,
-                0,
-            )
-            .map_err(|_| X509Error::PemFormat)?;
-            let mut total = 0usize;
-            let mut reached_eof = false;
-
-            while total < file_scratch.len() {
-                let Some(dst) = file_scratch.get_mut(total..) else {
-                    break;
-                };
-
-                match read(fd, dst) {
-                    Ok(0) => {
-                        reached_eof = true;
-                        break;
-                    }
-                    Ok(n) => total += n,
-                    Err(_) => {
-                        let _ = close(fd);
-                        return Err(X509Error::PemFormat);
-                    }
-                }
-            }
-
-            if reached_eof {
-                let _ = close(fd);
-            } else {
-                let mut probe = [0u8; 1];
-                let more = read(fd, &mut probe);
-                let _ = close(fd);
-
-                match more {
-                    Ok(0) => {}
-                    Ok(_) => return Err(X509Error::BufferTooSmall),
-                    Err(_) => return Err(X509Error::PemFormat),
-                }
-            }
-
-            let pem = file_scratch.get(..total).unwrap_or(&[]);
+            let pem = read_file(path, file_scratch)?;
             Self::from_pem_bundle_in(arena, pem, max_roots)
+        }
+    }
+
+    #[cfg(feature = "native-crypto")]
+    mod client {
+        use carbyne_alloc::Arena;
+        use carbyne_crypto::zeroize_bytes;
+
+        use super::read_file;
+        use crate::handshake::{ClientConfig, TlsError, TlsIdentity, TrustPolicy};
+        use crate::platform::ClientPemFiles;
+        use crate::x509::{TrustStore, X509Error, parse_cert_chain_pem_in, parse_private_key_pem};
+
+        /// Most authorities that [`ClientConfig::load_in`] takes from a file.
+        const MAX_ROOTS: usize = 256;
+
+        impl<'a> TlsIdentity<'a> {
+            /// Loads a certificate chain and its private key from PEM files. `file_scratch` has
+            /// to have room for either, and is wiped.
+            pub fn load_pem_files_in(
+                arena: &mut Arena<'a>,
+                cert: &core::ffi::CStr,
+                key: &core::ffi::CStr,
+                file_scratch: &mut [u8],
+            ) -> Result<Self, TlsError> {
+                let chain = parse_cert_chain_pem_in(arena, read_file(cert, file_scratch)?)?;
+                let key = read_file(key, file_scratch).and_then(parse_private_key_pem);
+                zeroize_bytes(file_scratch);
+                let key = arena
+                    .alloc_val(key?)
+                    .map_err(|_| X509Error::BufferTooSmall)?;
+                Self::new(chain, key)
+            }
+        }
+
+        impl<'a> ClientConfig<'a> {
+            /// A configuration by what `files` say. Fails if one of them is missing or no good, or
+            /// if there is a certificate without a key or the other way round.
+            ///
+            /// This is for the start of a program, since it blocks the thread. `file_scratch` has
+            /// to have room for the largest file. The authorities of a Linux system want 512 KiB.
+            pub fn load_in(
+                arena: &mut Arena<'a>,
+                files: ClientPemFiles<'_>,
+                file_scratch: &mut [u8],
+            ) -> Result<Self, TlsError> {
+                let roots = match files.roots {
+                    Some(path) => Some(TrustStore::load_pem_file_in(
+                        arena,
+                        path,
+                        MAX_ROOTS,
+                        file_scratch,
+                    )?),
+                    #[cfg(target_os = "linux")]
+                    None => Some(TrustStore::load_system_roots_in(arena, file_scratch)?),
+                    #[cfg(not(target_os = "linux"))]
+                    None => None,
+                };
+                let policy = match roots {
+                    Some(roots) => TrustPolicy::Custom(
+                        arena
+                            .alloc_val(roots)
+                            .map_err(|_| X509Error::BufferTooSmall)?,
+                    ),
+                    None => TrustPolicy::System,
+                };
+                let cfg = Self::new(policy);
+                match (files.cert, files.key) {
+                    (Some(cert), Some(key)) => {
+                        let id = TlsIdentity::load_pem_files_in(arena, cert, key, file_scratch)?;
+                        let id = arena.alloc_val(id).map_err(|_| X509Error::BufferTooSmall)?;
+                        Ok(cfg.with_client_identity(id))
+                    }
+                    (None, None) => Ok(cfg),
+                    _ => Err(X509Error::IncompleteIdentity.into()),
+                }
+            }
         }
     }
 }
@@ -93,13 +191,17 @@ mod linux_roots {
                 c"/etc/ssl/cert.pem",
             ];
 
+            let mut error = X509Error::FileUnreadable;
             for &path in SYSTEM_CA_PATHS {
-                if let Ok(store) = Self::load_pem_file_in(arena, path, 256, file_scratch) {
-                    return Ok(store);
+                match Self::load_pem_file_in(arena, path, 256, file_scratch) {
+                    Ok(store) => return Ok(store),
+                    // Most systems have only one of them. What is wrong with that one matters.
+                    Err(X509Error::FileUnreadable) => {}
+                    Err(e) => error = e,
                 }
             }
 
-            Err(X509Error::PemFormat)
+            Err(error)
         }
     }
 }

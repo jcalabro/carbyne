@@ -191,6 +191,10 @@ pub enum X509Error {
     OcspUnknownStatus,
     PemFormat,
     BufferTooSmall,
+    /// A file with certificates or a key cannot be read.
+    FileUnreadable,
+    /// There is a certificate without its private key, or the other way round.
+    IncompleteIdentity,
 }
 
 impl From<DerError> for X509Error {
@@ -240,6 +244,10 @@ impl fmt::Display for X509Error {
             }
             Self::PemFormat => f.write_str("malformed RFC 7468 PEM input"),
             Self::BufferTooSmall => f.write_str("X.509 output or arena buffer too small"),
+            Self::FileUnreadable => f.write_str("cannot read a certificate or key file"),
+            Self::IncompleteIdentity => {
+                f.write_str("a certificate and its private key only work together")
+            }
         }
     }
 }
@@ -3632,6 +3640,14 @@ impl carbyne_crypto::TlsSigner for TlsSigningKey {
     }
 }
 
+/// Runs `f` in a stack frame of its own. ML-DSA needs 80 KiB of stack, and whoever signs with
+/// another algorithm should not.
+#[cfg(feature = "native-crypto")]
+#[inline(never)]
+fn own_frame<T>(f: impl FnOnce() -> T) -> T {
+    f()
+}
+
 #[cfg(feature = "native-crypto")]
 impl TlsSigningKey {
     #[must_use]
@@ -3730,19 +3746,19 @@ impl TlsSigningKey {
                 let _ = sig.write_der(out).map_err(|_| X509Error::BufferTooSmall)?;
             }
             Self::MlDsa44(sk) => {
-                let sig = sk.sign(rng, msg).map_err(|_| X509Error::BadSignature)?;
+                let sig = own_frame(|| sk.sign(rng, msg)).map_err(|_| X509Error::BadSignature)?;
                 let _ = out
                     .put_slice(sig.as_bytes())
                     .map_err(|_| X509Error::BufferTooSmall)?;
             }
             Self::MlDsa65(sk) => {
-                let sig = sk.sign(rng, msg).map_err(|_| X509Error::BadSignature)?;
+                let sig = own_frame(|| sk.sign(rng, msg)).map_err(|_| X509Error::BadSignature)?;
                 let _ = out
                     .put_slice(sig.as_bytes())
                     .map_err(|_| X509Error::BufferTooSmall)?;
             }
             Self::MlDsa87(sk) => {
-                let sig = sk.sign(rng, msg).map_err(|_| X509Error::BadSignature)?;
+                let sig = own_frame(|| sk.sign(rng, msg)).map_err(|_| X509Error::BadSignature)?;
                 let _ = out
                     .put_slice(sig.as_bytes())
                     .map_err(|_| X509Error::BufferTooSmall)?;
