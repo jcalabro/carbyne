@@ -22,6 +22,7 @@ carbyne-sys = { workspace = true }
 carbyne-hash = { workspace = true }
 carbyne-path = { workspace = true }
 carbyne-time = { workspace = true }
+carbyne-ops = { workspace = true }
 carbyne-io = { workspace = true }
 carbyne-runtime = { workspace = true }
 

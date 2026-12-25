@@ -818,7 +818,7 @@ impl CheckpointStore {
 pub async fn compact_wal_with_checkpoint<'b, F>(
     ctx: ShardCtx<'b>,
     dir: &DirCap,
-    wal: &mut RecordLog,
+    wal: &mut RecordLog<'_>,
     tmp_name: &[u8],
     dst_name: &[u8],
     header: &CheckpointHeader,

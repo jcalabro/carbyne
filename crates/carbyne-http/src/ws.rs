@@ -11,12 +11,15 @@ use carbyne_bytes::{ByteBuf, InlineStr};
 use carbyne_encoding::base64;
 use carbyne_io::{IoPool, StreamBuf, TcpConn};
 use carbyne_net::Authority;
+use carbyne_ops::ShardTelemetry;
+use carbyne_ops::semconv::ErrorType;
 use carbyne_rand::SecureRng;
 use carbyne_runtime::ShardCtx;
 use carbyne_time::Deadline;
 use carbyne_tls::TlsStream;
 
 use crate::h1::{H1ParseStatus, parse_response_head};
+use crate::observe::{Direction, OpenSocket};
 use crate::transport::{HttpTransport, TransportError};
 use crate::types::{DEFAULT_MAX_HEADERS, Headers, HttpLimits, Method, StatusCode, WellKnownHeader};
 
@@ -129,6 +132,28 @@ pub enum WsError {
     BufferFull,
     Closed(Option<u16>),
     Transport(TransportError),
+}
+
+impl WsError {
+    /// What a metric reports for this error.
+    #[must_use]
+    pub const fn error_type(&self) -> ErrorType {
+        match self {
+            Self::ProtocolError
+            | Self::ReservedBitsSet
+            | Self::InvalidOpcode
+            | Self::MaskingViolation
+            | Self::NonMinimalLength
+            | Self::ControlFrameFragmented
+            | Self::ControlFrameTooLarge
+            | Self::InvalidUtf8
+            | Self::InvalidCloseCode
+            | Self::InvalidHandshake => ErrorType::Protocol,
+            Self::FrameTooLarge | Self::MessageTooLarge | Self::BufferFull => ErrorType::Capacity,
+            Self::Closed(_) => ErrorType::ConnectionLost,
+            Self::Transport(e) => e.error_type(),
+        }
+    }
 }
 
 impl From<TransportError> for WsError {
@@ -887,9 +912,19 @@ pub struct WsStream<'t, 'p> {
     limits: WsLimits,
     close_sent: bool,
     close_received: bool,
+    observed: Option<OpenSocket<'p>>,
 }
 
 impl<'t, 'p> WsStream<'t, 'p> {
+    /// Reports this connection and its messages to `tel` from now on.
+    ///
+    /// An observed [`HttpServer`](crate::HttpServer) does this for the connections it accepts.
+    pub fn observe(&mut self, tel: ShardTelemetry<'p>) {
+        if self.observed.is_none() {
+            self.observed = Some(OpenSocket::new(tel, self.role));
+        }
+    }
+
     /// Performs a client WebSocket upgrade over an established plain TCP connection (`ws://`).
     #[allow(clippy::too_many_arguments)]
     pub async fn connect_plain(
@@ -1013,6 +1048,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
                             limits,
                             close_sent: false,
                             close_received: false,
+                            observed: None,
                         });
                     }
                     Ok(None) => {}
@@ -1090,6 +1126,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
             limits,
             close_sent: false,
             close_received: false,
+            observed: None,
         })
     }
 
@@ -1112,6 +1149,30 @@ impl<'t, 'p> WsStream<'t, 'p> {
     /// Sends a single frame (auto-masked for Client role, unmasked for Server role).
     #[allow(clippy::too_many_arguments)]
     pub async fn send_frame(
+        &mut self,
+        ctx: ShardCtx<'p>,
+        io_pool: &'p IoPool<'p>,
+        fin: bool,
+        opcode: WsOpcode,
+        payload: &[u8],
+        rng: &mut SecureRng,
+        deadline: Option<Deadline>,
+    ) -> Result<(), WsError> {
+        let sent = self
+            .write_frame(ctx, io_pool, fin, opcode, payload, rng, deadline)
+            .await;
+        if let Some(socket) = &mut self.observed {
+            socket.settle(sent.as_ref().err());
+            if sent.is_ok() {
+                socket.frame(Direction::Transmit, opcode, payload.len());
+            }
+        }
+
+        sent
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_frame(
         &mut self,
         ctx: ShardCtx<'p>,
         io_pool: &'p IoPool<'p>,
@@ -1330,8 +1391,32 @@ impl<'t, 'p> WsStream<'t, 'p> {
     /// validating UTF-8 incrementally and Close codes).
     ///
     /// Appends the decoded message payload into `out` and returns `(WsMessageKind, bytes_written)`.
-    #[allow(clippy::too_many_lines)]
     pub async fn recv_message(
+        &mut self,
+        ctx: ShardCtx<'p>,
+        io_pool: &'p IoPool<'p>,
+        out: &mut ByteBuf<'_>,
+        rng: &mut SecureRng,
+        deadline: Option<Deadline>,
+    ) -> Result<(WsMessageKind, usize), WsError> {
+        let got = self.read_message(ctx, io_pool, out, rng, deadline).await;
+        if let Some(socket) = &mut self.observed {
+            socket.settle(got.as_ref().err());
+        }
+
+        got
+    }
+
+    /// Counts a frame that has been read whole.
+    #[inline]
+    fn frame_received(&mut self, hdr: &WsFrameHeader) {
+        if let Some(socket) = &mut self.observed {
+            socket.frame(Direction::Receive, hdr.opcode, hdr.payload_len);
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn read_message(
         &mut self,
         ctx: ShardCtx<'p>,
         io_pool: &'p IoPool<'p>,
@@ -1412,6 +1497,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
                 }
 
                 self.rx.consume(total_frame);
+                self.frame_received(&hdr);
                 let payload = ctrl_data.get(..hdr.payload_len).unwrap_or(&[]);
 
                 match hdr.opcode {
@@ -1549,6 +1635,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
                 }
             }
 
+            self.frame_received(&hdr);
             if hdr.fin {
                 let msg_len = out.len().saturating_sub(start_len);
                 if kind == WsMessageKind::Text && utf8_checked_up_to != out.len() {

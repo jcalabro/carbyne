@@ -103,8 +103,38 @@ pub const POOL_RESULTS: [&str; 2] = ["miss", "hit"];
 /// server had already closed it.
 pub const POOL_CLOSE_REASONS: [&str; 3] = ["idle", "full", "stale"];
 
-/// Values of `carbyne.tls.role`, by index.
-pub const TLS_ROLES: [&str; 2] = ["client", "server"];
+/// Values of `carbyne.tls.role` and `carbyne.websocket.role`, by index.
+pub const ROLES: [&str; 2] = ["client", "server"];
+
+/// Values of `network.io.direction`, by index.
+pub const IO_DIRECTIONS: [&str; 2] = ["transmit", "receive"];
+
+/// Values of `carbyne.websocket.message.type`, by index.
+pub const WEBSOCKET_MESSAGES: [&str; 5] = ["text", "binary", "ping", "pong", "close"];
+
+/// Values of `carbyne.io.buffer.state`, by index.
+pub const BUFFER_STATES: [&str; 2] = ["idle", "used"];
+
+/// Values of `carbyne.io.operation`, by index.
+pub const FILE_OPERATIONS: [&str; 5] = ["read", "write", "sync", "open", "_OTHER"];
+
+/// Default buckets of `carbyne.runtime.tick.duration`. A tick should take microseconds.
+pub const TICK_BOUNDS: [Duration; 14] = [
+    Duration::from_nanos(5_000),
+    Duration::from_nanos(10_000),
+    Duration::from_nanos(25_000),
+    Duration::from_nanos(50_000),
+    Duration::from_nanos(100_000),
+    Duration::from_nanos(250_000),
+    Duration::from_nanos(500_000),
+    Duration::from_nanos(1_000_000),
+    Duration::from_nanos(2_500_000),
+    Duration::from_nanos(5_000_000),
+    Duration::from_nanos(10_000_000),
+    Duration::from_nanos(50_000_000),
+    Duration::from_nanos(100_000_000),
+    Duration::from_nanos(1_000_000_000),
+];
 
 const METHOD: Label = Label::one_of("http.request.method", &HTTP_METHODS);
 const SCHEME: Label = Label::one_of("url.scheme", &URL_SCHEMES);
@@ -115,8 +145,10 @@ const SERVER: Label = Label::text("server.address");
 const PORT: Label = Label::number("server.port", 65_535);
 const HTTP_ERROR: Label = Label::one_of_or_code("error.type", &ErrorType::NAMES, 999);
 const ERROR: Label = Label::one_of("error.type", &ErrorType::NAMES);
+const WEBSOCKET_ROLE: Label = Label::one_of("carbyne.websocket.role", &ROLES);
+const DIRECTION: Label = Label::one_of("network.io.direction", &IO_DIRECTIONS);
 
-pub(crate) const BUILTIN: [Builtin; 9] = [
+pub(crate) const BUILTIN: [Builtin; 23] = [
     Builtin {
         name: "http.server.request.duration",
         unit: "s",
@@ -183,8 +215,113 @@ pub(crate) const BUILTIN: [Builtin; 9] = [
         help: "Duration of TLS handshakes.",
         kind: Kind::Histogram,
         labels: &[
-            Label::one_of("carbyne.tls.role", &TLS_ROLES),
+            Label::one_of("carbyne.tls.role", &ROLES),
             Label::one_of("tls.resumed", &["false", "true"]),
+            ERROR,
+        ],
+    },
+    Builtin {
+        name: "carbyne.websocket.connections",
+        unit: "{connection}",
+        help: "Open WebSockets.",
+        kind: Kind::Gauge,
+        labels: &[WEBSOCKET_ROLE],
+    },
+    Builtin {
+        name: "carbyne.websocket.closed_connections",
+        unit: "{connection}",
+        help: "WebSockets that ended. One that ended without a Close message has an error.",
+        kind: Kind::Counter,
+        labels: &[WEBSOCKET_ROLE, ERROR],
+    },
+    Builtin {
+        name: "carbyne.websocket.messages",
+        unit: "{message}",
+        help: "WebSocket messages.",
+        kind: Kind::Counter,
+        labels: &[
+            WEBSOCKET_ROLE,
+            DIRECTION,
+            Label::one_of("carbyne.websocket.message.type", &WEBSOCKET_MESSAGES),
+        ],
+    },
+    Builtin {
+        name: "carbyne.websocket.io",
+        unit: "By",
+        help: "Payload bytes of WebSocket messages.",
+        kind: Kind::Counter,
+        labels: &[WEBSOCKET_ROLE, DIRECTION],
+    },
+    Builtin {
+        name: "carbyne.wal.append.duration",
+        unit: "s",
+        help: "Duration of write-ahead log appends, with their sync.",
+        kind: Kind::Histogram,
+        labels: &[ERROR],
+    },
+    Builtin {
+        name: "carbyne.wal.sync.duration",
+        unit: "s",
+        help: "Duration of write-ahead log syncs.",
+        kind: Kind::Histogram,
+        labels: &[ERROR],
+    },
+    Builtin {
+        name: "carbyne.wal.appended_records",
+        unit: "{record}",
+        help: "Records appended to write-ahead logs.",
+        kind: Kind::Counter,
+        labels: &[],
+    },
+    Builtin {
+        name: "carbyne.runtime.tick.duration",
+        unit: "s",
+        help: "Time a shard ran tasks before it looked for new events again.",
+        kind: Kind::Histogram,
+        labels: &[],
+    },
+    Builtin {
+        name: "carbyne.runtime.polls",
+        unit: "{poll}",
+        help: "Times a shard ran a task.",
+        kind: Kind::Counter,
+        labels: &[],
+    },
+    Builtin {
+        name: "carbyne.runtime.tasks",
+        unit: "{task}",
+        help: "Tasks that have not finished.",
+        kind: Kind::Gauge,
+        labels: &[],
+    },
+    Builtin {
+        name: "carbyne.runtime.refused_tasks",
+        unit: "{task}",
+        help: "Tasks not spawned because there was no room for them.",
+        kind: Kind::Counter,
+        labels: &[],
+    },
+    Builtin {
+        name: "carbyne.io.active_operations",
+        unit: "{operation}",
+        help: "I/O operations that have not completed.",
+        kind: Kind::Gauge,
+        labels: &[],
+    },
+    Builtin {
+        name: "carbyne.io.buffers",
+        unit: "{buffer}",
+        help: "I/O buffers of the shards.",
+        kind: Kind::Gauge,
+        labels: &[Label::one_of("carbyne.io.buffer.state", &BUFFER_STATES)],
+    },
+    Builtin {
+        name: "carbyne.io.file.operation.duration",
+        unit: "s",
+        help: "Duration of file operations.",
+        kind: Kind::Histogram,
+        labels: &[
+            Label::one_of("carbyne.io.operation", &FILE_OPERATIONS),
             ERROR,
         ],
     },
@@ -218,6 +355,48 @@ pub const HTTP_CLIENT_POOL_CLOSED_CONNECTIONS: CounterId<1> =
 /// Labels: role, whether the session was resumed, error.
 pub const TLS_HANDSHAKE_DURATION: HistogramId<Duration, 3> =
     HistogramId::at(index_of(8, Kind::Histogram, 3));
+
+/// Labels: role.
+pub const WEBSOCKET_CONNECTIONS: GaugeId<1> = GaugeId::at(index_of(9, Kind::Gauge, 1));
+
+/// Labels: role, error.
+pub const WEBSOCKET_CLOSED_CONNECTIONS: CounterId<2> =
+    CounterId::at(index_of(10, Kind::Counter, 2));
+
+/// Labels: role, direction, message type.
+pub const WEBSOCKET_MESSAGE_COUNT: CounterId<3> = CounterId::at(index_of(11, Kind::Counter, 3));
+
+/// Labels: role, direction.
+pub const WEBSOCKET_IO: CounterId<2> = CounterId::at(index_of(12, Kind::Counter, 2));
+
+/// Labels: error.
+pub const WAL_APPEND_DURATION: HistogramId<Duration, 1> =
+    HistogramId::at(index_of(13, Kind::Histogram, 1));
+
+/// Labels: error.
+pub const WAL_SYNC_DURATION: HistogramId<Duration, 1> =
+    HistogramId::at(index_of(14, Kind::Histogram, 1));
+
+pub const WAL_APPENDED_RECORDS: CounterId = CounterId::at(index_of(15, Kind::Counter, 0));
+
+/// A task that is ready, or an event that has arrived, waits about this long at most.
+pub const RUNTIME_TICK_DURATION: HistogramId<Duration> =
+    HistogramId::at(index_of(16, Kind::Histogram, 0));
+
+pub const RUNTIME_POLLS: CounterId = CounterId::at(index_of(17, Kind::Counter, 0));
+
+pub const RUNTIME_TASKS: GaugeId = GaugeId::at(index_of(18, Kind::Gauge, 0));
+
+pub const RUNTIME_REFUSED_TASKS: CounterId = CounterId::at(index_of(19, Kind::Counter, 0));
+
+pub const IO_ACTIVE_OPERATIONS: GaugeId = GaugeId::at(index_of(20, Kind::Gauge, 0));
+
+/// Labels: state.
+pub const IO_BUFFERS: GaugeId<1> = GaugeId::at(index_of(21, Kind::Gauge, 1));
+
+/// Labels: operation, error.
+pub const FILE_OPERATION_DURATION: HistogramId<Duration, 2> =
+    HistogramId::at(index_of(22, Kind::Histogram, 2));
 
 /// `index` as a metric number. Fails the build if its entry in [`BUILTIN`] differs from the
 /// type of the constant that names it.

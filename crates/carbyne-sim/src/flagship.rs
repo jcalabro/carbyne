@@ -1198,7 +1198,7 @@ pub struct ShardWalEngine<'a> {
     node_id: u16,
     shard_id: u16,
     dir: DirCap,
-    log: RecordLog,
+    log: RecordLog<'a>,
     current_term: u64,
     prepared_ring: &'a mut [Option<WalRecord>],
     pub state: KvStateMachine<'a>,

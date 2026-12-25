@@ -349,6 +349,8 @@ impl<'a> UringReactor<'a> {
 
         // Stage 4: Batch-flush cancellations, staged ops, and admissible `DiskIoScheduler` tickets.
         let flushed_io = self.flush_stage()?;
+        self.executor
+            .report_tick(polled_tasks, self.foreign_pool, || self.clock.now());
 
         // Stage 5: Single `io_uring_enter` syscall (non-blocking if work remains, or timed wait).
         self.enter_stage(allow_block, park_on_smp)?;

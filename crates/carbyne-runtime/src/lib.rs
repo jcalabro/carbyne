@@ -19,6 +19,7 @@
 
 pub mod debug;
 pub mod disk_sched;
+mod observe;
 pub mod platform;
 pub mod sched;
 pub mod scope;
@@ -27,7 +28,7 @@ pub mod task;
 pub mod trace;
 pub mod waker;
 
-use core::cell::{Cell, RefCell, UnsafeCell};
+use core::cell::{Cell, OnceCell, RefCell, UnsafeCell};
 use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
@@ -39,11 +40,12 @@ use carbyne_alloc::{Align, AllocError, Arena, Gauge};
 use carbyne_collections::{CapError, FullError, InlineVec, RingBuf, SlotKey, SlotMap};
 use carbyne_io::{
     CancelAction, Completion, CompletionDisposition, CompletionFlags, DirCap, DmaResource, FileCap,
-    FileStat, InFlightSlotState, InFlightTable, Interest, IoBuf, IoRole, RawIoHandle, SendAllError,
-    ShardId, ShutdownHow, StageError, StageErrorKind, StagedOpView, Submission, TcpConn,
-    TcpListenerCap, UdpSock,
+    FileStat, InFlightSlotState, InFlightTable, Interest, IoBuf, IoPool, IoRole, OpDescriptor,
+    RawIoHandle, SendAllError, ShardId, ShutdownHow, StageError, StageErrorKind, StagedOpView,
+    Submission, TcpConn, TcpListenerCap, UdpSock,
 };
 use carbyne_net::SocketAddr;
+use carbyne_ops::ShardTelemetry;
 use carbyne_path::{
     FallocateMode, FileMode, IntoPathSlice, LeafName, OpenHow, RenameFlags, UnlinkFlags,
 };
@@ -104,6 +106,7 @@ pub enum TimerPrecision {
     Coalesced { leeway: Duration },
 }
 
+use observe::{ShardObserver, UNTIMED, is_on_file};
 use sched::GroupScheduler;
 use task::{
     ErasedDropFn, ErasedPollFn, InlineTaskSlabs, ReadyItem, SlabOrigin, TaskPoolCommon, TaskVtable,
@@ -467,6 +470,10 @@ pub(crate) struct ShardState<'a> {
     io: RefCell<InFlightTable<'a, 'a>>,
     admission: RefCell<Admission<'a>>,
     rng: RefCell<Rng>,
+
+    observer: OnceCell<ShardObserver<'a>>,
+    /// When the file operation in each slot of `io` was staged, or [`UNTIMED`].
+    io_started: &'a [Cell<Instant>],
 }
 
 /// One reaped [`IoRole::Admit`] completion waiting to be let in.
@@ -509,6 +516,13 @@ fn borrow_violation_abort() -> ! {
 }
 
 impl<'a> ShardState<'a> {
+    #[cold]
+    fn task_refused(&self) {
+        if let Some(observer) = self.observer.get() {
+            observer.task_refused();
+        }
+    }
+
     #[inline]
     #[allow(unsafe_code)]
     fn with_exec<R, F: FnOnce(&mut ExecCore<'a>) -> R>(&self, f: F) -> R {
@@ -1490,6 +1504,7 @@ impl<'a> ShardCtx<'a> {
 
         self.state.with_exec(|ex| {
             if ex.tasks.is_full() {
+                self.state.task_refused();
                 return Err(FullError(fut));
             }
 
@@ -1499,7 +1514,10 @@ impl<'a> ShardCtx<'a> {
                 return Err(FullError(fut));
             }
 
-            let (origin, slab_idx, frame_ptr) = ex.slabs.write_future(fut)?;
+            let (origin, slab_idx, frame_ptr) = ex
+                .slabs
+                .write_future(fut)
+                .inspect_err(|_| self.state.task_refused())?;
             let flags = if scope_key.is_some() {
                 META_QUEUED | META_SCOPED
             } else {
@@ -1567,6 +1585,7 @@ impl<'a> ShardCtx<'a> {
 
         self.state.with_exec(|ex| {
             if ex.tasks.is_full() {
+                self.state.task_refused();
                 return Err(FullError(fut));
             }
 
@@ -1576,7 +1595,9 @@ impl<'a> ShardCtx<'a> {
                 return Err(FullError(fut));
             }
 
-            let (slab_idx, frame_ptr, pool_common) = pool.alloc_and_write(fut)?;
+            let (slab_idx, frame_ptr, pool_common) = pool
+                .alloc_and_write(fut)
+                .inspect_err(|_| self.state.task_refused())?;
             let flags = if scope_key.is_some() {
                 META_QUEUED | META_SCOPED
             } else {
@@ -2356,6 +2377,33 @@ impl<'a> ShardCtx<'a> {
     // Completion I/O Staging & Capability Futures
     // =========================================================================
 
+    /// Reports this shard's ticks, tasks, I/O buffers, and file operations to `tel` from now on.
+    pub fn observe(self, tel: ShardTelemetry<'a>) {
+        let _ = self.state.observer.set(ShardObserver::new(tel));
+    }
+
+    /// Notes when an operation starts, if it is one that an observed shard times.
+    #[inline]
+    fn io_staged(self, key: SlotKey, op: &OpDescriptor) {
+        if self.state.observer.get().is_some()
+            && let Some(started) = self.state.io_started.get(key.index() as usize)
+        {
+            started.set(if is_on_file(op) { self.now() } else { UNTIMED });
+        }
+    }
+
+    /// Reports an operation whose result its task now has.
+    #[inline]
+    pub(crate) fn io_finished(self, key: SlotKey, opcode: u8, result: Result<u32, OsError>) {
+        if let Some(observer) = self.state.observer.get()
+            && let Some(started) = self.state.io_started.get(key.index() as usize)
+            && started.get() != UNTIMED
+        {
+            let took = self.now().saturating_duration_since(started.get());
+            observer.file_operation(opcode, took, result.err());
+        }
+    }
+
     /// Stages a general [`Submission`] + [`DmaResource`] and returns an [`IoFuture`] bounded by `deadline`.
     pub fn submit_io(
         self,
@@ -2387,16 +2435,19 @@ impl<'a> ShardCtx<'a> {
         let staged = self.state.with_io(|table| table.stage(submission, dma));
 
         match staged {
-            Ok(key) => IoFuture {
-                ctx: self,
-                op_key: Some(key),
-                immediate: None,
-                deadline,
-                timer_token: None,
-                cancel_requested_on_timeout: false,
-                io_opcode,
-                handle_id,
-            },
+            Ok(key) => {
+                self.io_staged(key, &submission.op);
+                IoFuture {
+                    ctx: self,
+                    op_key: Some(key),
+                    immediate: None,
+                    deadline,
+                    timer_token: None,
+                    cancel_requested_on_timeout: false,
+                    io_opcode,
+                    handle_id,
+                }
+            }
             Err(StageError {
                 kind,
                 dma: returned_dma,
@@ -3146,7 +3197,7 @@ impl<'a> ShardCtx<'a> {
         buf.clear();
         let req = max_len.min(buf.capacity());
         #[allow(clippy::cast_possible_truncation)]
-        let sub = Submission::new(carbyne_io::OpDescriptor::ReadAt {
+        let sub = Submission::new(OpDescriptor::ReadAt {
             handle,
             offset: u64::MAX,
             len: req as u32,
@@ -3182,7 +3233,7 @@ impl<'a> ShardCtx<'a> {
             };
 
             #[allow(clippy::cast_possible_truncation)]
-            let sub = Submission::new(carbyne_io::OpDescriptor::WriteAt {
+            let sub = Submission::new(OpDescriptor::WriteAt {
                 handle,
                 offset: u64::MAX,
                 len: rem as u32,
@@ -3627,6 +3678,7 @@ impl<'a> ShardExecutor<'a> {
 
         arena.section("runtime.io_table");
         let io_table = InFlightTable::new_in(arena, max_io)?;
+        let io_started = arena.alloc_with(max_io as usize, |_| Cell::new(UNTIMED))?;
 
         arena.section("runtime.admission");
         let admit_cap = if cfg.admit_per_tick == 0 { 1 } else { max_io };
@@ -3721,6 +3773,8 @@ impl<'a> ShardExecutor<'a> {
                 gauge: admit_gauge,
             }),
             rng: RefCell::new(Rng::from_seed(cfg.seed)),
+            observer: OnceCell::new(),
+            io_started,
         })?;
 
         Ok(Self {
@@ -4256,6 +4310,30 @@ impl<'a> ShardExecutor<'a> {
         }
 
         total
+    }
+
+    /// Reports the tick that began with the last [`Self::advance_time`], if the shard is observed.
+    ///
+    /// Call it before waiting for I/O. `now` is only called if `polls` tasks is not zero.
+    #[inline]
+    pub fn report_tick(
+        &self,
+        polls: usize,
+        buffers: Option<&IoPool<'_>>,
+        now: impl FnOnce() -> Instant,
+    ) {
+        if let Some(observer) = self.state.observer.get() {
+            if polls > 0 {
+                let started = self.state.cached_now.get();
+                observer.ticked(now().saturating_duration_since(started), polls);
+            }
+
+            let tasks = self.state.with_exec(|ex| ex.tasks.len());
+            let operations = self
+                .state
+                .with_io(|t| t.staged_ops() + t.inflight_or_zombie_count());
+            observer.set_load(tasks, operations, buffers);
+        }
     }
 
     /// **Stage 3:** Polls up to `max_polls` runnable tasks across `SchedGroup`s ordered by `vruntime`.

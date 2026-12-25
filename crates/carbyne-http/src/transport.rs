@@ -4,6 +4,7 @@
 //! lives in an arena or [`carbyne_alloc::Pool`].
 
 use carbyne_io::{IoPool, ShutdownHow, StreamBuf, TcpConn};
+use carbyne_ops::semconv::ErrorType;
 use carbyne_runtime::ShardCtx;
 use carbyne_sys::OsError;
 use carbyne_time::Deadline;
@@ -17,6 +18,19 @@ pub enum TransportError {
     UnexpectedEof,
     PoolExhausted,
     BufferFull,
+}
+
+impl TransportError {
+    /// What a metric reports for this error.
+    #[must_use]
+    pub const fn error_type(&self) -> ErrorType {
+        match self {
+            Self::Io(e) => ErrorType::from_os(e.kind()),
+            Self::Tls(e) => e.error_type(),
+            Self::UnexpectedEof => ErrorType::ConnectionLost,
+            Self::PoolExhausted | Self::BufferFull => ErrorType::Capacity,
+        }
+    }
 }
 
 impl From<OsError> for TransportError {

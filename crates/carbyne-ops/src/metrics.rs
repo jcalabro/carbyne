@@ -18,7 +18,7 @@ use carbyne_sys::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use carbyne_time::Duration;
 
 use crate::exposition::{self, Scrape, TextFormat};
-use crate::semconv::BUILTIN;
+use crate::semconv::{BUILTIN, RUNTIME_TICK_DURATION, TICK_BOUNDS};
 use crate::table::{KeyTable, TextTable};
 
 /// Default latency buckets: the 14 of the OpenTelemetry HTTP conventions, which start at 5 ms,
@@ -133,7 +133,8 @@ pub struct RegistryConfig<'a> {
     /// Up to [`MAX_SERIES`].
     pub max_series: u32,
 
-    /// Buckets of the built-in latency histograms. [`Registry::set_bounds`] changes a single one.
+    /// Buckets of the built-in latency histograms, other than [`RUNTIME_TICK_DURATION`].
+    /// [`Registry::set_bounds`] changes a single one.
     pub latency_bounds: &'a [Duration],
 }
 
@@ -472,6 +473,8 @@ impl<'r, 'a> Registry<'r, 'a> {
                 reg.put_bounds(index, cfg.latency_bounds)?;
             }
         }
+
+        reg.set_bounds(RUNTIME_TICK_DURATION, &TICK_BOUNDS)?;
 
         Ok(reg)
     }

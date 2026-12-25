@@ -1478,7 +1478,8 @@ impl<'a> SimEngine<'a> {
                 let _ = exec.admit_completions();
             }
 
-            let _ = exec.poll_ready_tasks(self.cfg.poll_budget_per_tick);
+            let (polled, _) = exec.poll_ready_tasks(self.cfg.poll_budget_per_tick);
+            exec.report_tick(polled, slot.io_pool, || local_now);
         }
 
         // Drain ALL queued `ASYNC_CANCEL` requests and ALL staged I/O submissions (`Low` leftover fix).

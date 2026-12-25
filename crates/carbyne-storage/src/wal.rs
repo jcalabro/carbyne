@@ -9,10 +9,14 @@
 //!   corruption.
 
 use carbyne_io::{DirCap, FileCap, IoBuf};
+use carbyne_ops::semconv::{
+    ErrorType, WAL_APPEND_DURATION, WAL_APPENDED_RECORDS, WAL_SYNC_DURATION,
+};
+use carbyne_ops::{HistogramId, ShardTelemetry};
 use carbyne_path::{FileMode, IntoPathSlice, OpenFlags, OpenHow, ResolveFlags};
 use carbyne_runtime::ShardCtx;
 use carbyne_sys::OsError;
-use carbyne_time::Deadline;
+use carbyne_time::{Deadline, Duration, Instant};
 
 use crate::error::StorageError;
 use crate::sector::{
@@ -291,19 +295,94 @@ pub enum SyncKind {
 
 /// Crash-safe, sector-aligned, CRC32C-checksummed, hash-chained Write-Ahead Log.
 #[derive(Debug)]
-pub struct RecordLog {
+pub struct RecordLog<'t> {
     file: FileCap,
     identity: LogIdentity,
     next_offset: u64,
     last_lsn: u64,
     prev_hash: u64,
     stats: WalStats,
+    tel: Option<ShardTelemetry<'t>>,
 }
 
 /// Ergonomic alias for [`RecordLog`].
-pub type Wal = RecordLog;
+pub type Wal<'t> = RecordLog<'t>;
 
-impl RecordLog {
+/// Times one append or sync. It counts as aborted if this is dropped first.
+struct Timer<'rt, 't> {
+    ctx: ShardCtx<'rt>,
+    tel: ShardTelemetry<'t>,
+    metric: HistogramId<Duration, 1>,
+    started: Instant,
+    error: ErrorType,
+}
+
+impl Timer<'_, '_> {
+    /// Ends an append of `records`.
+    fn finish_append(self, records: usize, err: Option<&StorageError>) {
+        if err.is_none() {
+            let counter = self.tel.counter(WAL_APPENDED_RECORDS, []);
+            counter.add(records as u64);
+        }
+
+        self.finish(err);
+    }
+
+    fn finish(mut self, err: Option<&StorageError>) {
+        self.error = err.map_or(ErrorType::None, |e| e.error_type());
+    }
+}
+
+impl Drop for Timer<'_, '_> {
+    fn drop(&mut self) {
+        self.tel
+            .histogram(self.metric, [self.error as u64])
+            .record(self.ctx.now().saturating_duration_since(self.started));
+    }
+}
+
+impl<'t> RecordLog<'t> {
+    /// Reports this log's appends and syncs to `tel` from now on.
+    pub const fn observe(&mut self, tel: ShardTelemetry<'t>) {
+        self.tel = Some(tel);
+    }
+
+    fn time<'rt>(
+        &self,
+        ctx: ShardCtx<'rt>,
+        metric: HistogramId<Duration, 1>,
+    ) -> Option<Timer<'rt, 't>> {
+        self.tel.map(|tel| Timer {
+            ctx,
+            tel,
+            metric,
+            started: ctx.now(),
+            error: ErrorType::Aborted,
+        })
+    }
+
+    async fn fsync(
+        &mut self,
+        ctx: ShardCtx<'_>,
+        data_only: bool,
+        deadline: Option<Deadline>,
+    ) -> Result<(), StorageError> {
+        let timer = self.time(ctx, WAL_SYNC_DURATION);
+        let synced = ctx
+            .fsync(&self.file, data_only, deadline)
+            .await
+            .map_err(StorageError::Io);
+        if let Some(timer) = timer {
+            timer.finish(synced.as_ref().err());
+        }
+
+        if synced.is_ok() {
+            self.stats.sync_ops += 1;
+        }
+
+        synced
+    }
+
     /// Opens or creates `filename` inside `dir`, fsyncs `dir`, scans and verifies every `512 B`
     /// sector, rejects mid-log corruption, truncates any uncommitted torn tail, and delivers
     /// every valid record with `lsn > anchor.lsn` to `on_record`.
@@ -541,6 +620,7 @@ impl RecordLog {
             last_lsn,
             prev_hash,
             stats,
+            tel: None,
         };
 
         (Ok((wal, report)), buf)
@@ -589,6 +669,7 @@ impl RecordLog {
             last_lsn: 0,
             prev_hash: GENESIS_CHAIN_HASH,
             stats: WalStats::default(),
+            tel: None,
         };
 
         (Ok(wal), buf)
@@ -624,8 +705,45 @@ impl RecordLog {
 
     /// Appends a single `512 B` sector-aligned record by encoding its payload directly into `buf`
     /// via `fill_payload` (zero intermediate stack buffer, minimal async future footprint).
-    #[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn append_with<'b, F>(
+        &mut self,
+        ctx: ShardCtx<'b>,
+        buf: IoBuf<'b>,
+        term: u64,
+        user_tag: u32,
+        flags: u16,
+        payload_len: usize,
+        sync_mode: SyncMode,
+        deadline: Option<Deadline>,
+        fill_payload: F,
+    ) -> (Result<AppendedRecord, StorageError>, IoBuf<'b>)
+    where
+        F: FnOnce(&mut [u8]),
+    {
+        let timer = self.time(ctx, WAL_APPEND_DURATION);
+        let (appended, buf) = self
+            .append_one(
+                ctx,
+                buf,
+                term,
+                user_tag,
+                flags,
+                payload_len,
+                sync_mode,
+                deadline,
+                fill_payload,
+            )
+            .await;
+        if let Some(timer) = timer {
+            timer.finish_append(1, appended.as_ref().err());
+        }
+
+        (appended, buf)
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
+    async fn append_one<'b, F>(
         &mut self,
         ctx: ShardCtx<'b>,
         mut buf: IoBuf<'b>,
@@ -732,8 +850,27 @@ impl RecordLog {
     /// Appends a batch of `N` consecutive hash-chained `512 B` records in batched `write_all_at`
     /// transfers followed by a single durability barrier (`sync_mode`), amortizing syscall and
     /// `fdatasync` latency across the entire batch (group commit).
-    #[allow(clippy::cast_possible_truncation)]
     pub async fn append_batch<'b>(
+        &mut self,
+        ctx: ShardCtx<'b>,
+        buf: IoBuf<'b>,
+        entries: &[AppendEntry<'_>],
+        sync_mode: SyncMode,
+        deadline: Option<Deadline>,
+    ) -> (Result<BatchAppendResult, StorageError>, IoBuf<'b>) {
+        let timer = self.time(ctx, WAL_APPEND_DURATION);
+        let (appended, buf) = self
+            .append_all(ctx, buf, entries, sync_mode, deadline)
+            .await;
+        if let Some(timer) = timer {
+            timer.finish_append(entries.len(), appended.as_ref().err());
+        }
+
+        (appended, buf)
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    async fn append_all<'b>(
         &mut self,
         ctx: ShardCtx<'b>,
         mut buf: IoBuf<'b>,
@@ -854,23 +991,12 @@ impl RecordLog {
         sync_mode: SyncMode,
         deadline: Option<Deadline>,
     ) -> Result<(), StorageError> {
-        match sync_mode {
-            SyncMode::DataSync => {
-                ctx.fsync(&self.file, true, deadline)
-                    .await
-                    .map_err(StorageError::Io)?;
-                self.stats.sync_ops += 1;
-                Ok(())
-            }
-            SyncMode::FullSync => {
-                ctx.fsync(&self.file, false, deadline)
-                    .await
-                    .map_err(StorageError::Io)?;
-                self.stats.sync_ops += 1;
-                Ok(())
-            }
-            SyncMode::None => Ok(()),
-        }
+        let data_only = match sync_mode {
+            SyncMode::DataSync => true,
+            SyncMode::FullSync => false,
+            SyncMode::None => return Ok(()),
+        };
+        self.fsync(ctx, data_only, deadline).await
     }
 
     /// Returns cumulative WAL operational statistics.
@@ -888,11 +1014,7 @@ impl RecordLog {
         deadline: Option<Deadline>,
     ) -> Result<(), StorageError> {
         let data_only = matches!(kind, SyncKind::DataOnly);
-        ctx.fsync(&self.file, data_only, deadline)
-            .await
-            .map_err(StorageError::Io)?;
-        self.stats.sync_ops += 1;
-        Ok(())
+        self.fsync(ctx, data_only, deadline).await
     }
 
     /// Truncates the WAL back to a prior sector-aligned offset (e.g. rolling back an uncommitted
@@ -913,14 +1035,11 @@ impl RecordLog {
         ctx.ftruncate(&self.file, new_offset, deadline)
             .await
             .map_err(StorageError::Io)?;
-        ctx.fsync(&self.file, false, deadline)
-            .await
-            .map_err(StorageError::Io)?;
+        self.fsync(ctx, false, deadline).await?;
         self.next_offset = new_offset;
         self.last_lsn = new_last_lsn;
         self.prev_hash = new_prev_hash;
         self.stats.truncations += 1;
-        self.stats.sync_ops += 1;
         Ok(())
     }
 
@@ -936,9 +1055,7 @@ impl RecordLog {
         ctx.ftruncate(&self.file, 0, deadline)
             .await
             .map_err(StorageError::Io)?;
-        ctx.fsync(&self.file, false, deadline)
-            .await
-            .map_err(StorageError::Io)?;
+        self.fsync(ctx, false, deadline).await?;
         self.next_offset = 0;
         self.last_lsn = new_base_lsn;
 
@@ -949,7 +1066,6 @@ impl RecordLog {
         };
 
         self.stats.truncations += 1;
-        self.stats.sync_ops += 1;
         Ok(())
     }
 

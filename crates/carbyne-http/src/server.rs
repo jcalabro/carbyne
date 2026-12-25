@@ -1932,7 +1932,7 @@ impl<'a> HttpServer<'a> {
 
         stream.consume(head_len);
         let wdl = Deadline::after(ctx.now(), self.cfg.write_timeout);
-        let ws = WsStream::accept_upgraded(
+        let mut ws = WsStream::accept_upgraded(
             ctx,
             self.io_pool,
             transport,
@@ -1943,6 +1943,10 @@ impl<'a> HttpServer<'a> {
             wdl,
         )
         .await?;
+        if let Some(tel) = self.observer.telemetry() {
+            ws.observe(tel);
+        }
+
         Ok((path, ws))
     }
 

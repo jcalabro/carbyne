@@ -1943,6 +1943,8 @@ impl<'a> KqueueReactor<'a> {
 
         // Stage 4: Batch-flush cancellations, staged ops, and admissible `DiskIoScheduler` tickets.
         let flushed_io = self.flush_stage();
+        self.executor
+            .report_tick(polled_tasks, self.foreign_pool, || self.clock.now());
 
         // Stage 5: Single `kevent64` call (non-blocking `KEVENT_FLAG_IMMEDIATE` or timed wait).
         self.enter_stage(allow_block, park_on_smp)?;

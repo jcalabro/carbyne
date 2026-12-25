@@ -2609,7 +2609,8 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
             };
 
             let conn_pool_val = ConnPool::new_in(&mut arena, pcfg).map_err(|_| 785)?;
-            conn_pool_val.observe(telemetry.claim(ShardId::new(1)).ok_or(785)?);
+            let cli_tel = telemetry.claim(ShardId::new(1)).ok_or(785)?;
+            conn_pool_val.observe(cli_tel);
             let conn_pool: &ConnPool<'_> = arena.alloc_val(conn_pool_val).map_err(|_| 786)?;
             let (wss_cli_tls, wss_cli_hs, wss_cli_rx) =
                 arena.carve_tls_workspace().map_err(|_| 787)?;
@@ -2726,6 +2727,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                     return;
                 };
 
+                ws.observe(cli_tel);
                 // Fragmented UTF-8 text (splitting multi-byte emoji across frames!) + interleaved Ping!
                 let full_utf8 = "PQ-WSS-hello-\u{1F680}-world";
                 let bytes = full_utf8.as_bytes();
@@ -2827,6 +2829,61 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
         check(
             sum_samples(page, "http_client_open_connections", &[]) == 0,
             797,
+        )?;
+
+        // The text goes both ways, in two frames and in one. The client does not wait for the
+        // answer to its Close message.
+        let (sent, received) = ("\"transmit\"", "\"receive\"");
+        let messages = "carbyne_websocket_messages_total";
+        for (role, direction, kinds) in [
+            (
+                "\"client\"",
+                sent,
+                ["\"text\"", "\"ping\"", "\"close\""].as_slice(),
+            ),
+            ("\"client\"", received, &["\"text\"", "\"pong\""]),
+            (
+                "\"server\"",
+                received,
+                &["\"text\"", "\"ping\"", "\"close\""],
+            ),
+            ("\"server\"", sent, &["\"text\"", "\"pong\"", "\"close\""]),
+        ] {
+            for kind in kinds {
+                check(
+                    sum_samples(page, messages, &[role, direction, kind]) == 1,
+                    1440,
+                )?;
+            }
+        }
+
+        check(sum_samples(page, messages, &[]) == 11, 1440)?;
+        let bytes = "carbyne_websocket_io_bytes_total";
+        let text = "PQ-WSS-hello-\u{1F680}-world".len() as u64;
+        let ping = b"keepalive".len() as u64;
+        check(
+            sum_samples(page, bytes, &["\"client\"", sent]) == text + ping + 5,
+            1441,
+        )?;
+        check(
+            sum_samples(page, bytes, &["\"client\"", received]) == text + ping,
+            1441,
+        )?;
+        check(
+            sum_samples(page, bytes, &["\"server\"", received]) == text + ping + 5,
+            1441,
+        )?;
+        check(
+            sum_samples(page, bytes, &["\"server\"", sent]) == text + ping + 2,
+            1441,
+        )?;
+
+        let ended = "carbyne_websocket_closed_connections_total";
+        check(sum_samples(page, ended, &[]) == 2, 1442)?;
+        check(sum_samples(page, ended, &["error_type"]) == 0, 1442)?;
+        check(
+            sum_samples(page, "carbyne_websocket_connections", &[]) == 0,
+            1442,
         )?;
         Ok(sim.digest())
     }
@@ -5727,6 +5784,100 @@ fn check_client_metrics(during: &str, after: &str) -> Result<(), i32> {
     check(open(after, &[]) == 1 && open(after, &[NOBODY]) == 0, 1420)
 }
 
+/// A WebSocket that ends without a Close message says why, on both sides.
+#[cfg(not(miri))]
+fn test_websocket_ends_dst(args: &ProcessArgs) -> Result<(), i32> {
+    use carbyne_http::{HttpTransport, WsLimits, WsStream};
+
+    let mut map = MemoryMap::new(16 * 1024 * 1024, args).map_err(|_| 1430)?;
+    let mut arena = map.arena();
+    let mut own = arena
+        .split(2 * 1024 * 1024, carbyne_alloc::Align::PAGE_4K)
+        .map_err(|_| 1430)?;
+    let mut sim_cfg = SimConfig::new(Seed::from_u64(0x5753_454E), 2, 1);
+    sim_cfg.node_partition_bytes = 2 * 1024 * 1024;
+    let mut sim = SimEngine::new_in(&mut arena, sim_cfg).map_err(|_| 1431)?;
+    let (ln, addr) = sim.bind_tcp_listener(0, 8080).map_err(|_| 1431)?;
+    let sock = sim.open_tcp_socket(1).map_err(|_| 1431)?;
+    let (ctx0, pool0) = sim.shard_handles(0, ShardId::ZERO).ok_or(1431)?;
+    let (ctx1, pool1) = sim.shard_handles(1, ShardId::ZERO).ok_or(1431)?;
+
+    let telemetry = Registry::new_in(&mut own, RegistryConfig::new("ws", 2))
+        .and_then(Registry::finish)
+        .map_err(|_| 1432)?;
+    let srv = HttpServer::new_in(&mut own, pool0, ServerConfig::STANDARD, 1).map_err(|_| 1432)?;
+    srv.observe(telemetry.claim(ShardId::ZERO).ok_or(1432)?);
+    let srv: &_ = own.alloc_val(srv).map_err(|_| 1432)?;
+    let cli_tel = telemetry.claim(ShardId::new(1)).ok_or(1432)?;
+    let mut during = ByteBuf::new_in(&mut own, 16 * 1024).map_err(|_| 1432)?;
+    let open: &_ = own.alloc_val(Cell::new(0)).map_err(|_| 1432)?;
+
+    let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+        let mut rng = SecureRng::from_seed(Seed::from_u64(1));
+        let mut raw = [MaybeUninit::uninit(); 64];
+        let mut out = ByteBuf::from_uninit_slice(&mut raw);
+        if let Ok(conn) = ctx0.accept(&ln, None).await
+            && let Ok((_, mut ws)) = srv
+                .accept_websocket(ctx0, HttpTransport::Plain(conn), None, WsLimits::STANDARD)
+                .await
+        {
+            // A wait that runs out is not the end if the next one succeeds.
+            let soon = ctx0.deadline_in(Duration::from_millis_saturating(5));
+            let _ = ws
+                .recv_message(ctx0, pool0, &mut out, &mut rng, Some(soon))
+                .await;
+            let _ = ws.recv_message(ctx0, pool0, &mut out, &mut rng, None).await;
+            let _ = ws.recv_message(ctx0, pool0, &mut out, &mut rng, None).await;
+            ws.close(ctx0, pool0, None).await;
+        }
+
+        let _ = ctx0.close_raw(ln.into_raw(), None).await;
+    });
+
+    let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+        let mut rng = SecureRng::from_seed(Seed::from_u64(2));
+        if ctx1.connect(&sock, addr, None).await.is_err() {
+            return;
+        }
+
+        let limits = WsLimits::STANDARD;
+        let upgraded =
+            WsStream::connect_plain(ctx1, pool1, sock, "h", "/", None, limits, &mut rng, None);
+        let Ok(mut ws) = upgraded.await else {
+            return;
+        };
+
+        ws.observe(cli_tel);
+        let _ = ctx1.sleep(Duration::from_millis_saturating(20)).await;
+        let _ = ws.send_text(ctx1, pool1, "bye", &mut rng, None).await;
+        let page = scrape_page(telemetry, &mut during).unwrap_or("");
+        open.set(sum_samples(page, "carbyne_websocket_connections", &[]));
+        ws.close(ctx1, pool1, None).await;
+    });
+
+    let _ = sim.run_until(carbyne_time::Instant::from_nanos(5_000_000_000), 100_000);
+    check(open.get() == 2, 1433)?;
+    let mut page = ByteBuf::new_in(&mut own, 16 * 1024).map_err(|_| 1434)?;
+    let page = scrape_page(telemetry, &mut page).ok_or(1434)?;
+    let ended =
+        |labels: &[&str]| sum_samples(page, "carbyne_websocket_closed_connections_total", labels);
+    check(ended(&["\"client\"", "error_type=\"aborted\""]) == 1, 1435)?;
+    check(
+        ended(&["\"server\"", "error_type=\"connection_lost\""]) == 1,
+        1436,
+    )?;
+    check(ended(&[]) == 2, 1437)?;
+    let received = ["\"server\"", "\"receive\"", "\"text\""];
+    check(
+        sum_samples(page, "carbyne_websocket_messages_total", &received) == 1,
+        1438,
+    )?;
+    check(
+        sum_samples(page, "carbyne_websocket_connections", &[]) == 0,
+        1439,
+    )
+}
+
 /// Idle connections give their buffers back under pressure and keep them otherwise.
 #[cfg(not(miri))]
 fn test_buffer_economy_dst(args: &ProcessArgs) -> Result<(), i32> {
@@ -5784,6 +5935,8 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_unfinished_requests_dst(args)?;
     #[cfg(not(miri))]
     test_client_metrics_dst(args)?;
+    #[cfg(not(miri))]
+    test_websocket_ends_dst(args)?;
     #[cfg(not(miri))]
     test_tls_sni_vhosts_and_421_misdirected_dst()?;
     let _ = args;

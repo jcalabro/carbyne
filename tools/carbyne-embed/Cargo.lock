@@ -228,6 +228,7 @@ version = "0.1.0"
 dependencies = [
  "carbyne-hash",
  "carbyne-io",
+ "carbyne-ops",
  "carbyne-path",
  "carbyne-runtime",
  "carbyne-sys",

@@ -309,6 +309,7 @@ dependencies = [
  "carbyne-bytes",
  "carbyne-hash",
  "carbyne-io",
+ "carbyne-ops",
  "carbyne-path",
  "carbyne-prop",
  "carbyne-rand",

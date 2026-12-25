@@ -358,6 +358,7 @@ impl<'a> Future for IoFuture<'a> {
                 res = Err(OsError::timed_out());
             }
 
+            self.ctx.io_finished(key, self.io_opcode, res);
             let _ = self.ctx.consume_coop_budget();
             return Poll::Ready((res, dma));
         }
@@ -386,6 +387,7 @@ impl<'a> Future for IoFuture<'a> {
                     Ok((opt_res, dma)) => {
                         self.op_key = None;
                         let final_res = opt_res.unwrap_or_else(|| Err(OsError::timed_out()));
+                        self.ctx.io_finished(key, self.io_opcode, final_res);
                         return Poll::Ready((final_res, dma));
                     }
                     Err(()) => {

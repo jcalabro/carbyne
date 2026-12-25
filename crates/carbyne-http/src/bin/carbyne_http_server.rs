@@ -997,6 +997,7 @@ mod os_server {
                     HttpServer::new_with_pools_in(shard.arena_mut(), io_pool, srv_cfg, srv_pools)
                         .map_err(|_| OsError::out_of_memory())?;
                 server_val.observe(tel);
+                shard.reactor().ctx().observe(tel);
 
                 shard.arena_mut().section("app.server");
                 let server: &_ = shard

@@ -6,7 +6,8 @@ use carbyne_net::Authority;
 use carbyne_ops::semconv::{
     ErrorType, HTTP_CLIENT_OPEN_CONNECTIONS, HTTP_CLIENT_REQUEST_DURATION,
     HTTP_SERVER_ACTIVE_REQUESTS, HTTP_SERVER_CONNECTIONS, HTTP_SERVER_REFUSED_CONNECTIONS,
-    HTTP_SERVER_REQUEST_DURATION,
+    HTTP_SERVER_REQUEST_DURATION, WEBSOCKET_CLOSED_CONNECTIONS, WEBSOCKET_CONNECTIONS,
+    WEBSOCKET_IO, WEBSOCKET_MESSAGE_COUNT,
 };
 use carbyne_ops::{Counter, Gauge, ShardTelemetry};
 use carbyne_runtime::ShardCtx;
@@ -16,6 +17,7 @@ use crate::client::{ClientError, ClientRequest, MAX_H2_BATCH_STREAMS};
 use crate::pool::{Origin, strip_ipv6_brackets};
 use crate::router::MethodMask;
 use crate::types::{Method, StatusCode, Version};
+use crate::ws::{WsError, WsOpcode, WsRole};
 
 /// One request, from its first byte until its response is sent. It counts as active from
 /// [`ServerObserver::begin`] until it ends, or is dropped because its connection was cancelled.
@@ -335,5 +337,78 @@ impl Drop for OpenConnection<'_> {
     #[inline]
     fn drop(&mut self) {
         self.gauge().dec();
+    }
+}
+
+/// Places in [`carbyne_ops::semconv::IO_DIRECTIONS`].
+#[derive(Clone, Copy)]
+pub(crate) enum Direction {
+    Transmit,
+    Receive,
+}
+
+/// An observed WebSocket, open until this is dropped.
+#[derive(Debug)]
+pub(crate) struct OpenSocket<'a> {
+    tel: ShardTelemetry<'a>,
+    role: u64,
+    /// A Close message was sent or received, so the connection is meant to end.
+    closing: bool,
+    /// Why the connection ends, if it ends now.
+    error: ErrorType,
+}
+
+impl<'a> OpenSocket<'a> {
+    pub(crate) fn new(tel: ShardTelemetry<'a>, role: WsRole) -> Self {
+        let role = u64::from(role == WsRole::Server);
+        tel.gauge(WEBSOCKET_CONNECTIONS, [role]).inc();
+        Self {
+            tel,
+            role,
+            closing: false,
+            error: ErrorType::Aborted,
+        }
+    }
+
+    /// A frame with `bytes` of payload went through. A message has one frame that is not a
+    /// continuation.
+    #[inline]
+    pub(crate) fn frame(&mut self, direction: Direction, opcode: WsOpcode, bytes: usize) {
+        let direction = direction as u64;
+        self.tel
+            .counter(WEBSOCKET_IO, [self.role, direction])
+            .add(bytes as u64);
+        let kind = match opcode {
+            WsOpcode::Continuation => return,
+            WsOpcode::Text => 0,
+            WsOpcode::Binary => 1,
+            WsOpcode::Ping => 2,
+            WsOpcode::Pong => 3,
+            WsOpcode::Close => 4,
+        };
+        self.closing |= opcode == WsOpcode::Close;
+        self.tel
+            .counter(WEBSOCKET_MESSAGE_COUNT, [self.role, direction, kind])
+            .inc();
+    }
+
+    /// The last thing done with the connection failed, or did not.
+    #[inline]
+    pub(crate) fn settle(&mut self, err: Option<&WsError>) {
+        self.error = err.map_or(ErrorType::Aborted, WsError::error_type);
+    }
+}
+
+impl Drop for OpenSocket<'_> {
+    fn drop(&mut self) {
+        let error = if self.closing {
+            ErrorType::None
+        } else {
+            self.error
+        };
+        self.tel.gauge(WEBSOCKET_CONNECTIONS, [self.role]).dec();
+        self.tel
+            .counter(WEBSOCKET_CLOSED_CONNECTIONS, [self.role, error as u64])
+            .inc();
     }
 }

@@ -355,8 +355,9 @@ mod os_reactor_tests {
             let telemetry = Registry::new_in(shard.arena_mut(), RegistryConfig::new("os", 1))
                 .and_then(Registry::finish)
                 .map_err(|_| OsError::out_of_memory())?;
-            let tel = telemetry.claim(shard.shard_id());
-            cp_val.observe(tel.ok_or_else(OsError::io)?);
+            let tel = telemetry.claim(shard.shard_id()).ok_or_else(OsError::io)?;
+            cp_val.observe(tel);
+            shard.reactor().ctx().observe(tel);
             let conn_pool: &ConnPool<'_> = shard
                 .arena_mut()
                 .alloc_val(cp_val)
@@ -492,7 +493,7 @@ mod os_reactor_tests {
                 return Err(OsError::io());
             }
 
-            let mut page = ByteBuf::new_in(shard.arena_mut(), 16 * 1024)
+            let mut page = ByteBuf::new_in(shard.arena_mut(), 32 * 1024)
                 .map_err(|_| OsError::out_of_memory())?;
             let _ = telemetry.scrape(TextFormat::Prometheus).fill(&mut page);
             let page = core::str::from_utf8(page.as_bytes()).unwrap_or("");
@@ -504,6 +505,19 @@ mod os_reactor_tests {
                 })
             };
             if !counted("\"GET\"", "} 2") || !counted("\"POST\"", "} 4") {
+                return Err(OsError::io());
+            }
+
+            // The reactor's own clock timed its ticks, and it knows its buffers.
+            let value = |name: &str| {
+                let line = page.lines().find(|l| l.starts_with(name));
+                line.and_then(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+                    .unwrap_or(0.0)
+            };
+            if value("carbyne_runtime_tick_duration_seconds_sum") <= 0.0
+                || value("carbyne_runtime_polls_total") < 6.0
+                || value("carbyne_io_buffers{carbyne_io_buffer_state=\"idle\"") <= 0.0
+            {
                 return Err(OsError::io());
             }
 

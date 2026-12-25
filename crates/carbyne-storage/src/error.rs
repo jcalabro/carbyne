@@ -1,5 +1,6 @@
 //! Typed error definitions for `carbyne-storage`.
 
+use carbyne_ops::semconv::ErrorType;
 use carbyne_sys::OsError;
 
 /// Exact failure reason when verifying a `512 B` WAL sector on disk.
@@ -84,6 +85,19 @@ pub enum StorageError {
 }
 
 impl StorageError {
+    /// What a metric reports for this error.
+    #[must_use]
+    pub const fn error_type(self) -> ErrorType {
+        match self {
+            Self::Io(e) | Self::Callback(e) => ErrorType::from_os(e.kind()),
+            Self::BufferTooSmall | Self::PayloadTooLarge => ErrorType::Capacity,
+            Self::Sector(_)
+            | Self::MidLogCorruption { .. }
+            | Self::Checkpoint(_)
+            | Self::InvalidArgument => ErrorType::Other,
+        }
+    }
+
     /// Maps this storage error to a portable [`OsError`].
     #[must_use]
     pub const fn to_os_error(self) -> OsError {
