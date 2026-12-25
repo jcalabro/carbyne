@@ -4,6 +4,9 @@
 //! explicit `Clock`, `SecureRng`, `IoPool`, and `DnsSocketFactory` — zero global state, zero
 //! implicit syscalls.
 
+// An `async fn` keeps its arguments twice, and a task that looks a name up must stay small.
+#![allow(clippy::manual_async_fn)]
+
 use core::cell::{Cell, RefCell};
 use core::fmt;
 use core::future::{Future, poll_fn};
@@ -636,27 +639,25 @@ impl<'a> DnsResolver<'a> {
 
     /// Resolves `hostname` for IPv4 (`A`) records into `out`, checking IP literals, `/etc/hosts`,
     /// bounded LRU cache, search domains, and upstream nameservers (UDP + TCP fallback on TC=1).
-    pub async fn resolve_a<F: DnsSocketFactory + ?Sized>(
+    pub fn resolve_a<F: DnsSocketFactory + ?Sized>(
         &self,
         io: &DnsIo<'_, '_, F>,
         rng: &mut SecureRng,
         hostname: &str,
         out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
-    ) -> Result<usize, DnsError> {
+    ) -> impl Future<Output = Result<usize, DnsError>> {
         self.resolve_typed(io, rng, hostname, DnsRecordType::A, out)
-            .await
     }
 
     /// Resolves `hostname` for IPv6 (`AAAA`) records into `out`.
-    pub async fn resolve_aaaa<F: DnsSocketFactory + ?Sized>(
+    pub fn resolve_aaaa<F: DnsSocketFactory + ?Sized>(
         &self,
         io: &DnsIo<'_, '_, F>,
         rng: &mut SecureRng,
         hostname: &str,
         out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
-    ) -> Result<usize, DnsError> {
+    ) -> impl Future<Output = Result<usize, DnsError>> {
         self.resolve_typed(io, rng, hostname, DnsRecordType::Aaaa, out)
-            .await
     }
 
     /// Resolves both `A` and `AAAA` records for `hostname` into `out`, IPv4 addresses first.
@@ -664,54 +665,58 @@ impl<'a> DnsResolver<'a> {
     ///
     /// Asks for both at once, which takes two of `ResolverConfig::max_concurrent_queries`. If only
     /// one is free, or `ResolvConfig::single_request` is set, asks for one after the other.
-    pub async fn resolve_ips<F: DnsSocketFactory + ?Sized>(
+    pub fn resolve_ips<F: DnsSocketFactory + ?Sized>(
         &self,
         io: &DnsIo<'_, '_, F>,
         rng: &mut SecureRng,
         hostname: &str,
         out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
-    ) -> Result<usize, DnsError> {
-        if let Some(added) = self.answer_locally(hostname, None, out)? {
-            return Ok(added);
-        }
-
-        let mut req = self.request(io, rng, hostname);
-        while req.candidate < self.search_candidate_count(hostname) {
-            match self.lookup_both(&req, out).await {
-                Err(DnsError::NxDomain) => req.candidate += 1,
-                res => return res,
+    ) -> impl Future<Output = Result<usize, DnsError>> {
+        async move {
+            if let Some(added) = self.answer_locally(hostname, None, out)? {
+                return Ok(added);
             }
-        }
 
-        Err(DnsError::NxDomain)
+            let mut req = self.request(io, rng, hostname);
+            while req.candidate < self.search_candidate_count(hostname) {
+                match self.lookup_both(&req, out).await {
+                    Err(DnsError::NxDomain) => req.candidate += 1,
+                    res => return res,
+                }
+            }
+
+            Err(DnsError::NxDomain)
+        }
     }
 
     /// Resolves a specific DNS record type (`A` or `AAAA`) for `hostname` into `out`.
-    pub async fn resolve_typed<F: DnsSocketFactory + ?Sized>(
+    pub fn resolve_typed<F: DnsSocketFactory + ?Sized>(
         &self,
         io: &DnsIo<'_, '_, F>,
         rng: &mut SecureRng,
         hostname: &str,
         qtype: DnsRecordType,
         out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
-    ) -> Result<usize, DnsError> {
-        if !matches!(qtype, DnsRecordType::A | DnsRecordType::Aaaa) {
-            return Err(DnsError::UnsupportedType(qtype));
-        }
-
-        if let Some(added) = self.answer_locally(hostname, Some(qtype), out)? {
-            return Ok(added);
-        }
-
-        let mut req = self.request(io, rng, hostname);
-        while req.candidate < self.search_candidate_count(hostname) {
-            match self.lookup(&req, qtype, out).await {
-                Err(DnsError::NxDomain) => req.candidate += 1,
-                res => return res,
+    ) -> impl Future<Output = Result<usize, DnsError>> {
+        async move {
+            if !matches!(qtype, DnsRecordType::A | DnsRecordType::Aaaa) {
+                return Err(DnsError::UnsupportedType(qtype));
             }
-        }
 
-        Err(DnsError::NxDomain)
+            if let Some(added) = self.answer_locally(hostname, Some(qtype), out)? {
+                return Ok(added);
+            }
+
+            let mut req = self.request(io, rng, hostname);
+            while req.candidate < self.search_candidate_count(hostname) {
+                match self.lookup(&req, qtype, out).await {
+                    Err(DnsError::NxDomain) => req.candidate += 1,
+                    res => return res,
+                }
+            }
+
+            Err(DnsError::NxDomain)
+        }
     }
 
     /// Answers IP literals, names in a hosts file, and special-use names. Both families are wanted
@@ -803,157 +808,165 @@ impl<'a> DnsResolver<'a> {
     ///
     /// They move on to the next candidate together, so their addresses never come from different
     /// search domains.
-    async fn lookup_both<F: DnsSocketFactory + ?Sized>(
+    fn lookup_both<F: DnsSocketFactory + ?Sized>(
         &self,
         req: &Request<'_, '_, '_, F>,
         out: &mut IpList,
-    ) -> Result<usize, DnsError> {
-        const A: DnsRecordType = DnsRecordType::A;
-        const AAAA: DnsRecordType = DnsRecordType::Aaaa;
+    ) -> impl Future<Output = Result<usize, DnsError>> {
+        async move {
+            const A: DnsRecordType = DnsRecordType::A;
+            const AAAA: DnsRecordType = DnsRecordType::Aaaa;
 
-        let mut v6_ips = IpList::new();
-        let (v4, v6) = if self.cfg.resolv.single_request {
-            (None, None)
-        } else {
-            let mut a = pin!(self.lookup(req, A, out));
-            let mut aaaa = pin!(self.lookup(req, AAAA, &mut v6_ips));
-            let (mut v4, mut v6) = (None, None);
-            poll_fn(move |cx| {
-                if v4.is_none()
-                    && let Poll::Ready(res) = a.as_mut().poll(cx)
-                {
-                    v4 = Some(res);
+            let mut v6_ips = IpList::new();
+            let (v4, v6) = if self.cfg.resolv.single_request {
+                (None, None)
+            } else {
+                let mut a = pin!(self.lookup(req, A, out));
+                let mut aaaa = pin!(self.lookup(req, AAAA, &mut v6_ips));
+                let (mut v4, mut v6) = (None, None);
+                poll_fn(move |cx| {
+                    if v4.is_none()
+                        && let Poll::Ready(res) = a.as_mut().poll(cx)
+                    {
+                        v4 = Some(res);
+                    }
+
+                    // A name that does not exist has no AAAA records either.
+                    if v4 == Some(Err(DnsError::NxDomain)) {
+                        return Poll::Ready((v4, v6));
+                    }
+
+                    if v6.is_none()
+                        && let Poll::Ready(res) = aaaa.as_mut().poll(cx)
+                    {
+                        v6 = Some(res);
+                    }
+
+                    if v4.is_some() && v6.is_some() {
+                        Poll::Ready((v4, v6))
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await
+            };
+
+            // Ask for one after the other if told to, or if there was no room for both at once.
+            let v4 = match v4 {
+                None | Some(Err(DnsError::PoolExhausted)) => self.lookup(req, A, out).await,
+                Some(res) => res,
+            };
+            if v4 == Err(DnsError::NxDomain) {
+                return v4;
+            }
+
+            let v6 = match v6 {
+                None | Some(Err(DnsError::PoolExhausted)) => {
+                    self.lookup(req, AAAA, &mut v6_ips).await
                 }
+                Some(res) => res,
+            };
 
-                // A name that does not exist has no AAAA records either.
-                if v4 == Some(Err(DnsError::NxDomain)) {
-                    return Poll::Ready((v4, v6));
-                }
-
-                if v6.is_none()
-                    && let Poll::Ready(res) = aaaa.as_mut().poll(cx)
-                {
-                    v6 = Some(res);
-                }
-
-                if v4.is_some() && v6.is_some() {
-                    Poll::Ready((v4, v6))
-                } else {
-                    Poll::Pending
-                }
-            })
-            .await
-        };
-
-        // Ask for one after the other if told to, or if there was no room for both at once.
-        let v4 = match v4 {
-            None | Some(Err(DnsError::PoolExhausted)) => self.lookup(req, A, out).await,
-            Some(res) => res,
-        };
-        if v4 == Err(DnsError::NxDomain) {
-            return v4;
-        }
-
-        let v6 = match v6 {
-            None | Some(Err(DnsError::PoolExhausted)) => self.lookup(req, AAAA, &mut v6_ips).await,
-            Some(res) => res,
-        };
-
-        let v6_added = v6_ips.as_slice().iter().map(|&ip| push_unique(out, ip));
-        let v6_added: usize = v6_added.sum();
-        match (v4, v6) {
-            (Ok(v4_added), _) => Ok(v4_added + v6_added),
-            (Err(_), Ok(_)) => Ok(v6_added),
-            // A failure matters more than a missing record. NXDOMAIN is no failure here: some
-            // servers wrongly send it for names without AAAA records (RFC 4074 §4.2).
-            (Err(DnsError::NoRecords), Err(err)) if err != DnsError::NxDomain => Err(err),
-            (Err(err), Err(_)) => Err(err),
+            let v6_added = v6_ips.as_slice().iter().map(|&ip| push_unique(out, ip));
+            let v6_added: usize = v6_added.sum();
+            match (v4, v6) {
+                (Ok(v4_added), _) => Ok(v4_added + v6_added),
+                (Err(_), Ok(_)) => Ok(v6_added),
+                // A failure matters more than a missing record. NXDOMAIN is no failure here: some
+                // servers wrongly send it for names without AAAA records (RFC 4074 §4.2).
+                (Err(DnsError::NoRecords), Err(err)) if err != DnsError::NxDomain => Err(err),
+                (Err(err), Err(_)) => Err(err),
+            }
         }
     }
 
     /// Looks up one record type of one search candidate.
-    async fn lookup<F: DnsSocketFactory + ?Sized>(
+    fn lookup<F: DnsSocketFactory + ?Sized>(
         &self,
         req: &Request<'_, '_, '_, F>,
         qtype: DnsRecordType,
         out: &mut IpList,
-    ) -> Result<usize, DnsError> {
-        let (lead, slot) = {
-            // A name that is too long with this search domain does not exist in it.
-            let Some(name) = self.search_candidate_at(req.hostname, req.candidate) else {
-                return Err(DnsError::NxDomain);
+    ) -> impl Future<Output = Result<usize, DnsError>> {
+        async move {
+            let (lead, slot) = {
+                // A name that is too long with this search domain does not exist in it.
+                let Some(name) = self.search_candidate_at(req.hostname, req.candidate) else {
+                    return Err(DnsError::NxDomain);
+                };
+
+                // Known answers need no query slot, so one is taken only when a query must be sent.
+                let lead = match self
+                    .share(req.io.ctx, &name, qtype, req.deadline, out)
+                    .await
+                {
+                    Shared::Answered(res) => return res,
+                    Shared::Lead(lead) => lead,
+                };
+
+                if self.asks_system() {
+                    (lead, None)
+                } else {
+                    let new = || QueryScratch::new(&name, qtype, self.new_backoff());
+                    let slot = self.query_pool.acquire_one_with(new);
+                    (lead, Some(slot.ok_or(DnsError::PoolExhausted)?))
+                }
             };
 
-            // Known answers need no query slot, so one is taken only when a query must be sent.
-            let lead = match self
-                .share(req.io.ctx, &name, qtype, req.deadline, out)
-                .await
-            {
-                Shared::Answered(res) => return res,
-                Shared::Lead(lead) => lead,
-            };
-
-            if self.asks_system() {
-                (lead, None)
+            self.stats.borrow_mut().cache_misses.inc();
+            let answer = if let Some(mut scratch) = slot {
+                self.query_name_with_cname_chase(&mut scratch, req)
+                    .await
+                    .map(|()| scratch.answer_ips.clone())
             } else {
-                let new = || QueryScratch::new(&name, qtype, self.new_backoff());
-                let slot = self.query_pool.acquire_one_with(new);
-                (lead, Some(slot.ok_or(DnsError::PoolExhausted)?))
-            }
-        };
+                let ctx = req.io.ctx;
+                let limit = req.within(self.cfg.per_attempt_timeout);
+                let res = resolve_system_record(ctx, req.hostname, qtype, limit).await;
+                self.record_system_answer(req.hostname, qtype, ctx.now(), res)
+            };
 
-        self.stats.borrow_mut().cache_misses.inc();
-        let answer = if let Some(mut scratch) = slot {
-            self.query_name_with_cname_chase(&mut scratch, req)
-                .await
-                .map(|()| scratch.answer_ips.clone())
-        } else {
-            let ctx = req.io.ctx;
-            let limit = req.within(self.cfg.per_attempt_timeout);
-            let res = resolve_system_record(ctx, req.hostname, qtype, limit).await;
-            self.record_system_answer(req.hostname, qtype, ctx.now(), res)
-        };
-
-        Self::finish(lead, answer, req.deadline, req.io.ctx.now(), out)
+            Self::finish(lead, answer, req.deadline, req.io.ctx.now(), out)
+        }
     }
 
     /// Answers from the cache, or from an identical lookup already under way.
-    async fn share(
+    fn share(
         &self,
         ctx: ShardCtx<'_>,
         name: &DnsName,
         qtype: DnsRecordType,
         deadline: Option<Deadline>,
         out: &mut IpList,
-    ) -> Shared<'_, 'a> {
-        loop {
-            if let Some(res) = self.take_cached(name, qtype, ctx.now(), out) {
-                return Shared::Answered(res);
-            }
-
-            let follow = match self.flights.join(name, qtype) {
-                Role::Lead(lead) => return Shared::Lead(lead),
-                Role::Follow(follow) => follow,
-            };
-
-            // The leader stalls if its task stops polling it, so wait only about as long as a
-            // query of our own could take.
-            let patience = ctx.deadline_in(self.query_time_limit());
-            let until = deadline.map_or(patience, |dl| dl.min(patience));
-            match with_deadline(ctx, Some(until), follow).await {
-                Ok(Some(answer)) => {
-                    self.stats.borrow_mut().merged_lookups.inc();
-                    return Shared::Answered(settle(answer, out));
+    ) -> impl Future<Output = Shared<'_, 'a>> {
+        async move {
+            loop {
+                if let Some(res) = self.take_cached(name, qtype, ctx.now(), out) {
+                    return Shared::Answered(res);
                 }
-                // The leader was dropped, so look again.
-                Ok(None) => {}
-                Err(e)
-                    if e.kind() == ErrorKind::TimedOut
-                        && deadline.is_none_or(|dl| !dl.is_expired(ctx.now())) =>
-                {
-                    return Shared::Lead(self.flights.alone());
+
+                let follow = match self.flights.join(name, qtype) {
+                    Role::Lead(lead) => return Shared::Lead(lead),
+                    Role::Follow(follow) => follow,
+                };
+
+                // The leader stalls if its task stops polling it, so wait only about as long as a
+                // query of our own could take.
+                let patience = ctx.deadline_in(self.query_time_limit());
+                let until = deadline.map_or(patience, |dl| dl.min(patience));
+                match with_deadline(ctx, Some(until), follow).await {
+                    Ok(Some(answer)) => {
+                        self.stats.borrow_mut().merged_lookups.inc();
+                        return Shared::Answered(settle(answer, out));
+                    }
+                    // The leader was dropped, so look again.
+                    Ok(None) => {}
+                    Err(e)
+                        if e.kind() == ErrorKind::TimedOut
+                            && deadline.is_none_or(|dl| !dl.is_expired(ctx.now())) =>
+                    {
+                        return Shared::Lead(self.flights.alone());
+                    }
+                    Err(e) => return Shared::Answered(Err(transport_error(e))),
                 }
-                Err(e) => return Shared::Answered(Err(transport_error(e))),
             }
         }
     }
@@ -1079,40 +1092,42 @@ impl<'a> DnsResolver<'a> {
 
     /// Queries `scratch.cname_current`, following aliases whose target the server left out. Leaves
     /// the addresses in `scratch.answer_ips`.
-    async fn query_name_with_cname_chase<F: DnsSocketFactory + ?Sized>(
+    fn query_name_with_cname_chase<F: DnsSocketFactory + ?Sized>(
         &self,
         scratch: &mut QueryScratch,
         req: &Request<'_, '_, '_, F>,
-    ) -> Result<(), DnsError> {
-        scratch.cname_visited.clear();
-        let _ = scratch.cname_visited.try_push(scratch.cname_current);
+    ) -> impl Future<Output = Result<(), DnsError>> {
+        async move {
+            scratch.cname_visited.clear();
+            let _ = scratch.cname_visited.try_push(scratch.cname_current);
 
-        loop {
-            let parsed = self.exchange_across_nameservers(scratch, req).await?;
-            let Some(next_cname) = scratch.dangling_cname.take() else {
-                return self.conclude(scratch, &parsed, req.io.ctx.now());
-            };
+            loop {
+                let parsed = self.exchange_across_nameservers(scratch, req).await?;
+                let Some(next_cname) = scratch.dangling_cname.take() else {
+                    return self.conclude(scratch, &parsed, req.io.ctx.now());
+                };
 
-            // The list is full once `MAX_CNAME_DEPTH` aliases were followed.
-            if scratch.cname_visited.as_slice().contains(&next_cname)
-                || scratch.cname_visited.try_push(next_cname).is_err()
-            {
-                return Err(DnsError::CnameLoop);
-            }
+                // The list is full once `MAX_CNAME_DEPTH` aliases were followed.
+                if scratch.cname_visited.as_slice().contains(&next_cname)
+                    || scratch.cname_visited.try_push(next_cname).is_err()
+                {
+                    return Err(DnsError::CnameLoop);
+                }
 
-            scratch.alias_ttl = scratch.alias_ttl.min(parsed.cname_ttl);
-            scratch.cname_current = next_cname;
+                scratch.alias_ttl = scratch.alias_ttl.min(parsed.cname_ttl);
+                scratch.cname_current = next_cname;
 
-            let QueryScratch {
-                qtype,
-                cname_current,
-                answer_ips,
-                ..
-            } = scratch;
-            answer_ips.clear();
-            let now = req.io.ctx.now();
-            if let Some(res) = self.take_cached(cname_current, *qtype, now, answer_ips) {
-                return res.map(|_| ());
+                let QueryScratch {
+                    qtype,
+                    cname_current,
+                    answer_ips,
+                    ..
+                } = scratch;
+                answer_ips.clear();
+                let now = req.io.ctx.now();
+                if let Some(res) = self.take_cached(cname_current, *qtype, now, answer_ips) {
+                    return res.map(|_| ());
+                }
             }
         }
     }
@@ -1162,85 +1177,87 @@ impl<'a> DnsResolver<'a> {
 
     /// Asks each nameserver in turn, for as many rounds as configured, until one gives a usable
     /// answer.
-    async fn exchange_across_nameservers<F: DnsSocketFactory + ?Sized>(
+    fn exchange_across_nameservers<F: DnsSocketFactory + ?Sized>(
         &self,
         scratch: &mut QueryScratch,
         req: &Request<'_, '_, '_, F>,
-    ) -> Result<ParsedAnswer, DnsError> {
-        let ns_count = self.cfg.resolv.nameservers.len();
-        if ns_count == 0 {
-            return Err(DnsError::NoNameservers);
-        }
-
-        let start_ns = if self.cfg.resolv.rotate {
-            let cur = self.ns_cursor.get() % ns_count;
-            self.ns_cursor.set(self.ns_cursor.get().wrapping_add(1));
-            cur
-        } else {
-            0
-        };
-
-        scratch.backoff = self.new_backoff();
-        let mut last_err = DnsError::Timeout;
-        for turn in 0..self.max_turns() {
-            if turn > 0 && turn.is_multiple_of(ns_count) {
-                let delay = scratch.backoff.next_delay(&mut **req.rng.borrow_mut());
-                let delay = req.within(delay.unwrap_or(Duration::ZERO));
-                if !delay.is_zero() {
-                    let _ = req.io.ctx.sleep(delay).await;
-                }
+    ) -> impl Future<Output = Result<ParsedAnswer, DnsError>> {
+        async move {
+            let ns_count = self.cfg.resolv.nameservers.len();
+            if ns_count == 0 {
+                return Err(DnsError::NoNameservers);
             }
 
-            if req.is_expired() {
-                break;
-            }
-
-            if turn > 0 {
-                self.stats.borrow_mut().retries.inc();
-            }
-
-            let servers = self.cfg.resolv.nameservers.as_slice();
-            let Some(&server) = servers.get((start_ns + turn) % ns_count) else {
-                continue;
+            let start_ns = if self.cfg.resolv.rotate {
+                let cur = self.ns_cursor.get() % ns_count;
+                self.ns_cursor.set(self.ns_cursor.get().wrapping_add(1));
+                cur
+            } else {
+                0
             };
-            scratch.exchange.server = server;
-            scratch.exchange.edns_udp_size = self.edns_udp_size(req.io.pool);
 
-            last_err = loop {
-                let mut need_tcp = self.is_tcp_only(req.io.pool);
-                let mut res = Err(DnsError::Timeout);
-                if !need_tcp {
-                    self.start_exchange(scratch, req);
-                    match self.exchange_udp(scratch, req.io).await {
-                        Ok(ExchangeOutcome::Parsed(parsed)) => res = Ok(parsed),
-                        Ok(ExchangeOutcome::NeedsTcp) => {
-                            self.stats.borrow_mut().tcp_fallbacks.inc();
-                            need_tcp = true;
+            scratch.backoff = self.new_backoff();
+            let mut last_err = DnsError::Timeout;
+            for turn in 0..self.max_turns() {
+                if turn > 0 && turn.is_multiple_of(ns_count) {
+                    let delay = scratch.backoff.next_delay(&mut **req.rng.borrow_mut());
+                    let delay = req.within(delay.unwrap_or(Duration::ZERO));
+                    if !delay.is_zero() {
+                        let _ = req.io.ctx.sleep(delay).await;
+                    }
+                }
+
+                if req.is_expired() {
+                    break;
+                }
+
+                if turn > 0 {
+                    self.stats.borrow_mut().retries.inc();
+                }
+
+                let servers = self.cfg.resolv.nameservers.as_slice();
+                let Some(&server) = servers.get((start_ns + turn) % ns_count) else {
+                    continue;
+                };
+                scratch.exchange.server = server;
+                scratch.exchange.edns_udp_size = self.edns_udp_size(req.io.pool);
+
+                last_err = loop {
+                    let mut need_tcp = self.is_tcp_only(req.io.pool);
+                    let mut res = Err(DnsError::Timeout);
+                    if !need_tcp {
+                        self.start_exchange(scratch, req);
+                        match self.exchange_udp(scratch, req.io).await {
+                            Ok(ExchangeOutcome::Parsed(parsed)) => res = Ok(parsed),
+                            Ok(ExchangeOutcome::NeedsTcp) => {
+                                self.stats.borrow_mut().tcp_fallbacks.inc();
+                                need_tcp = true;
+                            }
+                            Err(err) => res = Err(err),
                         }
-                        Err(err) => res = Err(err),
                     }
-                }
 
-                if need_tcp {
-                    self.start_exchange(scratch, req);
-                    res = self.exchange_tcp(scratch, req.io).await;
-                }
-
-                match res {
-                    // RFC 6891 §6.2.2 and §7: ask the same server again without EDNS.
-                    Ok(parsed) if parsed.rejects_edns() && scratch.exchange.has_edns() => {
-                        scratch.exchange.edns_udp_size = None;
+                    if need_tcp {
+                        self.start_exchange(scratch, req);
+                        res = self.exchange_tcp(scratch, req.io).await;
                     }
-                    Ok(parsed) => match parsed.failure() {
-                        Some(err) => break err,
-                        None => return Ok(parsed),
-                    },
-                    Err(err) => break err,
-                }
-            };
+
+                    match res {
+                        // RFC 6891 §6.2.2 and §7: ask the same server again without EDNS.
+                        Ok(parsed) if parsed.rejects_edns() && scratch.exchange.has_edns() => {
+                            scratch.exchange.edns_udp_size = None;
+                        }
+                        Ok(parsed) => match parsed.failure() {
+                            Some(err) => break err,
+                            None => return Ok(parsed),
+                        },
+                        Err(err) => break err,
+                    }
+                };
+            }
+
+            Err(last_err)
         }
-
-        Err(last_err)
     }
 
     /// How often a query can be sent, counting every nameserver.
@@ -1283,160 +1300,164 @@ impl<'a> DnsResolver<'a> {
         }
     }
 
-    async fn exchange_udp<F: DnsSocketFactory + ?Sized>(
+    fn exchange_udp<F: DnsSocketFactory + ?Sized>(
         &self,
         scratch: &mut QueryScratch,
         io: &DnsIo<'_, '_, F>,
-    ) -> Result<ExchangeOutcome, DnsError> {
-        self.stats.borrow_mut().udp_queries.inc();
-        let sock = io.sockets.open_udp(scratch.exchange.server);
-        let own = ExchangeSock::udp(io.ctx, sock.map_err(DnsError::Io)?);
-        let mut buf = io.pool.acquire_one().ok_or(DnsError::PoolExhausted)?;
-        scratch.encode_udp_query(&mut buf)?;
-        let deadline = Some(scratch.exchange.deadline);
-        let sent;
-        (sent, buf) = io.ctx.send_connected(&own.sock, buf, deadline).await;
-        let _ = sent.map_err(transport_error)?;
+    ) -> impl Future<Output = Result<ExchangeOutcome, DnsError>> {
+        async move {
+            self.stats.borrow_mut().udp_queries.inc();
+            let sock = io.sockets.open_udp(scratch.exchange.server);
+            let own = ExchangeSock::udp(io.ctx, sock.map_err(DnsError::Io)?);
+            let mut buf = io.pool.acquire_one().ok_or(DnsError::PoolExhausted)?;
+            scratch.encode_udp_query(&mut buf)?;
+            let deadline = Some(scratch.exchange.deadline);
+            let sent;
+            (sent, buf) = io.ctx.send_connected(&own.sock, buf, deadline).await;
+            let _ = sent.map_err(transport_error)?;
 
-        // Drain spoofed/stale/corrupt datagrams until valid RFC 5452 response or deadline.
-        for _ in 0..MAX_SPOOFED_DRAIN_PER_ATTEMPT {
-            buf.clear();
-            let received;
-            (received, buf) = io.ctx.recv_from_peer(&own.sock, buf, deadline).await;
-            let (n, peer) = received.map_err(transport_error)?;
-            let payload = buf.as_slice().get(..n).unwrap_or(&[]);
+            // Drain spoofed/stale/corrupt datagrams until valid RFC 5452 response or deadline.
+            for _ in 0..MAX_SPOOFED_DRAIN_PER_ATTEMPT {
+                buf.clear();
+                let received;
+                (received, buf) = io.ctx.recv_from_peer(&own.sock, buf, deadline).await;
+                let (n, peer) = received.map_err(transport_error)?;
+                let payload = buf.as_slice().get(..n).unwrap_or(&[]);
 
-            // RFC 5452: reject off-path responses from unexpected IP or port. Some may have arrived
-            // while the socket was being connected.
-            let server = scratch.exchange.server;
-            let is_server = peer.port() == server.port()
-                && peer.ip().to_canonical() == server.ip().to_canonical();
-            let msg = DnsMessage::parse(payload).ok();
-            let Some(msg) = msg.filter(|msg| is_server && scratch.is_answered_by(msg)) else {
-                self.stats.borrow_mut().spoofed_or_corrupt_dropped.inc();
-                continue;
-            };
+                // RFC 5452: reject off-path responses from unexpected IP or port. Some may have arrived
+                // while the socket was being connected.
+                let server = scratch.exchange.server;
+                let is_server = peer.port() == server.port()
+                    && peer.ip().to_canonical() == server.ip().to_canonical();
+                let msg = DnsMessage::parse(payload).ok();
+                let Some(msg) = msg.filter(|msg| is_server && scratch.is_answered_by(msg)) else {
+                    self.stats.borrow_mut().spoofed_or_corrupt_dropped.inc();
+                    continue;
+                };
 
-            if msg.header().truncated {
-                return Ok(ExchangeOutcome::NeedsTcp);
+                if msg.header().truncated {
+                    return Ok(ExchangeOutcome::NeedsTcp);
+                }
+
+                return scratch.extract(&msg).map(ExchangeOutcome::Parsed);
             }
 
-            return scratch.extract(&msg).map(ExchangeOutcome::Parsed);
+            Ok(ExchangeOutcome::NeedsTcp)
         }
-
-        Ok(ExchangeOutcome::NeedsTcp)
     }
 
-    async fn exchange_tcp<F: DnsSocketFactory + ?Sized>(
+    fn exchange_tcp<F: DnsSocketFactory + ?Sized>(
         &self,
         scratch: &mut QueryScratch,
         io: &DnsIo<'_, '_, F>,
-    ) -> Result<ParsedAnswer, DnsError> {
-        let Exchange {
-            server, deadline, ..
-        } = scratch.exchange;
-        let sock = io.sockets.open_tcp(server.version());
-        let own = ExchangeSock::tcp(io.ctx, sock.map_err(DnsError::Io)?);
-        io.ctx
-            .connect(&own.sock, server, Some(deadline))
-            .await
-            .map_err(transport_error)?;
+    ) -> impl Future<Output = Result<ParsedAnswer, DnsError>> {
+        async move {
+            let Exchange {
+                server, deadline, ..
+            } = scratch.exchange;
+            let sock = io.sockets.open_tcp(server.version());
+            let own = ExchangeSock::tcp(io.ctx, sock.map_err(DnsError::Io)?);
+            io.ctx
+                .connect(&own.sock, server, Some(deadline))
+                .await
+                .map_err(transport_error)?;
 
-        let mut buf = io.pool.acquire_one().ok_or(DnsError::PoolExhausted)?;
-        scratch.encode_tcp_query(&mut buf)?;
-        let sent;
-        (sent, buf) = send_all_on_conn(io.ctx, &own.sock, buf, Some(deadline), false).await;
-        sent.map_err(|e| transport_error(e.err))?;
+            let mut buf = io.pool.acquire_one().ok_or(DnsError::PoolExhausted)?;
+            scratch.encode_tcp_query(&mut buf)?;
+            let sent;
+            (sent, buf) = send_all_on_conn(io.ctx, &own.sock, buf, Some(deadline), false).await;
+            sent.map_err(|e| transport_error(e.err))?;
 
-        buf.clear();
-        let mut stream = StreamBuf::new(buf);
+            buf.clear();
+            let mut stream = StreamBuf::new(buf);
 
-        // Read at least the 2-byte RFC 1035 §4.2.2 TCP frame length prefix.
-        while stream.readable_len() < 2 {
-            let received = io
-                .ctx
-                .recv_into_stream(&own.sock, &mut stream, Some(deadline))
-                .await;
-            let n = received.map_err(transport_error)?;
-            if n == 0 {
+            // Read at least the 2-byte RFC 1035 §4.2.2 TCP frame length prefix.
+            while stream.readable_len() < 2 {
+                let received = io
+                    .ctx
+                    .recv_into_stream(&own.sock, &mut stream, Some(deadline))
+                    .await;
+                let n = received.map_err(transport_error)?;
+                if n == 0 {
+                    return Err(DnsError::Wire(DnsWireError::Truncated));
+                }
+            }
+
+            let Some(hdr_bytes) = stream.readable().first_chunk::<2>() else {
+                return Err(DnsError::Wire(DnsWireError::Truncated));
+            };
+
+            let frame_len = usize::from(u16::from_be_bytes(*hdr_bytes));
+            if frame_len < DNS_HEADER_LEN {
                 return Err(DnsError::Wire(DnsWireError::Truncated));
             }
-        }
 
-        let Some(hdr_bytes) = stream.readable().first_chunk::<2>() else {
-            return Err(DnsError::Wire(DnsWireError::Truncated));
-        };
-
-        let frame_len = usize::from(u16::from_be_bytes(*hdr_bytes));
-        if frame_len < DNS_HEADER_LEN {
-            return Err(DnsError::Wire(DnsWireError::Truncated));
-        }
-
-        // Fast path: full `2 + frame_len` fits inside a single `StreamBuf` (`IoBuf`).
-        if 2 + frame_len <= stream.capacity() {
-            loop {
-                match decode_dns_tcp_frame(stream.readable()) {
-                    Ok(Some((frame, _consumed))) => {
-                        return scratch.extract_tcp(frame);
-                    }
-                    Ok(None) => {
-                        let received = io
-                            .ctx
-                            .recv_into_stream(&own.sock, &mut stream, Some(deadline))
-                            .await;
-                        let n = received.map_err(transport_error)?;
-                        if n == 0 {
-                            return Err(DnsError::Wire(DnsWireError::Truncated));
+            // Fast path: full `2 + frame_len` fits inside a single `StreamBuf` (`IoBuf`).
+            if 2 + frame_len <= stream.capacity() {
+                loop {
+                    match decode_dns_tcp_frame(stream.readable()) {
+                        Ok(Some((frame, _consumed))) => {
+                            return scratch.extract_tcp(frame);
                         }
+                        Ok(None) => {
+                            let received = io
+                                .ctx
+                                .recv_into_stream(&own.sock, &mut stream, Some(deadline))
+                                .await;
+                            let n = received.map_err(transport_error)?;
+                            if n == 0 {
+                                return Err(DnsError::Wire(DnsWireError::Truncated));
+                            }
+                        }
+                        Err(w) => return Err(DnsError::Wire(w)),
                     }
-                    Err(w) => return Err(DnsError::Wire(w)),
-                }
-            }
-        }
-
-        // Large TCP DNS message (`> IoBuf` capacity, up to `max_tcp_response_bytes`):
-        // stream across multiple `recv` chunks into the pre-allocated arena `tcp_scratch`.
-        let mut tcp_buf =
-            TcpScratchGuard::acquire(&self.tcp_scratch).ok_or(DnsError::PoolExhausted)?;
-        if frame_len > tcp_buf.as_slice().len() {
-            return Err(DnsError::Wire(DnsWireError::BufferTooSmall));
-        }
-
-        stream.consume(2);
-        let mut copied = 0usize;
-        while copied < frame_len {
-            let avail = stream.readable();
-            if !avail.is_empty() {
-                let take = avail.len().min(frame_len - copied);
-                if let (Some(dst), Some(src)) = (
-                    tcp_buf.as_mut_slice().get_mut(copied..copied + take),
-                    avail.get(..take),
-                ) {
-                    dst.copy_from_slice(src);
-                }
-
-                stream.consume(take);
-                copied += take;
-                if copied == frame_len {
-                    break;
                 }
             }
 
-            let received = io
-                .ctx
-                .recv_into_stream(&own.sock, &mut stream, Some(deadline))
-                .await;
-            let n = received.map_err(transport_error)?;
-            if n == 0 {
-                return Err(DnsError::Wire(DnsWireError::Truncated));
+            // Large TCP DNS message (`> IoBuf` capacity, up to `max_tcp_response_bytes`):
+            // stream across multiple `recv` chunks into the pre-allocated arena `tcp_scratch`.
+            let mut tcp_buf =
+                TcpScratchGuard::acquire(&self.tcp_scratch).ok_or(DnsError::PoolExhausted)?;
+            if frame_len > tcp_buf.as_slice().len() {
+                return Err(DnsError::Wire(DnsWireError::BufferTooSmall));
             }
-        }
 
-        let payload = tcp_buf
-            .as_slice()
-            .get(..frame_len)
-            .ok_or(DnsError::Wire(DnsWireError::Truncated))?;
-        scratch.extract_tcp(payload)
+            stream.consume(2);
+            let mut copied = 0usize;
+            while copied < frame_len {
+                let avail = stream.readable();
+                if !avail.is_empty() {
+                    let take = avail.len().min(frame_len - copied);
+                    if let (Some(dst), Some(src)) = (
+                        tcp_buf.as_mut_slice().get_mut(copied..copied + take),
+                        avail.get(..take),
+                    ) {
+                        dst.copy_from_slice(src);
+                    }
+
+                    stream.consume(take);
+                    copied += take;
+                    if copied == frame_len {
+                        break;
+                    }
+                }
+
+                let received = io
+                    .ctx
+                    .recv_into_stream(&own.sock, &mut stream, Some(deadline))
+                    .await;
+                let n = received.map_err(transport_error)?;
+                if n == 0 {
+                    return Err(DnsError::Wire(DnsWireError::Truncated));
+                }
+            }
+
+            let payload = tcp_buf
+                .as_slice()
+                .get(..frame_len)
+                .ok_or(DnsError::Wire(DnsWireError::Truncated))?;
+            scratch.extract_tcp(payload)
+        }
     }
 }
 
