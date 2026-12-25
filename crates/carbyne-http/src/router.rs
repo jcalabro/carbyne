@@ -84,6 +84,12 @@ impl MethodMask {
         }
     }
 
+    /// Place of a single method in [`carbyne_ops::semconv::HTTP_METHODS`].
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) const fn semconv_index(self) -> u8 {
+        self.0.trailing_zeros() as u8 + 1
+    }
+
     #[must_use]
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -188,8 +194,9 @@ impl<'a> RouteParams<'a> {
 /// Compact register-sized routing outcome returned by [`RadixRouter::lookup_into`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteResult<H> {
-    /// Matched handler (any captures were written into the caller's `RouteParams`).
-    Matched(H),
+    /// Matched handler and the pattern it was registered under. Any captures were written into
+    /// the caller's `RouteParams`.
+    Matched { handler: H, pattern: &'static str },
 
     /// Path exists for other HTTP methods (`405 Method Not Allowed` with `Allow:`).
     MethodNotAllowed { allowed: MethodMask },
@@ -202,8 +209,12 @@ pub enum RouteResult<H> {
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum RouteMatch<'a, H> {
-    /// Matched handler + extracted path parameters.
-    Matched { handler: H, params: RouteParams<'a> },
+    /// Matched handler, the pattern it was registered under, and extracted path parameters.
+    Matched {
+        handler: H,
+        pattern: &'static str,
+        params: RouteParams<'a>,
+    },
 
     /// Path exists for other HTTP methods (`405 Method Not Allowed` with `Allow:`).
     MethodNotAllowed { allowed: MethodMask },
@@ -253,6 +264,8 @@ const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
 #[derive(Debug, Clone, Copy)]
 struct RouteEntry<H: Copy> {
     method: MethodMask,
+    pattern: &'static str,
+    /// `pattern` without its leading `/`.
     trimmed_pattern: &'static str,
     is_static: bool,
     is_asterisk: bool,
@@ -264,6 +277,16 @@ struct RouteEntry<H: Copy> {
     priority: u32,
 
     handler: H,
+}
+
+impl<H: Copy> RouteEntry<H> {
+    #[inline]
+    const fn matched(&self) -> RouteResult<H> {
+        RouteResult::Matched {
+            handler: self.handler,
+            pattern: self.pattern,
+        }
+    }
 }
 
 /// Fixed-capacity zero-heap HTTP router supporting static, `:param`, and `*wildcard` routes.
@@ -378,6 +401,7 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
         #[allow(clippy::cast_possible_truncation)]
         let entry = RouteEntry {
             method,
+            pattern,
             trimmed_pattern: trimmed,
             is_static,
             is_asterisk,
@@ -442,14 +466,14 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
         };
 
         let mut allowed = MethodMask::EMPTY;
-        let mut head_fallback: Option<(u32, H)> = None;
+        let mut head_fallback: Option<&RouteEntry<H>> = None;
 
         for entry in self.routes.as_slice() {
             // Once a HEAD->GET fallback is found, only routes with equal priority can override it.
-            if let Some((fb_prio, fb_handler)) = head_fallback
-                && entry.priority < fb_prio
+            if let Some(fallback) = head_fallback
+                && entry.priority < fallback.priority
             {
-                return RouteResult::Matched(fb_handler);
+                return fallback.matched();
             }
 
             if entry.is_asterisk != is_asterisk {
@@ -481,22 +505,20 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
                     let _ = match_segments(entry, trimmed, Some(params));
                 }
 
-                return RouteResult::Matched(entry.handler);
+                return entry.matched();
             }
 
             if is_head_fb {
-                head_fallback = Some((entry.priority, entry.handler));
+                head_fallback = Some(entry);
             } else {
                 allowed = allowed.union(entry.method);
             }
         }
 
-        if let Some((_, fb_handler)) = head_fallback {
-            RouteResult::Matched(fb_handler)
-        } else if !allowed.is_empty() {
-            RouteResult::MethodNotAllowed { allowed }
-        } else {
-            RouteResult::NotFound
+        match head_fallback {
+            Some(fallback) => fallback.matched(),
+            None if allowed.is_empty() => RouteResult::NotFound,
+            None => RouteResult::MethodNotAllowed { allowed },
         }
     }
 
@@ -506,7 +528,11 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
     pub fn lookup<'a>(&self, method: Method<'_>, path: &'a str) -> RouteMatch<'a, H> {
         let mut params = RouteParams::new();
         match self.lookup_into(method, path, &mut params) {
-            RouteResult::Matched(handler) => RouteMatch::Matched { handler, params },
+            RouteResult::Matched { handler, pattern } => RouteMatch::Matched {
+                handler,
+                pattern,
+                params,
+            },
             RouteResult::MethodNotAllowed { allowed } => RouteMatch::MethodNotAllowed { allowed },
             RouteResult::NotFound => RouteMatch::NotFound,
         }
@@ -530,7 +556,10 @@ impl<H: Copy, const MAX_ROUTES: usize> RadixRouter<H, MAX_ROUTES> {
     {
         let mut params = RouteParams::new();
         match self.lookup_into(req.method, req.path, &mut params) {
-            RouteResult::Matched(handler) => on_match(handler, &params, req, res),
+            RouteResult::Matched { handler, pattern } => {
+                res.set_route(pattern);
+                on_match(handler, &params, req, res);
+            }
             RouteResult::MethodNotAllowed { allowed } => res.method_not_allowed(allowed),
             RouteResult::NotFound => res.text(StatusCode::NOT_FOUND, "not found\n"),
         }

@@ -218,6 +218,9 @@ version = "0.1.0"
 dependencies = [
  "carbyne-alloc",
  "carbyne-bytes",
+ "carbyne-collections",
+ "carbyne-hash",
+ "carbyne-prop",
  "carbyne-rand",
  "carbyne-sys",
  "carbyne-time",
@@ -286,6 +289,7 @@ dependencies = [
  "carbyne-io",
  "carbyne-math",
  "carbyne-net",
+ "carbyne-ops",
  "carbyne-path",
  "carbyne-prop",
  "carbyne-rand",

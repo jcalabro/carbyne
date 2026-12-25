@@ -4,10 +4,9 @@
 
 //! Concurrency exploration of the runtime's lock-free code (`just explore`).
 //!
-//! Every scenario runs the real `SmpMesh`, `WakerTable`, `IoPool`, `WaitBarrier` and thread
-//! join code. An
-//! exhaustive scenario must cover every schedule under both memory models; a sampled one says
-//! how many random schedules it ran.
+//! Every scenario runs the real `SmpMesh`, `WakerTable`, `IoPool`, `WaitBarrier`, metric
+//! `Registry` and thread join code. An exhaustive scenario must cover every schedule under both
+//! memory models; a sampled one says how many random schedules it ran.
 //!
 //! `CARBYNE_EXPLORE_FILTER=text` runs the scenarios whose `name/model` contains `text`.
 //! `CARBYNE_EXPLORE_REPLAY=choices` replays one execution and needs a filter that names
@@ -18,7 +17,9 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::AtomicU32 as CoreAtomicU32;
 
 use carbyne_alloc::{Align, Arena, MemoryMap, Scratch};
+use carbyne_bytes::ByteBuf;
 use carbyne_io::{IoPool, IoPoolConfig, ShardId};
+use carbyne_ops::{Label, Registry, RegistryConfig, TextFormat};
 use carbyne_runtime::sync::smp::{SleepDecision, SmpEndpoint, SmpMesh};
 use carbyne_runtime::thread::ExploreJoin;
 use carbyne_runtime::{ExploreWakerTable, RemoteWakeNotify};
@@ -638,6 +639,121 @@ fn iopool_foreign_return(suite: &mut Suite<'_>, scratch: &mut Scratch<'_>) {
     );
 }
 
+/// Two shards each count one route, optionally while a third thread scrapes. No count is lost,
+/// no series appears twice, and a label is never read half written.
+fn count_routes(
+    arena: &mut Arena<'_>,
+    exec: &mut Execution<'_>,
+    routes: [&str; 2],
+    room: u32,
+    scraping: bool,
+) -> Result<(), &'static str> {
+    const PAGE: usize = 8 * 1024;
+
+    let mut cfg = RegistryConfig::new("x", 2);
+    cfg.max_metrics = 1;
+    cfg.max_series = room;
+    let mut reg = Registry::new_in(arena, cfg).map_err(|_| "Registry::new_in")?;
+    let hits = reg
+        .counter("hits", "", "", [Label::text("r")])
+        .map_err(|_| "counter")?;
+    let tel = reg.finish().map_err(|_| "finish")?;
+    let count = |shard: u16, route: &str, n: u64| {
+        if route.is_empty() {
+            return Ok(());
+        }
+
+        let shard = tel.claim(ShardId::new(shard)).ok_or("claim")?;
+        shard.counter(hits, [shard.text(route)]).add(n);
+        Ok(())
+    };
+
+    let mut during = ByteBuf::new_in(arena, PAGE).map_err(|_| "page")?;
+    let mut after = ByteBuf::new_in(arena, PAGE).map_err(|_| "page")?;
+    let scrape = |page: &mut ByteBuf<'_>| match tel.scrape(TextFormat::Prometheus).fill(page) {
+        Ok(true) => Ok(()),
+        _ => Err("fill"),
+    };
+    let mut first = || count(0, routes[0], 3);
+    let mut second = || count(1, routes[1], 5);
+    let mut scraper = || scrape(&mut during);
+    match (scraping, routes[1].is_empty()) {
+        (false, _) => exec.run(&mut [&mut first, &mut second])?,
+        (true, true) => exec.run(&mut [&mut first, &mut scraper])?,
+        (true, false) => exec.run(&mut [&mut first, &mut second, &mut scraper])?,
+    }
+
+    scrape(&mut after)?;
+    let expected = if routes[1].is_empty() { 3 } else { 8 };
+    if total_hits(&after)? != expected {
+        return Err("a count was lost");
+    }
+
+    if ![0, 3, 5, 8].contains(&total_hits(&during)?) {
+        return Err("a scrape saw a count that never was");
+    }
+
+    Ok(())
+}
+
+/// Sum over the series of `hits_total` in `page`, each of which must appear once.
+fn total_hits(page: &ByteBuf<'_>) -> Result<u64, &'static str> {
+    let page = core::str::from_utf8(page.as_bytes()).map_err(|_| "UTF-8")?;
+    let samples = page.lines().filter(|l| l.starts_with("hits_total"));
+    let mut sum = 0u64;
+    let mut known = 0;
+    for series in ["r=\"/a-route\"", "r=\"/b-route\"", "otel_metric_overflow"] {
+        let mut lines = samples.clone().filter(|l| l.contains(series));
+        if let Some(line) = lines.next() {
+            let (_, value) = line.rsplit_once(' ').ok_or("a line has no value")?;
+            sum += value
+                .parse::<u64>()
+                .map_err(|_| "a value is not a number")?;
+            known += 1;
+        }
+
+        if lines.next().is_some() {
+            return Err("a series was written twice");
+        }
+    }
+
+    if samples.count() == known {
+        Ok(sum)
+    } else {
+        Err("torn label")
+    }
+}
+
+fn metric_series(suite: &mut Suite<'_>, scratch: &mut Scratch<'_>) {
+    const SAME: [&str; 2] = ["/a-route", "/a-route"];
+    const DIFFERENT: [&str; 2] = ["/a-route", "/b-route"];
+
+    let shards = ["shard-0", "shard-1"];
+    for (name, routes, room) in [
+        ("metrics_same_series", SAME, 2),
+        ("metrics_two_series", DIFFERENT, 2),
+        ("metrics_full_table", DIFFERENT, 1),
+    ] {
+        suite.exhaustive(scratch, name, &shards, |arena, exec| {
+            count_routes(arena, exec, routes, room, false)
+        });
+    }
+
+    suite.exhaustive(
+        scratch,
+        "metrics_new_series_scraped",
+        &["shard-0", "scraper"],
+        |arena, exec| count_routes(arena, exec, ["/a-route", ""], 1, true),
+    );
+    suite.sampled(
+        scratch,
+        "metrics_two_series_scraped",
+        &["shard-0", "shard-1", "scraper"],
+        20_000,
+        |arena, exec| count_routes(arena, exec, DIFFERENT, 1, true),
+    );
+}
+
 /// A barrier used for two generations elects one leader in each.
 fn wait_barrier(suite: &mut Suite<'_>, scratch: &mut Scratch<'_>) {
     suite.exhaustive(
@@ -764,6 +880,7 @@ fn suite_main(args: ProcessArgs) -> i32 {
     waker_stale_generation(&mut suite, &mut scratch);
     waker_unregister(&mut suite, &mut scratch);
     iopool_foreign_return(&mut suite, &mut scratch);
+    metric_series(&mut suite, &mut scratch);
     wait_barrier(&mut suite, &mut scratch);
     thread_join(&mut suite, &mut scratch);
     smp_sleep_wake_two_senders(&mut suite, &mut scratch);

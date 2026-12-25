@@ -61,6 +61,7 @@ carbyne-storage = { workspace = true, optional = true }
 [dev-dependencies]
 carbyne-prop = { workspace = true }
 carbyne-math = { workspace = true }
+carbyne-ops = { workspace = true }
 
 [[test]]
 name = "sim_suite"

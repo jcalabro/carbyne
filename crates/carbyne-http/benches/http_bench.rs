@@ -127,7 +127,7 @@ fn main(args: ProcessArgs) -> i32 {
             &mut params,
         );
 
-        if let RouteResult::Matched(handler) = m {
+        if let RouteResult::Matched { handler, .. } = m {
             acc ^= (handler as usize) ^ params.len();
         }
     }

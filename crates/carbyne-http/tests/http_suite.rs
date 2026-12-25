@@ -5,6 +5,8 @@
 #[cfg(not(miri))]
 use core::cell::Cell;
 use core::mem::MaybeUninit;
+#[cfg(not(miri))]
+use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(not(miri))]
 use carbyne_alloc::MemoryMap;
@@ -28,10 +30,13 @@ use carbyne_http::{
 #[cfg(not(miri))]
 use carbyne_http::{
     ClientRequest, HttpServer, Request, ServerConfig, ServerPools, http1_request, http2_request,
+    render_metrics, serve_metrics,
 };
 #[cfg(not(miri))]
 use carbyne_io::ShardId;
 use carbyne_net::{Authority, Uri, normalize_path};
+#[cfg(not(miri))]
+use carbyne_ops::{Label, Registry, RegistryConfig, TextFormat};
 use carbyne_rand::{Rng, SecureRng, Seed};
 #[cfg(not(miri))]
 use carbyne_sim::{SimConfig, SimEngine};
@@ -1126,18 +1131,41 @@ fn test_property_h1_hpack_and_router() -> Result<(), i32> {
         ),
     ];
 
+    // The pattern each handler above was registered under.
+    let patterns = [
+        "",
+        "/",
+        "/*rest",
+        "/users",
+        "/users/",
+        "/users/me",
+        "/users/:id",
+        "/users/:id",
+        "/users/*rest",
+        "/:x/profile",
+        "/users/me",
+    ];
+
     let mut params = RouteParams::new();
     for (i, &(m, p, exp_h, exp_param)) in cases.iter().enumerate() {
         let res = r.lookup_into(m, p, &mut params);
+        let expected = RouteResult::Matched {
+            handler: exp_h,
+            pattern: patterns[usize::from(exp_h)],
+        };
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        check(res == RouteResult::Matched(exp_h), 440 + i as i32)?;
+        check(res == expected, 440 + i as i32)?;
         if let Some((k, v)) = exp_param {
             check(params.get(k) == Some(v), 460)?;
         }
 
         // `lookup` must agree 100% with `lookup_into`.
         check(
-            matches!(r.lookup(m, p), RouteMatch::Matched { handler, .. } if handler == exp_h),
+            matches!(
+                r.lookup(m, p),
+                RouteMatch::Matched { handler, pattern, .. }
+                    if (RouteResult::Matched { handler, pattern }) == expected
+            ),
             461,
         )?;
     }
@@ -1388,10 +1416,10 @@ fn encode_h2_mux_probe(tx: &mut carbyne_io::IoBuf<'_>) {
 
 #[cfg(not(miri))]
 fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<(u32, u64), i32> {
-    let mut map = MemoryMap::new(32 * 1024 * 1024, args).map_err(|_| 500)?;
+    let mut map = MemoryMap::new(34 * 1024 * 1024, args).map_err(|_| 500)?;
     let mut arena = map.arena();
     let mut srv_arena = arena
-        .split(2 * 1024 * 1024, carbyne_alloc::Align::PAGE_4K)
+        .split(4 * 1024 * 1024, carbyne_alloc::Align::PAGE_4K)
         .map_err(|_| 500)?;
 
     let clock: &_ = arena
@@ -1454,6 +1482,10 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
     let (ctx, io_pool) = engine.shard_handles(0, ShardId::ZERO).ok_or(512)?;
     let server_val = HttpServer::new_in(&mut srv_arena, io_pool, srv_cfg, 16).map_err(|_| 513)?;
     let server: &_ = srv_arena.alloc_val(server_val).map_err(|_| 514)?;
+    let telemetry = Registry::new_in(&mut srv_arena, RegistryConfig::new("dst", 1))
+        .and_then(Registry::finish)
+        .map_err(|_| 517)?;
+    server.observe(telemetry.claim(ShardId::ZERO).ok_or(518)?);
 
     // Future-size regression guard: keep `serve_connection` compact (`<= 1 KiB` medium slab).
     {
@@ -1913,7 +1945,99 @@ fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<
     check(server.active_h2_connections() == 0, 541)?;
     check(io_pool.in_use() == 0, 542)?;
 
+    let mut page = ByteBuf::new_in(&mut srv_arena, 256 * 1024).map_err(|_| 543)?;
+    check(
+        telemetry.scrape(TextFormat::Prometheus).fill(&mut page) == Ok(true),
+        544,
+    )?;
+    let page = core::str::from_utf8(page.as_bytes()).map_err(|_| 545)?;
+    check_dst_metrics(page, total_reqs.get(), chaotic_rst)?;
+
     Ok((done_mask.get(), total_reqs.get()))
+}
+
+/// Adds up the samples of `name` that carry every one of `labels`.
+#[cfg(not(miri))]
+fn sum_samples(page: &str, name: &str, labels: &[&str]) -> u64 {
+    page.lines()
+        .filter_map(|line| line.strip_prefix(name)?.strip_prefix('{'))
+        .filter(|line| labels.iter().all(|label| line.contains(label)))
+        .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+        .sum()
+}
+
+/// Every request of [`run_dst_seed`] is reported once, whatever became of its connection.
+#[cfg(not(miri))]
+fn check_dst_metrics(page: &str, handled: u64, chaotic_rst: bool) -> Result<(), i32> {
+    const COUNT: &str = "http_server_request_duration_seconds_count";
+    const BUCKET: &str = "http_server_request_duration_seconds_bucket";
+    const TIMEOUT: &str = "status_code=\"408\"";
+
+    let routed = sum_samples(page, COUNT, &["http_route="]);
+    let not_allowed = sum_samples(page, COUNT, &["status_code=\"405\""]);
+    check(routed + not_allowed == handled, 560)?;
+    check(page.contains("http_server_active_requests{"), 561)?;
+    for line in page.lines() {
+        let is_gauge = line.starts_with("http_server_active_requests{")
+            || line.starts_with("carbyne_http_server_connections{");
+        check(!is_gauge || line.ends_with(" 0"), 562)?;
+    }
+
+    if chaotic_rst {
+        // The resets leave some responses unsent.
+        return check(
+            sum_samples(page, COUNT, &["error_type=\"aborted\""]) > 0,
+            563,
+        );
+    }
+
+    for (i, (method, version, status, route, want)) in (0..).zip([
+        ("GET", "1.0", 200, "/hello", 1),
+        ("GET", "1.1", 200, "/hello", 2),
+        ("GET", "1.1", 200, "/users/:id", 2),
+        ("POST", "1.1", 200, "/echo", 3),
+        ("GET", "2", 200, "/hello", 1),
+        ("GET", "2", 200, "/users/:id", 2),
+        ("GET", "2", 200, "/big", 1),
+        ("POST", "2", 200, "/echo", 1),
+        ("DELETE", "1.1", 405, "", 1),
+        ("POST", "1.1", 413, "", 1),
+        ("_OTHER", "1.1", 408, "", 1),
+    ]) {
+        let mut labels = carbyne_bytes::InlineStr::<256>::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut labels,
+            format_args!(
+                "http_request_method=\"{method}\",url_scheme=\"http\",\
+                 network_protocol_version=\"{version}\",http_response_status_code=\"{status}\",",
+            ),
+        );
+        let labels = labels.as_str();
+        let found = if route.is_empty() {
+            check(sum_samples(page, COUNT, &[labels, "http_route="]) == 0, 564)?;
+            sum_samples(page, COUNT, &[labels])
+        } else {
+            sum_samples(page, COUNT, &[labels, "http_route=\"", route])
+        };
+        check(found == want, 570 + i)?;
+    }
+
+    check(sum_samples(page, COUNT, &[]) == handled + 2, 565)?;
+    check(!page.contains("error_type="), 566)?;
+
+    // The partial head waited out its 500 ms, and nothing else came near that.
+    check(
+        sum_samples(page, BUCKET, &[TIMEOUT, "le=\"0.25\""]) == 0,
+        567,
+    )?;
+    check(
+        sum_samples(page, BUCKET, &[TIMEOUT, "le=\"0.75\""]) == 1,
+        568,
+    )?;
+    check(
+        sum_samples(page, BUCKET, &["le=\"0.25\""]) == handled + 1,
+        569,
+    )
 }
 
 #[cfg(not(miri))]
@@ -3252,7 +3376,11 @@ fn test_m6_audit_sans_io_regressions() -> Result<(), i32> {
     let mut rp = RouteParams::new();
 
     check(
-        rr.lookup_into(Method::Options, "*", &mut rp) == RouteResult::Matched(2)
+        rr.lookup_into(Method::Options, "*", &mut rp)
+            == RouteResult::Matched {
+                handler: 2,
+                pattern: "*",
+            }
             && rr.lookup_into(Method::Get, "*", &mut rp)
                 == RouteResult::MethodNotAllowed {
                     allowed: MethodMask::OPTIONS,
@@ -3985,6 +4113,11 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
         .map_err(|_| 981)?;
 
     let done_bits: &_ = arena.alloc_val(Cell::new(0u8)).map_err(|_| 982)?;
+    let mut reg_cfg = RegistryConfig::new("vhosts", 1);
+    reg_cfg.max_series = 16;
+    let telemetry = Registry::new_in(&mut arena, reg_cfg)
+        .and_then(Registry::finish)
+        .map_err(|_| 983)?;
 
     if let Some((ctx0, pool0)) = sim.shard_handles(0, ShardId::ZERO) {
         let srv_val = HttpServer::new_with_pools_in(
@@ -4000,6 +4133,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
         .map_err(|_| 983)?;
         let srv: &_ = arena.alloc_val(srv_val).map_err(|_| 983)?;
         let srv_clock: &_ = arena.alloc_val(SimClock).map_err(|_| 983)?;
+        srv.observe(telemetry.claim(ShardId::ZERO).ok_or(983)?);
 
         // Connections are served concurrently, so the three handshakes overlap.
         let mut srng = SecureRng::from_seed(Seed::from_u64(0x4211));
@@ -4291,7 +4425,259 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
 
     let _ = sim.run_until(Instant::from_nanos(3_000_000_000), 400_000);
     check(done_bits.get() == 0b111, 990)?;
-    Ok(())
+
+    let mut page = ByteBuf::new_in(&mut arena, 64 * 1024).map_err(|_| 991)?;
+    let _ = telemetry.scrape(TextFormat::Prometheus).fill(&mut page);
+    let page = core::str::from_utf8(page.as_bytes()).map_err(|_| 991)?;
+    let count =
+        |labels: &[&str]| sum_samples(page, "http_server_request_duration_seconds_count", labels);
+    for (version, status, want) in [
+        ("2", 200, 2),
+        ("2", 421, 2),
+        ("1.1", 200, 1),
+        ("1.1", 421, 1),
+    ] {
+        let mut labels = carbyne_bytes::InlineStr::<96>::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut labels,
+            format_args!(
+                "https\",network_protocol_version=\"{version}\",http_response_status_code=\"{status}\"",
+            ),
+        );
+        check(count(&[labels.as_str()]) == want, 992)?;
+    }
+
+    check(count(&[]) == 6, 993)
+}
+
+/// A metrics port and a route of an ordinary server both answer a scrape with the whole page.
+#[cfg(not(miri))]
+fn test_scrape_dst(args: &ProcessArgs) -> Result<(), i32> {
+    const OPENMETRICS: &str = "application/openmetrics-text;version=1.0.0;q=0.5,text/plain;q=0.2";
+    const TEXT: &str = "application/openmetrics-text;q=0.2,text/plain;q=0.5";
+    const PAGE: usize = 64 * 1024;
+    const SOCKETS: usize = 12;
+
+    let mut map = MemoryMap::new(16 * 1024 * 1024, args).map_err(|_| 1370)?;
+    let mut arena = map.arena();
+    let mut own = arena
+        .split(2 * 1024 * 1024, carbyne_alloc::Align::PAGE_4K)
+        .map_err(|_| 1370)?;
+    let mut sim_cfg = SimConfig::new(Seed::from_u64(0x5343_5250), 2, 1);
+    sim_cfg.io_bufs_per_shard = 32;
+    sim_cfg.io_buf_size = 4_096;
+    sim_cfg.node_partition_bytes = 2 * 1024 * 1024;
+    sim_cfg.profile.tcp_split_ppm = 500_000;
+    let mut sim = SimEngine::new_in(&mut arena, sim_cfg).map_err(|_| 1371)?;
+    let (metrics_ln, metrics_addr) = sim.bind_tcp_listener(0, 9464).map_err(|_| 1372)?;
+    let (ctx0, pool0) = sim.shard_handles(0, ShardId::ZERO).ok_or(1373)?;
+    let (ctx1, pool1) = sim.shard_handles(1, ShardId::ZERO).ok_or(1373)?;
+
+    // Enough series for a page of several buffers.
+    let mut cfg = RegistryConfig::new("scraped", 1);
+    cfg.max_series = 256;
+    let mut reg = Registry::new_in(&mut own, cfg).map_err(|_| 1374)?;
+    let depth = reg
+        .gauge(
+            "queue.depth",
+            "{job}",
+            "Jobs",
+            [Label::number("queue", 200)],
+        )
+        .map_err(|_| 1374)?;
+    let telemetry = reg.finish().map_err(|_| 1374)?;
+    let tel = telemetry.claim(ShardId::ZERO).ok_or(1374)?;
+    for queue in 1..=200 {
+        tel.gauge(depth, [queue]).inc();
+    }
+
+    let mut pages: [&[u8]; 2] = [&[]; 2];
+    for (page, format) in pages
+        .iter_mut()
+        .zip([TextFormat::Prometheus, TextFormat::OpenMetrics])
+    {
+        let mut buf = ByteBuf::new_in(&mut own, PAGE).map_err(|_| 1375)?;
+        check(telemetry.scrape(format).fill(&mut buf) == Ok(true), 1375)?;
+        *page = buf.into_slice();
+        check(page.len() > 2 * 4_096, 1375)?;
+    }
+
+    // One server whose responses can hold the page, and one whose responses cannot.
+    let clock: &_ = own
+        .alloc_val(ManualClock::new(
+            carbyne_time::Instant::EPOCH,
+            UnixTimestamp::from_secs(1_764_960_000),
+        ))
+        .map_err(|_| 1376)?;
+    let render: &_ = own
+        .alloc_val(|req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
+            render_metrics(telemetry, req, res);
+        })
+        .map_err(|_| 1376)?;
+    let mut app_addrs = [metrics_addr; 2];
+    for (i, (addr, max_body)) in (0..).zip(app_addrs.iter_mut().zip([PAGE, 1_024])) {
+        let mut cfg = ServerConfig::STANDARD;
+        cfg.max_response_body_bytes = max_body;
+        let sizing = ServerPools::cleartext(0).with_large_bufs(1, 64 * 1024);
+        let srv = HttpServer::new_with_pools_in(&mut own, pool0, cfg, sizing).map_err(|_| 1376)?;
+        let srv: &_ = own.alloc_val(srv).map_err(|_| 1376)?;
+        let (ln, bound) = sim.bind_tcp_listener(0, 8080 + i).map_err(|_| 1372)?;
+        *addr = bound;
+        let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+            srv.serve_listener(ctx0, &ln, clock, None, Some(1), render)
+                .await;
+            let _ = ctx0.close_raw(ln.into_raw(), None).await;
+        });
+    }
+
+    let stop: &_ = own.alloc_val(AtomicBool::new(false)).map_err(|_| 1376)?;
+    let passed: &_ = own.alloc_val(Cell::new(0i32)).map_err(|_| 1376)?;
+    let accept = own
+        .alloc_with(2, |_| Headers::<DEFAULT_MAX_HEADERS>::new())
+        .map_err(|_| 1376)?;
+    for (headers, value) in accept.iter_mut().zip([OPENMETRICS, TEXT]) {
+        let _ = headers.append_known(WellKnownHeader::Accept, value);
+    }
+    let accept: &[_] = accept;
+    let backing = own.alloc_uninit::<u8>(PAGE).map_err(|_| 1376)?;
+    let socks: &[Option<carbyne_io::TcpConn>] = own
+        .alloc_with(SOCKETS, |_| sim.open_tcp_socket(1).ok())
+        .map_err(|_| 1376)?;
+
+    let _ = sim.spawn_on(
+        0,
+        ShardId::ZERO,
+        serve_metrics(ctx0, pool0, metrics_ln, telemetry, Some(stop)),
+    );
+    let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+        // The scrapes of the metrics port find every other buffer of the shard taken.
+        let _ = ctx0.sleep(Duration::from_millis_saturating(1)).await;
+        let mut hoard = [const { None }; 32];
+        let _ = pool0.acquire_batch(&mut hoard);
+        while passed.get() < 9 {
+            let _ = ctx0.sleep(Duration::from_millis_saturating(1)).await;
+        }
+    });
+
+    let [text, openmetrics] = pages;
+    let get = ClientRequest::get("/metrics").host("x");
+    let plain = "text/plain; charset=utf-8";
+    let text_type = "text/plain; version=0.0.4; charset=utf-8";
+    let openmetrics_type = "application/openmetrics-text; version=1.0.0; charset=utf-8";
+    let too_large: &[u8] = b"the metrics page is larger than max_response_body_bytes\n";
+    let own_port = metrics_addr;
+    let long_path: &[u8] = own.alloc_copied(4_091, b'a').map_err(|_| 1376)?;
+    // Request, where to, and the status, header, and body that must come back.
+    let cases: &[_; 9] = own
+        .alloc_val([
+            (get, own_port, 200, text_type, text),
+            (
+                get.headers(&accept[0]),
+                own_port,
+                200,
+                openmetrics_type,
+                openmetrics,
+            ),
+            (get.headers(&accept[1]), own_port, 200, text_type, text),
+            (get.version(Version::Http10), own_port, 200, text_type, text),
+            (
+                ClientRequest::head("/metrics").host("x"),
+                own_port,
+                200,
+                text_type,
+                &[],
+            ),
+            (ClientRequest::get("/").host("x"), own_port, 404, plain, &[]),
+            (
+                ClientRequest::delete("/metrics").host("x"),
+                own_port,
+                405,
+                "GET, HEAD",
+                &[],
+            ),
+            (get, app_addrs[0], 200, text_type, text),
+            (get, app_addrs[1], 500, plain, too_large),
+        ])
+        .map_err(|_| 1376)?;
+
+    let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+        let _ = ctx1.sleep(Duration::from_millis_saturating(5)).await;
+
+        // A connection that stays silent must not hold up the ones behind it for long.
+        let mut socks = socks.iter().flatten();
+        let Some(silent) = socks.next() else { return };
+        let dl = ctx1.deadline_in(Duration::from_secs_saturating(5));
+        if ctx1.connect(silent, metrics_addr, Some(dl)).await.is_err() {
+            return;
+        }
+
+        let mut out = ByteBuf::from_uninit_slice(backing);
+        for (&(ref request, addr, status, header, body), sock) in cases.iter().zip(&mut socks) {
+            // By now the metrics port has answered everything meant for it.
+            if addr != metrics_addr {
+                passed.set(passed.get().max(9));
+                let _ = ctx1.sleep(Duration::from_millis_saturating(5)).await;
+            }
+
+            out.clear();
+            let dl = ctx1.deadline_in(Duration::from_secs_saturating(2));
+            if ctx1.connect(sock, addr, Some(dl)).await.is_err() {
+                return;
+            }
+
+            let started = ctx1.now();
+            let Ok(got) = http1_request(ctx1, sock, pool1, request, &mut out).await else {
+                return;
+            };
+            let name = if status == 405 {
+                "allow"
+            } else {
+                "content-type"
+            };
+            if got.status.as_u16() != status
+                || got.header(name) != Some(header)
+                || out.as_bytes() != body
+                || ctx1.now().saturating_duration_since(started) > Duration::from_secs_saturating(2)
+            {
+                return;
+            }
+
+            passed.set(passed.get() + 1);
+            let _ = ctx1.close_raw(sock.raw_handle(), None).await;
+        }
+
+        let Some(garbled) = socks.next() else { return };
+        let dl = ctx1.deadline_in(Duration::from_secs_saturating(2));
+        if ctx1.connect(garbled, metrics_addr, Some(dl)).await.is_ok()
+            && let Some((400, _)) =
+                raw_exchange(ctx1, garbled, pool1, &[b"BAD\r\n", b"\r\n"], &mut out, dl).await
+        {
+            passed.set(passed.get() + 100);
+        }
+
+        let Some(oversized) = socks.next() else {
+            return;
+        };
+        let dl = ctx1.deadline_in(Duration::from_secs_saturating(2));
+        if ctx1
+            .connect(oversized, metrics_addr, Some(dl))
+            .await
+            .is_ok()
+            && let Some((431, _)) =
+                raw_exchange(ctx1, oversized, pool1, &[b"GET /", long_path], &mut out, dl).await
+        {
+            passed.set(passed.get() + 100);
+        }
+
+        stop.store(true, Ordering::Release);
+        for sock in [silent, garbled, oversized] {
+            let _ = ctx1.close_raw(sock.raw_handle(), None).await;
+        }
+    });
+
+    let _ = sim.run_until(carbyne_time::Instant::from_nanos(20_000_000_000), 2_000_000);
+    check(passed.get() == 211, 1380 + passed.get())?;
+    check(pool0.in_use() == 0, 1377)
 }
 
 /// `ServerPools` capacities are used as given, and `arena_bytes` bounds what the server carves.
@@ -4758,11 +5144,14 @@ fn test_admission_dst(args: &ProcessArgs) -> Result<(), i32> {
 }
 
 /// Opens `conns` connections and keeps them open, to a server whose handler captures 256 bytes.
-/// Returns how many got an answer and how many the listener refused.
+/// Returns how many got an answer and how many the listener refused, and checks the metrics.
 #[cfg(not(miri))]
 fn run_capturing_handler(args: &ProcessArgs, conns: usize) -> Result<(usize, u64), i32> {
     let mut map = MemoryMap::new(32 * 1024 * 1024, args).map_err(|_| 1350)?;
     let mut arena = map.arena();
+    let mut own = arena
+        .split(1024 * 1024, carbyne_alloc::Align::PAGE_4K)
+        .map_err(|_| 1350)?;
     let mut sim_cfg = SimConfig::new(Seed::from_u64(0x4341_5054), 2, 1);
     sim_cfg.io_bufs_per_shard = 128;
     sim_cfg.io_buf_size = 4_096;
@@ -4795,10 +5184,19 @@ fn run_capturing_handler(args: &ProcessArgs, conns: usize) -> Result<(usize, u64
     .map_err(|_| 1355)?;
     let srv: &_ = arena.alloc_val(srv_val).map_err(|_| 1355)?;
 
+    let telemetry = Registry::new_in(&mut own, RegistryConfig::new("capture", 1))
+        .and_then(Registry::finish)
+        .map_err(|_| 1355)?;
+    srv.observe(telemetry.claim(ShardId::ZERO).ok_or(1355)?);
+
     let page = [b'p'; 256];
     let handler: &_ = arena
-        .alloc_val(move |_req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
-            res.set_status(StatusCode::OK);
+        .alloc_val(move |req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
+            res.set_status(if req.path == "/a" {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            });
             let _ = res.write_body(&page);
         })
         .map_err(|_| 1355)?;
@@ -4811,6 +5209,7 @@ fn run_capturing_handler(args: &ProcessArgs, conns: usize) -> Result<(usize, u64
 
     let _ = sim.spawn_on(1, ShardId::ZERO, async move {
         const GET: &[u8] = b"GET /a HTTP/1.1\r\nhost: x\r\n\r\n";
+        const FAIL: &[u8] = b"GET /fail HTTP/1.1\r\nhost: x\r\n\r\n";
         let dl = ctx1.deadline_in(Duration::from_secs_saturating(5));
         let mut out = ByteBuf::from_uninit_slice(backing);
 
@@ -4823,6 +5222,10 @@ fn run_capturing_handler(args: &ProcessArgs, conns: usize) -> Result<(usize, u64
             }
         }
 
+        if let Some(sock) = socks.iter().flatten().next() {
+            let _ = raw_exchange(ctx1, sock, pool1, &[FAIL], &mut out, dl).await;
+        }
+
         for sock in socks.iter().flatten() {
             let _ = ctx1.close_raw(sock.raw_handle(), None).await;
         }
@@ -4830,6 +5233,23 @@ fn run_capturing_handler(args: &ProcessArgs, conns: usize) -> Result<(usize, u64
 
     let _ = sim.run_until(carbyne_time::Instant::from_nanos(6_000_000_000), 2_000_000);
     check(srv.active_connections() == 0, 1356)?;
+
+    let mut text = ByteBuf::new_in(&mut own, 64 * 1024).map_err(|_| 1357)?;
+    let _ = telemetry.scrape(TextFormat::Prometheus).fill(&mut text);
+    let text = core::str::from_utf8(text.as_bytes()).map_err(|_| 1357)?;
+    let requests = "http_server_request_duration_seconds_count";
+    let error = ["status_code=\"503\"", "error_type=\"503\""];
+    check(sum_samples(text, requests, &error) == 1, 1358)?;
+    check(
+        sum_samples(text, requests, &["error_type"]) == 1
+            && sum_samples(text, requests, &["status_code=\"200\""]) == served.get() as u64,
+        1358,
+    )?;
+    check(
+        sum_samples(text, "carbyne_http_server_refused_connections_total", &[])
+            == srv.refused_connections(),
+        1359,
+    )?;
     Ok((served.get(), srv.refused_connections()))
 }
 
@@ -4843,6 +5263,161 @@ fn test_capturing_handler_dst(args: &ProcessArgs) -> Result<(), i32> {
     let (served, refused) = run_capturing_handler(args, 40)?;
     check(served >= 16 && refused >= 16, 1361)?;
     check(served as u64 + refused == 40, 1362)
+}
+
+/// Requests that end without a response: an HTTP/2 stream the client resets, one it leaves
+/// open when it disconnects, and an HTTP/1.1 request whose connection the server drops.
+#[cfg(not(miri))]
+fn test_unfinished_requests_dst(args: &ProcessArgs) -> Result<(), i32> {
+    fn put_headers(
+        enc: &mut HpackEncoder,
+        id: u32,
+        method: &[u8],
+        end: bool,
+        out: &mut ByteBuf<'_>,
+    ) {
+        let mut raw = [const { MaybeUninit::<u8>::uninit() }; 128];
+        let mut block = ByteBuf::from_uninit_slice(&mut raw);
+        let _ = enc.encode_header(b":method", method, false, false, &mut block);
+        let _ = enc.encode_header(b":scheme", b"http", false, false, &mut block);
+        let _ = enc.encode_header(b":authority", b"x", false, false, &mut block);
+        let _ = enc.encode_header(b":path", b"/", false, false, &mut block);
+        #[allow(clippy::cast_possible_truncation)]
+        let _ = FrameHeader {
+            length: block.len() as u32,
+            frame_type: FRAME_HEADERS,
+            flags: FLAG_END_HEADERS | if end { FLAG_END_STREAM } else { 0 },
+            stream_id: id,
+        }
+        .encode(out);
+        let _ = out.put_slice(block.as_bytes());
+    }
+
+    let mut map = MemoryMap::new(16 * 1024 * 1024, args).map_err(|_| 1390)?;
+    let mut arena = map.arena();
+    let mut own = arena
+        .split(2 * 1024 * 1024, carbyne_alloc::Align::PAGE_4K)
+        .map_err(|_| 1390)?;
+    let mut sim_cfg = SimConfig::new(Seed::from_u64(0x4142_5254), 2, 1);
+    sim_cfg.node_partition_bytes = 2 * 1024 * 1024;
+    let mut sim = SimEngine::new_in(&mut arena, sim_cfg).map_err(|_| 1391)?;
+    let (ln, addr) = sim.bind_tcp_listener(0, 8080).map_err(|_| 1392)?;
+    let (ctx0, pool0) = sim.shard_handles(0, ShardId::ZERO).ok_or(1393)?;
+    let (ctx1, pool1) = sim.shard_handles(1, ShardId::ZERO).ok_or(1393)?;
+
+    let telemetry = Registry::new_in(&mut own, RegistryConfig::new("unfinished", 1))
+        .and_then(Registry::finish)
+        .map_err(|_| 1394)?;
+    let srv = HttpServer::new_in(&mut own, pool0, ServerConfig::STANDARD, 1).map_err(|_| 1394)?;
+    let srv: &_ = own.alloc_val(srv).map_err(|_| 1394)?;
+    srv.observe(telemetry.claim(ShardId::ZERO).ok_or(1394)?);
+    let clock: &_ = own
+        .alloc_val(ManualClock::new(
+            carbyne_time::Instant::EPOCH,
+            UnixTimestamp::from_secs(1_764_960_000),
+        ))
+        .map_err(|_| 1394)?;
+    let pages: [&Cell<Option<&[u8]>>; 2] = [
+        own.alloc_val(Cell::new(None)).map_err(|_| 1394)?,
+        own.alloc_val(Cell::new(None)).map_err(|_| 1394)?,
+    ];
+    let bufs = [
+        ByteBuf::new_in(&mut own, 64 * 1024).map_err(|_| 1394)?,
+        ByteBuf::new_in(&mut own, 64 * 1024).map_err(|_| 1394)?,
+    ];
+
+    let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+        let mut handler = |_: &Request<'_>, res: &mut ResponseBuilder<'_>| {
+            res.set_route("/");
+        };
+        let Ok(first) = ctx0.accept(&ln, None).await else {
+            return;
+        };
+        let _ = srv.serve_connection(ctx0, first, clock, &mut handler).await;
+
+        // The second connection is dropped in the middle of a request.
+        let Ok(second) = ctx0.accept(&ln, None).await else {
+            return;
+        };
+        let handle = second.raw_handle();
+        let [mut during, mut after] = bufs;
+        let _ = carbyne_runtime::race(
+            srv.serve_connection(ctx0, second, clock, &mut handler),
+            async {
+                let _ = ctx0.sleep(Duration::from_millis_saturating(50)).await;
+                let _ = telemetry.scrape(TextFormat::Prometheus).fill(&mut during);
+            },
+        )
+        .await;
+        let _ = telemetry.scrape(TextFormat::Prometheus).fill(&mut after);
+        pages[0].set(Some(during.into_slice()));
+        pages[1].set(Some(after.into_slice()));
+        let _ = ctx0.close_raw(handle, None).await;
+        let _ = ctx0.close_raw(ln.into_raw(), None).await;
+    });
+
+    let first = sim.open_tcp_socket(1).map_err(|_| 1395)?;
+    let second = sim.open_tcp_socket(1).map_err(|_| 1395)?;
+    let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+        let Some(mut tx) = pool1.acquire_one() else {
+            return;
+        };
+        tx.write_with(|out| {
+            let mut enc = HpackEncoder::new(4096);
+            let _ = out.put_slice(CLIENT_PREFACE);
+            let _ = FrameHeader {
+                length: 0,
+                frame_type: FRAME_SETTINGS,
+                flags: 0,
+                stream_id: 0,
+            }
+            .encode(out);
+            put_headers(&mut enc, 1, b"POST", false, out);
+            let _ = FrameHeader {
+                length: 4,
+                frame_type: FRAME_RST_STREAM,
+                flags: 0,
+                stream_id: 1,
+            }
+            .encode(out);
+            let _ = out.put_slice(&8u32.to_be_bytes());
+            put_headers(&mut enc, 3, b"GET", true, out);
+            put_headers(&mut enc, 5, b"PUT", false, out);
+        });
+        if ctx1.connect(&first, addr, None).await.is_ok() {
+            let _ = ctx1.send_all(&first, tx, None).await;
+            let _ = ctx1.sleep(Duration::from_millis_saturating(50)).await;
+        }
+
+        let _ = ctx1.close_raw(first.into_raw(), None).await;
+        let dl = ctx1.deadline_in(Duration::from_secs_saturating(1));
+        if ctx1.connect(&second, addr, None).await.is_ok() {
+            let head = b"POST / HTTP/1.1\r\nhost: x\r\ncontent-length: 5\r\n\r\nab";
+            let _ = raw_send(ctx1, &second, pool1, &[head], dl).await;
+            let _ = ctx1.sleep(Duration::from_millis_saturating(100)).await;
+        }
+
+        let _ = ctx1.close_raw(second.into_raw(), None).await;
+    });
+
+    let _ = sim.run_until(carbyne_time::Instant::from_nanos(5_000_000_000), 400_000);
+    let read = |i: usize| core::str::from_utf8(pages[i].get()?).ok();
+    let (during, after) = (read(0).ok_or(1396)?, read(1).ok_or(1396)?);
+    let count =
+        |labels: &[&str]| sum_samples(after, "http_server_request_duration_seconds_count", labels);
+    let aborted = "network_protocol_version=\"2\",error_type=\"aborted\"";
+    check(count(&["\"POST\"", aborted]) == 1, 1397)?;
+    check(count(&["\"PUT\"", aborted]) == 1, 1397)?;
+    check(
+        count(&["\"GET\"", "status_code=\"200\",http_route=\"/\",otel"]) == 1,
+        1397,
+    )?;
+    check(count(&[]) == 3, 1397)?;
+
+    let active = |page| sum_samples(page, "http_server_active_requests", &["\"POST\""]);
+    let open = |page| sum_samples(page, "carbyne_http_server_connections", &[]);
+    check((active(during), open(during)) == (1, 1), 1398)?;
+    check((active(after), open(after)) == (0, 0), 1399)
 }
 
 /// Idle connections give their buffers back under pressure and keep them otherwise.
@@ -4896,6 +5471,10 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_admission_dst(args)?;
     #[cfg(not(miri))]
     test_capturing_handler_dst(args)?;
+    #[cfg(not(miri))]
+    test_scrape_dst(args)?;
+    #[cfg(not(miri))]
+    test_unfinished_requests_dst(args)?;
     #[cfg(not(miri))]
     test_tls_sni_vhosts_and_421_misdirected_dst()?;
     let _ = args;

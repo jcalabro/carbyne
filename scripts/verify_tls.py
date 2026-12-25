@@ -1972,6 +1972,8 @@ def _gate5_live_https_server(tools: Tools, work: Path) -> None:
             "--tls",
             "--port",
             "0",
+            "--metrics-port",
+            "0",
             "--shards",
             "1",
             "--ca-out",

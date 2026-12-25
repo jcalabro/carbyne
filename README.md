@@ -85,7 +85,7 @@ Every crate in the workspace has API docs on docs.rs:
 | [carbyne-text](https://docs.rs/carbyne-text) | String search, UTF-8 validation, float codecs, and `SourceSpan` |
 | [carbyne-encoding](https://docs.rs/carbyne-encoding) | Base/varint, JSON, TOML, YAML 1.2, CBOR, and CSV codecs |
 | [carbyne-compress](https://docs.rs/carbyne-compress) | LZ4, Deflate/Gzip, Zstd, and USTAR/PAX tar |
-| [carbyne-ops](https://docs.rs/carbyne-ops) | Histograms, OpenMetrics, rate limiters, backoff, and circuit breakers |
+| [carbyne-ops](https://docs.rs/carbyne-ops) | Per-shard metrics, Prometheus and OpenMetrics text, histograms, rate limiters, backoff, and circuit breakers |
 | [carbyne-debug](https://docs.rs/carbyne-debug) | Hexdump, diffs, and ELF64/DWARF viewer |
 | [carbyne-cli](https://docs.rs/carbyne-cli) | Arg parser, SemVer, ANSI styling, tables/sparklines, and config |
 | [carbyne-io](https://docs.rs/carbyne-io) | Batch completion I/O and `Lease`-owned DMA buffers |

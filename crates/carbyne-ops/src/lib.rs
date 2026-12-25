@@ -16,22 +16,34 @@
 //! Deterministic observability and reliability primitives (`#![forbid(unsafe_code)]`).
 //!
 //! Zero ambient clocks, zero ambient entropy, zero heap allocations:
+//! - [`metrics`]: [`Registry`] of per-shard counters, gauges, and histograms.
+//! - [`semconv`]: the metrics carbyne's own clients and servers report.
+//! - [`exposition`]: Prometheus text and `OpenMetrics` output of a registry.
 //! - [`hist`]: Sub-bucketed, mergeable [`HdrHist`] (`O(1)` integer recording, exact quantiles).
-//! - [`metrics`]: [`Counter`], [`Gauge`], [`Ewma`], and OpenMetrics/Prometheus text formatter.
+//! - [`ewma`]: [`Ewma`] moving average.
 //! - [`ratelimit`]: Deterministic [`Gcra`] and [`TokenBucket`] rate limiters (explicit `Instant`).
 //! - [`backoff`]: Deterministic jittered exponential [`Backoff`] (explicit generator).
 //! - [`circuit`]: Deterministic 3-state [`CircuitBreaker`] (explicit `Instant`).
 
 pub mod backoff;
 pub mod circuit;
+pub mod ewma;
+pub mod exposition;
 pub mod hist;
 pub mod metrics;
 pub mod ratelimit;
+pub mod semconv;
+mod table;
 
 pub use backoff::{Backoff, BackoffConfig, JitterMode};
 pub use circuit::{CircuitBreaker, CircuitConfig, CircuitState, CircuitStats};
+pub use ewma::Ewma;
+pub use exposition::{Scrape, TextFormat};
 pub use hist::{HdrHist, HistError, RecordedIter};
-pub use metrics::{Counter, Ewma, Gauge, MetricType, MetricsError, OpenMetricsWriter};
+pub use metrics::{
+    Counter, CounterId, Gauge, GaugeId, Histogram, HistogramId, LATENCY_BOUNDS, Label, Registry,
+    RegistryConfig, RegistryError, Sample, ShardTelemetry, Telemetry,
+};
 pub use ratelimit::{Gcra, LimitRejection, RateLimitError, TokenBucket};
 
 /// Ergonomic extension trait for carving observability structures from [`carbyne_alloc::Arena`].

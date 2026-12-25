@@ -12,7 +12,6 @@ use carbyne_collections::InlineVec;
 use carbyne_dns::{DnsIo, DnsResolver, DnsSocketFactory, MAX_CACHED_IPS};
 use carbyne_io::{IoPool, ShutdownHow, TcpConn};
 use carbyne_net::{IpAddr, SocketAddr};
-use carbyne_ops::Counter;
 use carbyne_rand::SecureRng;
 use carbyne_runtime::ShardCtx;
 use carbyne_sys::{ErrorKind, OsError};
@@ -285,12 +284,12 @@ impl<'a> Origin<'a> {
 
 #[derive(Default)]
 struct ConnPoolCounters {
-    hits: Counter,
-    misses: Counter,
-    evictions: Counter,
-    stale_drops: Counter,
-    tls_handshakes: Counter,
-    tls_resumptions: Counter,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    stale_drops: u64,
+    tls_handshakes: u64,
+    tls_resumptions: u64,
 }
 
 /// Shard-local bounded HTTP/1.1, HTTPS, and HTTP/2 connection pool backed by an [`Arena`].
@@ -361,12 +360,12 @@ impl<'a> ConnPool<'a> {
         let idle_conns = self.slots.borrow().iter().filter(|s| s.is_some()).count();
         let c = self.counters.borrow();
         ConnPoolStats {
-            hits: c.hits.get(),
-            misses: c.misses.get(),
-            evictions: c.evictions.get(),
-            stale_drops: c.stale_drops.get(),
-            tls_handshakes: c.tls_handshakes.get(),
-            tls_resumptions: c.tls_resumptions.get(),
+            hits: c.hits,
+            misses: c.misses,
+            evictions: c.evictions,
+            stale_drops: c.stale_drops,
+            tls_handshakes: c.tls_handshakes,
+            tls_resumptions: c.tls_resumptions,
             idle_conns,
         }
     }
@@ -380,7 +379,7 @@ impl<'a> ConnPool<'a> {
     ) {
         let ttl_ns = self.cfg.idle_ttl.as_nanos();
         while let Some(slot) = self.take_one_expired(now, ttl_ns) {
-            self.counters.borrow_mut().evictions.inc();
+            self.counters.borrow_mut().evictions += 1;
             let (tcp, tls) = slot.into_close_parts();
             close_conn_parts(ctx, io_pool, tcp, tls).await;
         }
@@ -421,11 +420,11 @@ impl<'a> ConnPool<'a> {
             let (mut slot, is_fresh) = if try_reuse
                 && let Some(s) = self.take_matching(origin.tls, origin.host, origin.port)
             {
-                self.counters.borrow_mut().hits.inc();
+                self.counters.borrow_mut().hits += 1;
                 (s, false)
             } else {
                 if try_reuse {
-                    self.counters.borrow_mut().misses.inc();
+                    self.counters.borrow_mut().misses += 1;
                 }
 
                 let s = self.resolve_and_dial(io, rng, origin).await?;
@@ -486,7 +485,7 @@ impl<'a> ConnPool<'a> {
                         && is_idempotent(req.method)
                         && resp_body_out.len() == saved_body_len
                     {
-                        self.counters.borrow_mut().stale_drops.inc();
+                        self.counters.borrow_mut().stale_drops += 1;
                         try_reuse = false;
                         continue;
                     }
@@ -531,11 +530,11 @@ impl<'a> ConnPool<'a> {
                 if next_idx == 0
                     && let Some(s) = self.take_matching(origin.tls, origin.host, origin.port)
                 {
-                    self.counters.borrow_mut().hits.inc();
+                    self.counters.borrow_mut().hits += 1;
                     slot_opt = Some(s);
                     is_fresh = false;
                 } else {
-                    self.counters.borrow_mut().misses.inc();
+                    self.counters.borrow_mut().misses += 1;
                     match self.resolve_and_dial(io, rng, origin).await {
                         Ok(s) => {
                             slot_opt = Some(s);
@@ -758,7 +757,7 @@ impl<'a> ConnPool<'a> {
                 return Err(ClientError::PoolExhausted);
             };
 
-            self.counters.borrow_mut().tls_handshakes.inc();
+            self.counters.borrow_mut().tls_handshakes += 1;
             let now_unix = io.clock.unix_now();
             let dial_cfg = build_pool_dial_tls_cfg(base_cfg, tls_session_cache, origin.port);
             let mut tls_stream = TlsStream::connect_pooled(
@@ -775,7 +774,7 @@ impl<'a> ConnPool<'a> {
             )
             .await?;
             if is_tls_resumed(&tls_stream) {
-                self.counters.borrow_mut().tls_resumptions.inc();
+                self.counters.borrow_mut().tls_resumptions += 1;
             }
 
             let alpn_h2 = is_tls_alpn_h2(&tls_stream);
@@ -864,7 +863,7 @@ impl<'a> ConnPool<'a> {
 
         if let Some(victim_opt) = slots.get_mut(oldest_idx) {
             if let Some(victim) = victim_opt.replace(slot) {
-                self.counters.borrow_mut().evictions.inc();
+                self.counters.borrow_mut().evictions += 1;
                 return Some(victim);
             }
 

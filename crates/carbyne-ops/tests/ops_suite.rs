@@ -3,15 +3,19 @@
 #![deny(unsafe_code)]
 #![allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
 
+use core::mem::MaybeUninit;
+
 use carbyne_alloc::{Align, Arena, MemoryMap};
-use carbyne_bytes::ByteBuf;
+use carbyne_bytes::{ByteBuf, InlineStr};
+use carbyne_ops::semconv::HTTP_SERVER_REQUEST_DURATION;
 use carbyne_ops::{
-    Backoff, BackoffConfig, CircuitBreaker, CircuitConfig, CircuitState, Counter, Ewma, Gauge,
-    Gcra, HdrHist, HistError, JitterMode, LimitRejection, MetricType, MetricsError,
-    OpenMetricsWriter, RateLimitError, TokenBucket,
+    Backoff, BackoffConfig, CircuitBreaker, CircuitConfig, CircuitState, Ewma, Gcra, HdrHist,
+    HistError, JitterMode, Label, LimitRejection, RateLimitError, Registry, RegistryConfig,
+    RegistryError, ShardTelemetry, Telemetry, TextFormat, TokenBucket,
 };
+use carbyne_prop::PropRunner;
 use carbyne_rand::{Rng, Seed};
-use carbyne_sys::ProcessArgs;
+use carbyne_sys::{ProcessArgs, ShardId};
 use carbyne_time::{Duration, Instant};
 
 carbyne_sys::entry!(main);
@@ -103,102 +107,518 @@ fn test_hdr_hist(arena: &mut Arena<'_>) -> i32 {
     0
 }
 
-fn test_metrics(arena: &mut Arena<'_>) -> i32 {
-    let mut c = Counter::new(0);
-    c.inc();
-    c.add(41);
-    if c.get() != 42 {
+fn test_ewma() -> i32 {
+    let mut ewma = Ewma::new(0.5);
+    if ewma.is_initialized() || ewma.get() != 0.0 {
         return 1;
     }
 
-    let mut g = Gauge::new(10);
-    g.dec();
-    g.sub(15);
-    if g.get() != -6 {
-        return 2;
-    }
-
-    let mut ewma = Ewma::new(0.5);
     let _ = ewma.update(100.0);
-    let v2 = ewma.update(200.0);
-    if (v2 - 150.0).abs() > 1e-9 {
-        return 3;
+    let _ = ewma.update(200.0);
+    if !ewma.is_initialized() || (ewma.get() - 150.0).abs() > 1e-9 {
+        return 2;
     }
 
     let mut t_ewma = Ewma::new(0.5);
     let t0 = Instant::from_nanos(1_000_000);
     let _ = t_ewma.update_at(100.0, t0, ms(10));
-    let tv = t_ewma.update_at(200.0, t0.saturating_add(ms(10)), ms(10));
-    if (tv - 150.0).abs() > 1e-9 {
+    let tv = t_ewma.update_at(200.0, t0.saturating_add(ms(30)), ms(10));
+    if !t_ewma.is_initialized() || (tv - 175.0).abs() > 1e-9 {
+        return 3;
+    }
+
+    t_ewma.reset();
+    if t_ewma.is_initialized() || t_ewma.get() != 0.0 {
         return 4;
     }
 
-    let Ok(mut hist) = HdrHist::new_in(arena, 10_000, 2) else {
-        return 5;
-    };
-
-    let _ = hist.record(50);
-    let _ = hist.record(500);
-    let _ = hist.record(5000);
-
-    let Ok(buf_mem) = arena.alloc_uninit::<u8>(4096) else {
-        return 6;
-    };
-
-    let mut buf = ByteBuf::from_uninit_slice(buf_mem);
-    {
-        let mut w = OpenMetricsWriter::new(&mut buf);
-        if w.write_header("1bad_name", MetricType::Counter, "nope")
-            != Err(MetricsError::InvalidMetricName)
-        {
-            return 7;
-        }
-
-        if w.write_counter("http_requests_total", &[("1bad", "v")], c)
-            != Err(MetricsError::InvalidLabelName)
-        {
-            return 8;
-        }
-
-        if w.write_header(
-            "http_requests_total",
-            MetricType::Counter,
-            "Total \"HTTP\" requests",
-        )
-        .is_err()
-            || w.write_counter(
-                "http_requests_total",
-                &[("method", "GET"), ("path", "/a\"b\\c")],
-                c,
-            )
-            .is_err()
-            || w.write_gauge("active_conns", &[], g).is_err()
-            || w.write_hdr_histogram(
-                "req_latency_us",
-                "Latency in microseconds",
-                &[("shard", "0")],
-                &hist,
-                &[100, 1000],
-            )
-            .is_err()
-            || w.finish().is_err()
-        {
-            return 9;
-        }
-    }
-
-    let text = core::str::from_utf8(buf.as_bytes()).unwrap_or("");
-    if !text.contains("http_requests_total{method=\"GET\",path=\"/a\\\"b\\\\c\"} 42\n")
-        || !text.contains("req_latency_us_bucket{shard=\"0\",le=\"100\"} 1\n")
-        || !text.contains("req_latency_us_bucket{shard=\"0\",le=\"1000\"} 2\n")
-        || !text.contains("req_latency_us_bucket{shard=\"0\",le=\"+Inf\"} 3\n")
-        || !text.contains("req_latency_us_sum{shard=\"0\"} 5550\n")
-        || !text.ends_with("# EOF\n")
-    {
-        return 10;
-    }
-
     0
+}
+
+/// Writes a whole scrape through buffers of `chunk` bytes. `None` if a line does not fit one.
+fn scrape_in_chunks<'o>(
+    tel: &Telemetry<'_>,
+    format: TextFormat,
+    chunk: &mut [MaybeUninit<u8>],
+    out: &'o mut ByteBuf<'_>,
+) -> Option<&'o str> {
+    let mut scrape = tel.scrape(format);
+    out.clear();
+    loop {
+        let mut piece = ByteBuf::from_uninit_slice(chunk);
+        let done = scrape.fill(&mut piece).ok()?;
+        let _ = out.put_slice(piece.as_bytes()).ok()?;
+        if done {
+            return core::str::from_utf8(out.as_bytes()).ok();
+        }
+    }
+}
+
+const PROMETHEUS_PAGE: &str = concat!(
+    "# HELP target_info Target metadata\n",
+    "# TYPE target_info gauge\n",
+    "target_info{service_name=\"shop\",telemetry_sdk_language=\"rust\",",
+    "telemetry_sdk_name=\"carbyne\",telemetry_sdk_version=\"",
+    env!("CARGO_PKG_VERSION"),
+    "\",service_version=\"1.2.3\"} 1\n",
+    "# HELP http_server_request_duration_seconds Duration of HTTP server requests.\n",
+    "# TYPE http_server_request_duration_seconds histogram\n",
+    "http_server_request_duration_seconds_bucket{HTTP,le=\"0.00005\"} 2\n",
+    "http_server_request_duration_seconds_bucket{HTTP,le=\"1.0\"} 4\n",
+    "http_server_request_duration_seconds_bucket{HTTP,le=\"7.5\"} 5\n",
+    "http_server_request_duration_seconds_bucket{HTTP,le=\"+Inf\"} 5\n",
+    "http_server_request_duration_seconds_sum{HTTP} 3.500050001\n",
+    "http_server_request_duration_seconds_count{HTTP} 5\n",
+    "# HELP orders_placed_total Orders \\\\ \"accepted\"\\nby region\n",
+    "# TYPE orders_placed_total counter\n",
+    "orders_placed_total{region=\"eu\",otel_scope_name=\"shop\"} 5\n",
+    "# HELP queue_depth Jobs waiting\n",
+    "# TYPE queue_depth gauge\n",
+    "queue_depth{otel_scope_name=\"shop\"} -3\n",
+    "# HELP jobs_total Jobs\n",
+    "# TYPE jobs_total counter\n",
+    "jobs_total{otel_scope_name=\"shop\"} 9\n",
+    "# HELP sent_bytes_total Sent\n",
+    "# TYPE sent_bytes_total counter\n",
+    "sent_bytes_total{otel_scope_name=\"shop\"} 1\n",
+    "# HELP disk_speed_bytes_per_second Speed\n",
+    "# TYPE disk_speed_bytes_per_second gauge\n",
+    "disk_speed_bytes_per_second{otel_scope_name=\"shop\"} 7\n",
+    "# HELP upload_size_bytes Body size\n",
+    "# TYPE upload_size_bytes histogram\n",
+    "upload_size_bytes_bucket{otel_scope_name=\"shop\",le=\"10.0\"} 1\n",
+    "upload_size_bytes_bucket{otel_scope_name=\"shop\",le=\"+Inf\"} 2\n",
+    "upload_size_bytes_sum{otel_scope_name=\"shop\"} 21\n",
+    "upload_size_bytes_count{otel_scope_name=\"shop\"} 2\n",
+);
+
+const HTTP_LABELS: &str = concat!(
+    "http_request_method=\"GET\",url_scheme=\"https\",network_protocol_version=\"2\",",
+    "http_response_status_code=\"503\",http_route=\"/a\\\"b/:id\",error_type=\"503\",",
+    "otel_scope_name=\"carbyne\",otel_scope_version=\"",
+    env!("CARGO_PKG_VERSION"),
+    "\""
+);
+
+/// Lines in which `OpenMetrics` differs from the Prometheus page, as `(prometheus, openmetrics)`.
+const OPENMETRICS_LINES: [(&str, &str); 11] = [
+    (
+        "# HELP target_info Target metadata",
+        "# HELP target Target metadata",
+    ),
+    ("# TYPE target_info gauge", "# TYPE target info"),
+    (
+        "# TYPE http_server_request_duration_seconds histogram",
+        "# TYPE http_server_request_duration_seconds histogram\n\
+         # UNIT http_server_request_duration_seconds seconds",
+    ),
+    (
+        "# HELP orders_placed_total Orders \\\\ \"accepted\"\\nby region",
+        "# HELP orders_placed Orders \\\\ \\\"accepted\\\"\\nby region",
+    ),
+    (
+        "# TYPE orders_placed_total counter",
+        "# TYPE orders_placed counter",
+    ),
+    ("# HELP jobs_total Jobs", "# HELP jobs Jobs"),
+    ("# TYPE jobs_total counter", "# TYPE jobs counter"),
+    ("# HELP sent_bytes_total Sent", "# HELP sent_bytes Sent"),
+    (
+        "# TYPE sent_bytes_total counter",
+        "# TYPE sent_bytes counter\n# UNIT sent_bytes bytes",
+    ),
+    (
+        "# TYPE disk_speed_bytes_per_second gauge",
+        "# TYPE disk_speed_bytes_per_second gauge\n\
+         # UNIT disk_speed_bytes_per_second bytes_per_second",
+    ),
+    (
+        "# TYPE upload_size_bytes histogram",
+        "# TYPE upload_size_bytes histogram\n# UNIT upload_size_bytes bytes",
+    ),
+];
+
+fn page_matches(page: &str, format: TextFormat) -> bool {
+    let mut got = page.split_inclusive('\n');
+    for want in PROMETHEUS_PAGE.lines() {
+        let want = match format {
+            TextFormat::Prometheus => want,
+            TextFormat::OpenMetrics => OPENMETRICS_LINES
+                .iter()
+                .find(|(from, _)| *from == want)
+                .map_or(want, |(_, to)| *to),
+        };
+        for line in want.split('\n') {
+            let Some(got) = got.next().and_then(|l| l.strip_suffix('\n')) else {
+                return false;
+            };
+
+            let same = match line.split_once("HTTP") {
+                Some((head, tail)) if line.contains("{HTTP") => got
+                    .strip_prefix(head)
+                    .and_then(|rest| rest.strip_prefix(HTTP_LABELS))
+                    .is_some_and(|rest| rest == tail),
+                _ => got == line,
+            };
+            if !same {
+                let _ = carbyne_sys::write_stderr_all(b"got:  ");
+                let _ = carbyne_sys::write_stderr_all(got.as_bytes());
+                let _ = carbyne_sys::write_stderr_all(b"\nwant: ");
+                let _ = carbyne_sys::write_stderr_all(line.as_bytes());
+                let _ = carbyne_sys::write_stderr_all(b"\n");
+                return false;
+            }
+        }
+    }
+
+    match format {
+        TextFormat::Prometheus => got.next().is_none(),
+        TextFormat::OpenMetrics => got.next() == Some("# EOF\n") && got.next().is_none(),
+    }
+}
+
+/// Two shards record into every kind of metric; both formats match a page written by hand.
+fn test_metrics_exposition(arena: &mut Arena<'_>) -> Result<(), i32> {
+    const REGION: Label = Label::one_of("region", &["us", "eu"]);
+
+    let mut cfg = RegistryConfig::new("shop", 2);
+    cfg.resource = &[("service.version", "1.2.3")];
+    cfg.max_series = 4;
+    let mut reg = Registry::new_in(arena, cfg).map_err(|_| 1)?;
+    let bounds = [Duration::from_nanos(50_000), ms(1_000), ms(7_500)];
+    reg.set_bounds(HTTP_SERVER_REQUEST_DURATION, &bounds)
+        .map_err(|_| 2)?;
+    let help = "Orders \\ \"accepted\"\nby region";
+    let orders = reg
+        .counter("orders.placed", "{order}", help, [REGION])
+        .map_err(|_| 3)?;
+    let depth = reg
+        .gauge("queue-.depth", "{job}", "Jobs waiting", [])
+        .map_err(|_| 4)?;
+    // Label values that stand for nothing leave their labels out.
+    let blank = [
+        Label::number("n", 9),
+        Label::one_of("o", &["", "x"]),
+        Label::text("t"),
+    ];
+    let jobs = reg
+        .counter("jobs.total", "", "Jobs", blank)
+        .map_err(|_| 4)?;
+    let sent = reg.counter("sent.total", "By", "Sent", []).map_err(|_| 4)?;
+    let speed = reg
+        .gauge("disk.speed", "By/s", "Speed", [])
+        .map_err(|_| 5)?;
+    let size = reg
+        .histogram("upload.size.bytes", "By", "Body size", &[10u64], [])
+        .map_err(|_| 6)?;
+    // Declared but never used, so it stays off the page.
+    let _ = reg.counter("unused", "", "Unused", []).map_err(|_| 7)?;
+    let tel = reg.finish().map_err(|_| 8)?;
+
+    let a = tel.claim(ShardId::new(0)).ok_or(9)?;
+    let b = tel.claim(ShardId::new(1)).ok_or(10)?;
+    if tel.claim(ShardId::new(1)).is_some() || tel.claim(ShardId::new(2)).is_some() {
+        return Err(11);
+    }
+
+    a.counter(orders, [1]).add(2);
+    b.counter(orders, [1]).add(3);
+    a.gauge(depth, []).add(-5);
+    b.gauge(depth, []).set(1);
+    b.gauge(depth, []).set(2);
+    a.gauge(depth, []).dec();
+    b.gauge(depth, []).inc();
+    b.counter(jobs, [0, 0, b.text("")]).add(9);
+    a.counter(sent, []).inc();
+    b.gauge(speed, []).set(7);
+    // A bound is part of its bucket; one more is not.
+    a.histogram(size, []).record(10);
+    b.histogram(size, []).record(11);
+
+    let key = |t: ShardTelemetry<'_>| [1, 1, 2, 503, t.text("/a\"b/:id"), 503];
+    if key(a) != key(b) {
+        return Err(12);
+    }
+
+    let (http_a, http_b) = (
+        a.histogram(HTTP_SERVER_REQUEST_DURATION, key(a)),
+        b.histogram(HTTP_SERVER_REQUEST_DURATION, key(b)),
+    );
+    http_a.record(Duration::from_nanos(50_000));
+    http_a.record(ms(1_000));
+    http_b.record(ms(1_500));
+    http_b.record(ms(1_000));
+    http_b.record(Duration::from_nanos(1));
+
+    if tel.total(orders, [1]) != 5 || tel.total(sent, []) != 1 {
+        return Err(19);
+    }
+
+    if TextFormat::Prometheus.content_type() != "text/plain; version=0.0.4; charset=utf-8"
+        || TextFormat::OpenMetrics.content_type()
+            != "application/openmetrics-text; version=1.0.0; charset=utf-8"
+    {
+        return Err(18);
+    }
+
+    let out = arena.alloc_uninit::<u8>(16 * 1024).map_err(|_| 13)?;
+    let mut out = ByteBuf::from_uninit_slice(out);
+    let chunk = arena.alloc_uninit::<u8>(8 * 1024).map_err(|_| 14)?;
+    for (format, code) in [(TextFormat::Prometheus, 20), (TextFormat::OpenMetrics, 30)] {
+        let whole = tel
+            .scrape(format)
+            .fill(&mut ByteBuf::from_uninit_slice(chunk));
+        if whole != Ok(true) {
+            return Err(code + 9);
+        }
+
+        // The longest line is just over 300 bytes, so small buffers split the page everywhere.
+        for (i, len) in (0..).zip([8 * 1024, 401, 512, 777]) {
+            let piece = chunk.get_mut(..len).ok_or(15)?;
+            let page = scrape_in_chunks(tel, format, piece, &mut out).ok_or(16)?;
+            if !page_matches(page, format) {
+                return Err(code + i);
+            }
+        }
+
+        let tiny = chunk.get_mut(..16).ok_or(15)?;
+        if scrape_in_chunks(tel, format, tiny, &mut out).is_some() {
+            return Err(17);
+        }
+    }
+
+    Ok(())
+}
+
+fn test_registry_errors(arena: &mut Arena<'_>) -> Result<(), i32> {
+    const SIDES: Label = Label::one_of("side", &["left", "right"]);
+
+    let config = RegistryConfig::new("shop", 1);
+    for (shards, key, want) in [
+        (0, "a", RegistryError::NoShards),
+        (1, "service.name", RegistryError::InvalidLabel),
+        (1, "service_name", RegistryError::InvalidLabel),
+        (1, "", RegistryError::InvalidLabel),
+    ] {
+        let mut scope = arena.checkpoint();
+        let resource = [(key, "x")];
+        let cfg = RegistryConfig {
+            shards,
+            resource: &resource,
+            ..config
+        };
+        if Registry::new_in(&mut scope, cfg).err() != Some(want) {
+            return Err(1);
+        }
+    }
+
+    let cfg = RegistryConfig {
+        max_metrics: 3,
+        max_series: 8,
+        ..config
+    };
+    let mut reg = Registry::new_in(arena, cfg).map_err(|_| 2)?;
+    let _ = reg
+        .histogram("job.time", "s", "", &[ms(1)], [])
+        .map_err(|_| 3)?;
+    for name in ["", "9lives", "caf\u{e9}", "a b", "_a"] {
+        if reg.counter(name, "", "", []).err() != Some(RegistryError::InvalidName) {
+            return Err(4);
+        }
+    }
+
+    // Each of these would write a line, or a TYPE, that another metric already writes.
+    let taken = Some(RegistryError::DuplicateName);
+    if reg.gauge("job.time.seconds", "", "", []).err() != taken
+        || reg.gauge("job_time", "s", "", []).err() != taken
+        || reg.gauge("job.time.seconds.count", "", "", []).err() != taken
+        || reg.gauge("target.info", "", "", []).err() != taken
+        || reg.counter("http.server.active_requests", "", "", []).err() != taken
+    {
+        return Err(5);
+    }
+
+    let bad = Some(RegistryError::InvalidLabel);
+    for key in ["le", "", "1st", "otel.scope.name", "otel.metric.overflow"] {
+        if reg.counter("x", "", "", [Label::text(key)]).err() != bad {
+            return Err(6);
+        }
+    }
+
+    if reg.counter("x", "", "", [SIDES, Label::text("side")]).err() != bad
+        || reg.counter("x", "", "", [Label::one_of("none", &[])]).err() != bad
+    {
+        return Err(7);
+    }
+
+    if reg.histogram("x", "ms", "", &[ms(1)], []).err() != Some(RegistryError::InvalidUnit)
+        || reg.histogram("x", "s", "", &[ms(2), ms(2)], []).err()
+            != Some(RegistryError::InvalidBounds)
+        || reg.histogram("x", "By", "", &[3u64, 2], []).err() != Some(RegistryError::InvalidBounds)
+    {
+        return Err(8);
+    }
+
+    // Fifty-six bits of labels fit; one more does not.
+    let wide = Label::number("wide", (1 << 55) - 1);
+    let bit = Label::number("bit", 1);
+    if reg.counter("x", "", "", [wide, bit, SIDES]).err() != Some(RegistryError::LabelsTooWide) {
+        return Err(9);
+    }
+
+    let _ = reg.counter("x", "", "", [wide, bit]).map_err(|_| 10)?;
+    let _ = reg.counter("y", "", "", []).map_err(|_| 11)?;
+    if reg.counter("z", "", "", []).err() != Some(RegistryError::TooManyMetrics) {
+        return Err(12);
+    }
+
+    Ok(())
+}
+
+/// Value at the end of the line that starts with `name{` and holds `label`.
+fn sample(page: &str, name: &str, label: &str) -> u64 {
+    page.lines()
+        .find(|l| l.strip_prefix(name).is_some_and(|l| l.starts_with('{')) && l.contains(label))
+        .and_then(|l| l.rsplit(' ').next())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Text of 256 bytes is a label value; one byte more counts as overflow.
+fn test_longest_text(arena: &mut Arena<'_>) -> Result<(), i32> {
+    let mut cfg = RegistryConfig::new("t", 1);
+    cfg.max_series = 4;
+    let mut reg = Registry::new_in(arena, cfg).map_err(|_| 1)?;
+    let hits = reg
+        .counter("hits", "", "", [Label::text("t")])
+        .map_err(|_| 2)?;
+    let tel = reg.finish().map_err(|_| 3)?;
+    let shard = tel.claim(ShardId::ZERO).ok_or(4)?;
+    let raw = [b'z'; 257];
+    let text = core::str::from_utf8(&raw).map_err(|_| 5)?;
+    let longest = text.get(..256).ok_or(6)?;
+    shard.counter(hits, [shard.text(longest)]).add(2);
+    shard.counter(hits, [shard.text(text)]).add(5);
+
+    let mut page = ByteBuf::new_in(arena, 4 * 1024).map_err(|_| 7)?;
+    if tel.scrape(TextFormat::Prometheus).fill(&mut page) != Ok(true) {
+        return Err(8);
+    }
+
+    let page = core::str::from_utf8(page.as_bytes()).map_err(|_| 9)?;
+    if sample(page, "hits_total", longest) != 2 {
+        return Err(10);
+    }
+
+    if sample(page, "hits_total", "otel_metric_overflow=\"true\"") != 5 || page.contains(text) {
+        return Err(11);
+    }
+
+    Ok(())
+}
+
+/// Random increments from three shards over more series than fit. Every series shows its exact
+/// total, and what did not fit is in the overflow series, so no increment is ever lost.
+fn test_series_model(args: ProcessArgs, arena: &mut Arena<'_>) -> Result<(), i32> {
+    const IDS: usize = 40;
+    const LIMIT: usize = 16;
+
+    let mut runner = PropRunner::new(args, "carbyne-ops", "ops_suite");
+    let run = runner.check("metric_series_model", 50, 2, |rng| {
+        let mut scope = arena.checkpoint();
+        let mut cfg = RegistryConfig::new("m", 3);
+        cfg.max_series = LIMIT as u32;
+        let mut reg = Registry::new_in(&mut scope, cfg).map_err(|_| 1)?;
+        let hits = reg
+            .counter("hits", "", "", [Label::number("id", IDS as u64)])
+            .map_err(|_| 2)?;
+        let names = reg
+            .counter("names", "", "", [Label::text("name")])
+            .map_err(|_| 3)?;
+        let tel = reg.finish().map_err(|_| 4)?;
+        let mut shards = [None; 3];
+        for (slot, i) in shards.iter_mut().zip(0..) {
+            *slot = tel.claim(ShardId::new(i));
+        }
+
+        let mut want = [[0u64; IDS + 1]; 2];
+        let mut order = [0usize; LIMIT];
+        let mut seen = 0;
+        for _ in 0..400 {
+            let shard = (*rng.choose(&shards).ok_or(5)?).ok_or(6)?;
+            let id = rng.range_inclusive_usize(1, IDS);
+            let by = rng.range_u64(1_000);
+            let is_name = rng.next_bool();
+            let mut text = InlineStr::<8>::new();
+            let _ = text.try_push_str("n");
+            let _ = text.put_dec_u64(id as u64);
+            if is_name {
+                shard.counter(names, [shard.text(text.as_str())]).add(by);
+            } else {
+                shard.counter(hits, [id as u64]).add(by);
+            }
+
+            // Both metrics share the table: the first `LIMIT` distinct series get a slot.
+            let tag = id + usize::from(is_name) * 100;
+            let known = order.iter().take(seen).any(|&t| t == tag);
+            if !known && seen < LIMIT {
+                order[seen] = tag;
+                seen += 1;
+            }
+
+            let cell = if known || order.iter().take(seen).any(|&t| t == tag) {
+                id
+            } else {
+                0
+            };
+            want[usize::from(is_name)][cell] += by;
+        }
+
+        // A value past the label's largest is counted as overflow too.
+        let one = shards[0].ok_or(7)?;
+        one.counter(hits, [IDS as u64 + 1]).inc();
+        want[0][0] += 1;
+
+        let out = scope.alloc_uninit::<u8>(16 * 1024).map_err(|_| 8)?;
+        let mut out = ByteBuf::from_uninit_slice(out);
+        if tel.scrape(TextFormat::Prometheus).fill(&mut out) != Ok(true) {
+            return Err(9);
+        }
+
+        let page = core::str::from_utf8(out.as_bytes()).map_err(|_| 10)?;
+        for (id, (&hit, &named)) in want[0].iter().zip(&want[1]).enumerate() {
+            let mut labels = [InlineStr::<40>::new(); 2];
+            for (label, prefix) in labels.iter_mut().zip(["{id=\"", "{name=\"n"]) {
+                let _ = label.try_push_str(prefix);
+                let _ = label.put_dec_u64(id as u64);
+                let _ = label.try_push_str("\"");
+                if id == 0 {
+                    label.clear();
+                    let _ = label.try_push_str("otel_metric_overflow=\"true\"");
+                }
+            }
+
+            if sample(page, "hits_total", labels[0].as_str()) != hit {
+                return Err(11);
+            }
+
+            if sample(page, "names_total", labels[1].as_str()) != named {
+                return Err(12);
+            }
+        }
+
+        // No series is written twice.
+        for line in page.lines().filter(|l| !l.starts_with('#')) {
+            let series = line.rsplit_once(' ').map_or(line, |(s, _)| s);
+            let same = |l: &&str| l.rsplit_once(' ').is_some_and(|(s, _)| s == series);
+            if page.lines().filter(same).count() != 1 {
+                return Err(13);
+            }
+        }
+
+        Ok(())
+    });
+    run.map_err(|_| 1)
 }
 
 fn test_ratelimit_backoff_circuit() -> i32 {
@@ -387,55 +807,6 @@ fn test_hdr_hist_precision_and_stats(arena: &mut Arena<'_>) -> i32 {
     0
 }
 
-fn test_metrics_reset_and_gauge_export() -> i32 {
-    let t0 = Instant::from_nanos(1_000_000_000);
-    let mut ctr = Counter::new(0);
-    ctr.inc();
-    ctr.reset();
-    if ctr.get() != 0 {
-        return 18;
-    }
-    let mut g = Gauge::new(0);
-    g.set(10);
-    g.inc();
-    g.add(5);
-    if g.get() != 16 {
-        return 19;
-    }
-    let mut ewma = Ewma::new(0.5);
-    if ewma.is_initialized() || ewma.get() != 0.0 {
-        return 20;
-    }
-    let _ = ewma.update_at(50.0, t0, ms(10_000));
-    if !ewma.is_initialized() || (ewma.get() - 50.0).abs() > 1e-6 {
-        return 21;
-    }
-    let _ = ewma.update_at(100.0, t0.saturating_add(ms(10_000)), ms(10_000));
-    if ewma.get() <= 50.0 || ewma.get() >= 100.0 {
-        return 22;
-    }
-    ewma.reset();
-    if ewma.is_initialized() {
-        return 23;
-    }
-    if MetricType::Gauge.as_str() != "gauge" {
-        return 24;
-    }
-    let mut om_raw = [core::mem::MaybeUninit::uninit(); 512];
-    let mut om_buf = ByteBuf::from_uninit_slice(&mut om_raw);
-    let mut om = OpenMetricsWriter::new(&mut om_buf);
-    if om
-        .write_gauge("my_metric:ok", &[("lbl_1", "a\nb\"c")], g)
-        .is_err()
-    {
-        return 25;
-    }
-    if om_buf.is_empty() {
-        return 26;
-    }
-    0
-}
-
 fn test_resilience_reset_and_display() -> i32 {
     use core::fmt::Write;
 
@@ -462,7 +833,7 @@ fn test_resilience_reset_and_display() -> i32 {
         return 1;
     }
     sb.len = 0;
-    let _ = write!(sb, "{}", MetricsError::InvalidMetricName);
+    let _ = write!(sb, "{}", RegistryError::InvalidName);
     if sb.len == 0 {
         return 2;
     }
@@ -560,6 +931,18 @@ fn test_resilience_reset_and_display() -> i32 {
     0
 }
 
+fn test_metrics(args: ProcessArgs, arena: &mut Arena<'_>) -> Result<(), i32> {
+    test_longest_text(&mut arena.checkpoint()).map_err(|code| 4_000 + code)?;
+    // This crate has no unsafe code, and Miri needs seconds for each registry.
+    if cfg!(miri) {
+        return Ok(());
+    }
+
+    test_metrics_exposition(&mut arena.checkpoint()).map_err(|code| 1_000 + code)?;
+    test_registry_errors(&mut arena.checkpoint()).map_err(|code| 2_000 + code)?;
+    test_series_model(args, &mut arena.checkpoint()).map_err(|code| 3_000 + code)
+}
+
 fn main(args: ProcessArgs) -> i32 {
     let map_bytes = if cfg!(miri) { 128 * 1024 } else { 1024 * 1024 };
     let sub_bytes = if cfg!(miri) { 64 * 1024 } else { 512 * 1024 };
@@ -578,10 +961,14 @@ fn main(args: ProcessArgs) -> i32 {
         return r1;
     }
 
-    let r2 = test_metrics(&mut arena);
+    let r2 = test_ewma();
     if r2 != 0 {
-        let _ = carbyne_sys::write_stderr_all(b"ops_suite: metrics failed\n");
+        let _ = carbyne_sys::write_stderr_all(b"ops_suite: ewma failed\n");
         return 50 + r2;
+    }
+
+    if let Err(code) = test_metrics(args, &mut arena) {
+        return carbyne_prop::fail_status("ops_suite metrics", code);
     }
 
     let r3 = test_ratelimit_backoff_circuit();
@@ -594,12 +981,6 @@ fn main(args: ProcessArgs) -> i32 {
     if r4 != 0 {
         let _ = carbyne_sys::write_stderr_all(b"ops_suite: hdr_hist_precision failed\n");
         return 150 + r4;
-    }
-
-    let r5 = test_metrics_reset_and_gauge_export();
-    if r5 != 0 {
-        let _ = carbyne_sys::write_stderr_all(b"ops_suite: metrics_reset failed\n");
-        return 180 + r5;
     }
 
     let r6 = test_resilience_reset_and_display();

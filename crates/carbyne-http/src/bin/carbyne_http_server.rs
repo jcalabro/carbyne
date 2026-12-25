@@ -8,10 +8,11 @@
 //!   `carbyne_http_server [--port PORT] [--shards N] [--tls] [--ca-out PATH] [--allow-cidr CIDR]`
 //!   (positional `[port] [shards]` is also supported; defaults: `127.0.0.1:8080`, `4` shards)
 //!
+//! Prometheus scrapes `GET /metrics` on a port of its own, `--metrics-port` (default `9464`).
+//!
 //! Routes:
 //!   `GET  /`           -> `200 OK` `"hello from carbyne-http\n"`
 //!   `GET  /health`     -> `200 OK` `{"status":"ok"}`
-//!   `GET  /metrics`    -> `200 OK` `OpenMetrics` counters
 //!   `GET  /json`       -> `200 OK` dynamically serialized JSON payload
 //!   `GET  /users/:id`  -> `200 OK` JSON with extracted `:id` param
 //!   `POST /echo`       -> `200 OK` echoes request body
@@ -25,9 +26,9 @@ mod os_server {
     use core::fmt::Write as _;
     use core::mem::MaybeUninit;
     use core::num::{NonZeroU16, NonZeroU32};
-    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, Ordering};
 
-    use carbyne_alloc::MemoryMap;
+    use carbyne_alloc::{Arena, MemoryMap};
     use carbyne_bytes::{ByteBuf, InlineStr};
     use carbyne_cli::{ParseOutcome, cli_args, format_error};
     use carbyne_collections::InlineVec;
@@ -37,12 +38,12 @@ mod os_server {
     use carbyne_http::{
         HttpServer, HttpTransport, RadixRouter, Request, ResponseBuilder, RouteParams,
         ServerConfig, ServerPools, StatusCode, WellKnownHeader, WsCloseCode, WsLimits,
-        WsMessageKind,
+        WsMessageKind, serve_metrics,
     };
-    use carbyne_io::{IoPoolConfig, tcp_peer_addr};
+    use carbyne_io::{IoPoolConfig, TcpListenerCap, bind_tcp_listener, tcp_peer_addr};
     use carbyne_net::{IpAddr, IpNet, IpPrefixTrie, Ipv4Addr, SocketAddr, SocketAddrV4};
+    use carbyne_ops::{CounterId, Registry, RegistryConfig, RegistryError, Telemetry};
     use carbyne_rand::{SecureRng, Seed};
-    use carbyne_runtime::ops::{Counter, OpenMetricsWriter};
     #[cfg(not(target_os = "ios"))]
     use carbyne_runtime::signal::{Signal, SignalCap, SignalSet};
     use carbyne_runtime::{
@@ -52,6 +53,7 @@ mod os_server {
     use carbyne_sys::os::fs::{
         OpenFlags, ResolveMode, close as close_fd, open_at, read as read_fd, write as write_fd,
     };
+    use carbyne_sys::topology::MAX_SHARDS;
     use carbyne_sys::{Fd, OsError, PageFaults, ProcessArgs};
     use carbyne_time::{Clock, Duration, OsClock, UnixTimestamp};
     use carbyne_tls::{
@@ -60,8 +62,6 @@ mod os_server {
     };
 
     static SHUTDOWN: AtomicBool = AtomicBool::new(false);
-    static HTTP_REQUESTS_TOTAL: AtomicU64 = AtomicU64::new(0);
-    static CIDR_DENIED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
     /// Per-shard allowance for what this binary carves besides `ServerPools`.
     const APP_MISC_BYTES: usize = 1024 * 1024;
@@ -69,11 +69,49 @@ mod os_server {
     /// Period between per-shard memory-ledger snapshots.
     const LEDGER_INTERVAL_NS: u64 = 250_000_000;
 
+    /// Port that the OpenTelemetry exporters for Prometheus use.
+    const DEFAULT_METRICS_PORT: u16 = 9464;
+
+    /// Memory for the metric registry itself, and for each shard's cells.
+    const REGISTRY_BYTES: usize = 256 * 1024;
+    const SHARD_CELL_BYTES: usize = 128 * 1024;
+
+    /// This binary's own metrics, next to those of [`HttpServer`].
+    #[derive(Clone, Copy)]
+    struct AppMetrics<'a> {
+        telemetry: &'a Telemetry<'a>,
+        requests: CounterId,
+        denied: CounterId,
+    }
+
+    impl<'a> AppMetrics<'a> {
+        fn new_in(arena: &mut Arena<'a>, shards: u16) -> Result<Self, RegistryError> {
+            let cfg = RegistryConfig::new("carbyne_http_server", shards);
+            let mut reg = Registry::new_in(arena, cfg)?;
+            let requests = reg.counter(
+                "app.requests",
+                "{request}",
+                "Requests that reached a handler.",
+                [],
+            )?;
+            let denied = reg.counter(
+                "app.denied",
+                "{client}",
+                "Requests and connections refused by --allow-cidr.",
+                [],
+            )?;
+            Ok(Self {
+                telemetry: reg.finish()?,
+                requests,
+                denied,
+            })
+        }
+    }
+
     #[derive(Clone, Copy)]
     enum Route {
         Root,
         Health,
-        Metrics,
         Json,
         User,
         Echo,
@@ -106,7 +144,6 @@ mod os_server {
         let mut r = RadixRouter::new();
         let _ = r.get("/", Route::Root);
         let _ = r.get("/health", Route::Health);
-        let _ = r.get("/metrics", Route::Metrics);
         let _ = r.get("/json", Route::Json);
         let _ = r.get("/users/:id", Route::User);
         let _ = r.post("/echo", Route::Echo);
@@ -120,27 +157,9 @@ mod os_server {
         req: &Request<'_>,
         res: &mut ResponseBuilder<'_>,
     ) {
-        let total = HTTP_REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
         match route {
             Route::Root => res.text(StatusCode::OK, "hello from carbyne-http\n"),
             Route::Health => res.json_bytes(StatusCode::OK, br#"{"status":"ok"}"#),
-            Route::Metrics => {
-                res.set_status(StatusCode::OK);
-                let _ = res.set_header_known(
-                    WellKnownHeader::ContentType,
-                    "text/plain; version=0.0.4; charset=utf-8",
-                );
-
-                let mut w = OpenMetricsWriter::new(res.body_buf());
-                let _ = w.write_counter("carbyne_http_requests_total", &[], Counter::new(total));
-                let _ = w.write_counter(
-                    "carbyne_http_cidr_denied_total",
-                    &[],
-                    Counter::new(CIDR_DENIED_TOTAL.load(Ordering::Relaxed)),
-                );
-
-                let _ = w.finish();
-            }
             Route::Json => {
                 res.set_status(StatusCode::OK);
                 let _ = res.set_header_known(WellKnownHeader::ContentType, "application/json");
@@ -196,6 +215,10 @@ mod os_server {
             /// TCP listen port (0 for ephemeral)
             #[arg(opt, short = 'p', value_name = "PORT")]
             port: Option<u16>,
+
+            /// Port for Prometheus scrapes of /metrics (0 for ephemeral, default 9464)
+            #[arg(opt, value_name = "PORT")]
+            metrics_port: Option<u16>,
 
             /// Number of worker shards
             #[arg(opt, short = 's', long = "shards", value_name = "N")]
@@ -483,7 +506,7 @@ mod os_server {
         open_at(None, cstr, flags, ResolveMode::NONE, 0o644).map_err(|_| ())
     }
 
-    fn write_process_record(fd: Fd, seq: u64, t_ns: u64) {
+    fn write_process_record(fd: Fd, seq: u64, t_ns: u64, metrics: AppMetrics<'_>) {
         let faults = carbyne_sys::page_fault_counts().unwrap_or(PageFaults { minor: 0, major: 0 });
         let mut line = InlineStr::<192>::new();
         let _ = writeln!(
@@ -491,7 +514,7 @@ mod os_server {
             "{{\"rec\":\"process\",\"seq\":{seq},\"t_ns\":{t_ns},\"minor_faults\":{},\"major_faults\":{},\"requests\":{}}}",
             faults.minor,
             faults.major,
-            HTTP_REQUESTS_TOTAL.load(Ordering::Relaxed),
+            metrics.telemetry.total(metrics.requests, []),
         );
         let _ = write_fd(fd, line.as_bytes());
     }
@@ -901,6 +924,30 @@ mod os_server {
         let bound = shared_listener.local_addr();
         let shared_ref = &shared_listener;
 
+        let metrics_port = opts.metrics_port.unwrap_or(DEFAULT_METRICS_PORT);
+        let metrics_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, metrics_port));
+        // Without `SO_REUSEPORT`, so that a second server on this port fails instead of
+        // answering some of the scrapes meant for the first.
+        let Ok((metrics_listener, metrics_bound)) = bind_tcp_listener(metrics_addr, 16, false)
+        else {
+            let _ = carbyne_sys::write_stderr_all(
+                b"failed to bind the metrics port; choose another with --metrics-port\n",
+            );
+            return 1;
+        };
+        let metrics_handle = metrics_listener.into_raw();
+
+        let shards = max_shards.min(u16::try_from(MAX_SHARDS).unwrap_or(u16::MAX));
+        let metrics_bytes = REGISTRY_BYTES + usize::from(shards) * SHARD_CELL_BYTES;
+        let Ok(mut metrics_map) = MemoryMap::new(metrics_bytes, &args) else {
+            let _ = carbyne_sys::write_stderr_all(b"failed to map metric memory\n");
+            return 1;
+        };
+        let Ok(metrics) = AppMetrics::new_in(&mut metrics_map.arena(), shards) else {
+            let _ = carbyne_sys::write_stderr_all(b"failed to set up metrics\n");
+            return 1;
+        };
+
         let Ok(mut maps) = ShardedMaps::new_numa_local(2 * 1024 * 1024, &cfg) else {
             let _ = carbyne_sys::write_stderr_all(b"failed to map shard arenas\n");
             return 1;
@@ -914,7 +961,7 @@ mod os_server {
 
                 let listener = shard.attach_tcp_listener(shared_ref)?;
                 if shard.shard_id().as_u16() == 0 {
-                    let mut msg_raw = [const { MaybeUninit::<u8>::uninit() }; 112];
+                    let mut msg_raw = [const { MaybeUninit::<u8>::uninit() }; 192];
                     let mut msg = ByteBuf::from_uninit_slice(&mut msg_raw);
                     let scheme: &[u8] = match (ws_mode, use_tls) {
                         (true, true) => b"carbyne_http_server listening on wss://127.0.0.1:",
@@ -924,13 +971,21 @@ mod os_server {
                     };
 
                     let _ = msg.put_slice(scheme);
-                    let mut p_str = InlineStr::<8>::new();
-                    let _ =
-                        core::fmt::Write::write_fmt(&mut p_str, format_args!("{}", bound.port()));
-                    let _ = msg.put_slice(p_str.as_bytes());
-                    let _ = msg.put_slice(b"\n");
+                    let _ = msg.put_dec_u64(u64::from(bound.port()));
+                    let _ = msg.put_slice(b"\nmetrics on http://127.0.0.1:");
+                    let _ = msg.put_dec_u64(u64::from(metrics_bound.port()));
+                    let _ = msg.put_slice(b"/metrics\n");
                     let _ = carbyne_sys::write_stdout_all(msg.as_bytes());
                 }
+
+                let tel = metrics
+                    .telemetry
+                    .claim(shard.shard_id())
+                    .ok_or_else(OsError::invalid_input)?;
+                let (requests, denied) = (
+                    tel.counter(metrics.requests, []),
+                    tel.counter(metrics.denied, []),
+                );
 
                 // WebSocket mode carves its own TLS pools further down.
                 let srv_pools = if ws_mode {
@@ -941,6 +996,7 @@ mod os_server {
                 let server_val =
                     HttpServer::new_with_pools_in(shard.arena_mut(), io_pool, srv_cfg, srv_pools)
                         .map_err(|_| OsError::out_of_memory())?;
+                server_val.observe(tel);
 
                 shard.arena_mut().section("app.server");
                 let server: &_ = shard
@@ -979,11 +1035,12 @@ mod os_server {
                         if let Some(trie) = allow_trie
                             && !check_cidr_allow(trie, req)
                         {
-                            let _ = CIDR_DENIED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                            denied.inc();
                             res.empty(StatusCode::FORBIDDEN);
                             return;
                         }
 
+                        requests.inc();
                         router.dispatch(req, res, handle_route);
                     })
                     .map_err(|_| OsError::out_of_memory())?;
@@ -1132,6 +1189,17 @@ mod os_server {
                     }
                 }
 
+                if shard.shard_id().as_u16() == 0 {
+                    let listener = TcpListenerCap::from_raw(metrics_handle);
+                    let _ = shard.spawn(serve_metrics(
+                        ctx,
+                        io_pool,
+                        listener,
+                        metrics.telemetry,
+                        Some(&SHUTDOWN),
+                    ));
+                }
+
                 if let Some(fd) = ledger_fd {
                     let ledger = shard.arena_mut().ledger();
                     let sid = shard.shard_id().as_u16();
@@ -1151,7 +1219,7 @@ mod os_server {
                                 },
                             );
                             if sid == 0 {
-                                write_process_record(fd, t_ns / LEDGER_INTERVAL_NS, t_ns);
+                                write_process_record(fd, t_ns / LEDGER_INTERVAL_NS, t_ns, metrics);
                             }
 
                             let _ = ctx.sleep(Duration::from_nanos(LEDGER_INTERVAL_NS)).await;
@@ -1189,7 +1257,7 @@ mod os_server {
                             if let Some(trie) = allow_trie
                                 && !tcp_peer_addr(&conn).is_some_and(|p| trie.contains_ip(p.ip()))
                             {
-                                let _ = CIDR_DENIED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                                denied.inc();
                                 let _ = ctx.close_raw(conn.into_raw(), None).await;
                                 continue;
                             }
@@ -1354,7 +1422,7 @@ mod os_server {
             maps.write_mem_ledger(seq, t_ns, &mut |line| {
                 let _ = write_fd(fd, line);
             });
-            write_process_record(fd, seq, t_ns);
+            write_process_record(fd, seq, t_ns, metrics);
             let _ = close_fd(fd);
         }
 

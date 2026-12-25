@@ -25,10 +25,12 @@ pub mod h1;
 pub mod h2;
 pub mod hpack;
 pub mod hpack_table;
+mod observe;
 pub mod pool;
 pub mod router;
 pub mod semantics;
 pub mod server;
+pub mod telemetry;
 pub mod transport;
 pub mod types;
 pub mod ws;
@@ -63,6 +65,7 @@ pub use semantics::{
 pub use server::{
     ConnStats, DateCache, HttpServer, Request, ResponseBuilder, ServerConfig, ServerPools,
 };
+pub use telemetry::{render_metrics, serve_metrics};
 pub use transport::{HttpTransport, TransportError};
 pub use types::{
     CustomHeaderName, DEFAULT_MAX_HEADERS, ExtensionMethod, Header, HeaderError, HeaderName,

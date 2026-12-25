@@ -21,7 +21,7 @@ use carbyne_net::{
     Ipv6Addr, MAX_DNS_TEXT_NAME_LEN, ResolvConfig, SockAddrStorage, SocketAddr, SocketAddrV4,
     decode_dns_tcp_frame, encode_dns_query, encode_dns_tcp_frame, lookup_hosts,
 };
-use carbyne_ops::{Backoff, BackoffConfig, Counter, JitterMode};
+use carbyne_ops::{Backoff, BackoffConfig, JitterMode};
 use carbyne_rand::SecureRng;
 use carbyne_runtime::{ShardCtx, send_all_on_conn, with_deadline};
 use carbyne_sys::{ErrorKind, OsError};
@@ -87,7 +87,24 @@ impl fmt::Display for DnsError {
 
 impl core::error::Error for DnsError {}
 
-/// Telemetry counters recorded by [`DnsResolver`] (dogfooding `carbyne-ops::Counter`).
+/// Number of events seen by one [`DnsResolver`].
+#[derive(Debug, Default)]
+pub struct Counter(u64);
+
+impl Counter {
+    #[inline]
+    const fn inc(&mut self) {
+        self.0 = self.0.wrapping_add(1);
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn get(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Events counted by a [`DnsResolver`].
 #[derive(Debug, Default)]
 pub struct DnsStats {
     pub hosts_hits: Counter,

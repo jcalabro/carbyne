@@ -1,6 +1,6 @@
 [package]
 name = "carbyne-ops"
-description = "Deterministic observability and resilience primitives: HdrHist, OpenMetrics, GCRA/TokenBucket, jittered Backoff, and CircuitBreaker"
+description = "Observability and resilience primitives: per-shard metrics, Prometheus and OpenMetrics text, HdrHist, GCRA/TokenBucket, jittered Backoff, and CircuitBreaker"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,9 +20,14 @@ bench = false
 [dependencies]
 carbyne-sys = { workspace = true }
 carbyne-alloc = { workspace = true }
+carbyne-collections = { workspace = true }
 carbyne-bytes = { workspace = true }
+carbyne-hash = { workspace = true }
 carbyne-time = { workspace = true }
 carbyne-rand = { workspace = true }
+
+[dev-dependencies]
+carbyne-prop = { workspace = true }
 
 [[test]]
 name = "ops_suite"
