@@ -10,7 +10,7 @@
 //!
 //! Prometheus scrapes `GET /metrics` on a port of its own, `--metrics-port` (default `9464`).
 //! With `--otel`, metrics and traces also go to an OpenTelemetry collector on this machine, or
-//! wherever the standard `OTEL_*` environment variables say, if that is an IP address.
+//! wherever the standard `OTEL_*` environment variables say.
 //!
 //! Routes:
 //!   `GET  /`           -> `200 OK` `"hello from carbyne-http\n"`
@@ -35,7 +35,7 @@ mod os_server {
     use carbyne_cli::{ParseOutcome, cli_args, format_error};
     use carbyne_collections::InlineVec;
     use carbyne_crypto::Ed25519SigningKey;
-    use carbyne_dns::OsSocketFactory;
+    use carbyne_dns::{ArenaDnsExt, DnsIo, OsSocketFactory, ResolverConfig};
     use carbyne_encoding::base64;
     use carbyne_encoding::json::{JsonError, JsonReader, JsonWriter};
     use carbyne_http::{
@@ -82,6 +82,9 @@ mod os_server {
     /// More of it for each span, and for TLS with the authorities that a system trusts.
     const OTEL_SPAN_BYTES: usize = 1_200;
     const OTEL_TLS_BYTES: usize = 2 * 1024 * 1024;
+
+    /// More of it to look up the collector's name.
+    const OTEL_DNS_BYTES: usize = 256 * 1024;
 
     /// Enough to read those authorities from a file, at startup.
     const PEM_BYTES: usize = 512 * 1024;
@@ -652,8 +655,7 @@ mod os_server {
         }
     }
 
-    /// Reads the `OTEL_*` variables, and says which of them have no effect. `None` if this binary
-    /// cannot reach the collector they name.
+    /// Reads the `OTEL_*` variables, and says which of them have no effect.
     fn read_otel_env<'a>(
         arena: &mut Arena<'a>,
         args: ProcessArgs,
@@ -675,12 +677,6 @@ mod os_server {
             say(&["ignoring ", name, "\n"]);
         }
 
-        let reachable = |cfg: OtlpConfig<'_>| IpAddr::parse_str(cfg.origin.host).is_ok();
-        if !otel.traces.is_none_or(reachable) || !otel.metrics.is_none_or(reachable) {
-            say(&["--otel needs an endpoint with an IP address\n"]);
-            return None;
-        }
-
         cfg.service = otel.service.unwrap_or(cfg.service);
         cfg.resource = resource;
         Some(otel)
@@ -695,7 +691,7 @@ mod os_server {
             .count();
         (max_spans as usize)
             .saturating_mul(OTEL_SPAN_BYTES)
-            .saturating_add(OTEL_BYTES + tls * OTEL_TLS_BYTES)
+            .saturating_add(OTEL_BYTES + OTEL_DNS_BYTES + tls * OTEL_TLS_BYTES)
     }
 
     /// `io` with the TLS settings of `cfg`.
@@ -1335,7 +1331,18 @@ mod os_server {
                     .alloc_val(AtomicBool::new(false))
                     .map_err(|_| OsError::out_of_memory())?;
                 if let Some(otel) = otel {
-                    let io = PoolIo::new(ctx, io_pool, &OsSocketFactory, clock_ref);
+                    let mut rng = SecureRng::from_os()?;
+                    let arena = shard.arena_mut();
+                    let resolver: &_ = arena
+                        .carve_dns_resolver(ResolverConfig::system(), b"", 16, &mut rng)
+                        .and_then(|resolver| arena.alloc_val(resolver))
+                        .map_err(|_| OsError::out_of_memory())?;
+                    resolver.observe(tel);
+                    let dns_io: &_ = arena
+                        .alloc_val(DnsIo::new(ctx, &OsSocketFactory, io_pool))
+                        .map_err(|_| OsError::out_of_memory())?;
+                    let io = PoolIo::new(ctx, io_pool, &OsSocketFactory, clock_ref)
+                        .with_dns(resolver, dns_io);
                     let spans = match otel.traces {
                         Some(cfg) => {
                             let io = with_otel_tls(io, shard.arena_mut(), cfg, &args)?;
