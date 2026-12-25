@@ -1,15 +1,20 @@
 use core::fmt;
+use core::fmt::Write;
 use core::mem::MaybeUninit;
+use core::task::{Context, Poll, Waker};
 
 use carbyne_alloc::{AllocError, Arena};
-use carbyne_bytes::ByteBuf;
+use carbyne_bytes::{ByteBuf, InlineStr};
 use carbyne_collections::{CapError, RingBuf};
+use carbyne_ops::semconv::{ErrorType, LOG_PROCESSOR_PROCESSED};
+use carbyne_ops::{AttrValue, Attributes, LogRecord, LogsRequest, ShardTelemetry, TraceContext};
 use carbyne_time::Clock;
 
 use super::format::{LogFormat, decode_and_format_with};
 use super::record::{
-    DecodeError, Field, Level, RECORD_HEADER_LEN, SpanId, compute_frame_len,
-    decode_and_format_record, encode_field, encode_frame_into_buf, make_header_bytes,
+    DecodeError, Field, FieldValue, Level, RECORD_HEADER_LEN, RecordView, compute_frame_len,
+    decode_and_format_record, decode_record, encode_field, encode_frame_into_buf,
+    make_header_bytes, trace_bytes,
 };
 
 /// Behavior when a new trace record does not fit in the remaining ring capacity.
@@ -80,7 +85,13 @@ pub struct Tracer<'a, C> {
     max_level: Level,
     overflow: OverflowPolicy,
     partial_frame_rem: u16,
+    /// Whole records in the ring.
+    records: u32,
     stats: TracerStats,
+    /// Lost records that [`Self::take_logs`] has reported.
+    reported_lost: u64,
+    /// Whom to wake once so many records wait.
+    waiter: Option<(u32, Waker)>,
 }
 
 impl<C: fmt::Debug> fmt::Debug for Tracer<'_, C> {
@@ -113,7 +124,10 @@ impl<'a, C: Clock> Tracer<'a, C> {
             max_level,
             overflow,
             partial_frame_rem: 0,
+            records: 0,
             stats: TracerStats::default(),
+            reported_lost: 0,
+            waiter: None,
         })
     }
 
@@ -133,7 +147,10 @@ impl<'a, C: Clock> Tracer<'a, C> {
             max_level,
             overflow,
             partial_frame_rem: 0,
+            records: 0,
             stats: TracerStats::default(),
+            reported_lost: 0,
+            waiter: None,
         })
     }
 
@@ -200,10 +217,25 @@ impl<'a, C: Clock> Tracer<'a, C> {
         self.ring.is_empty()
     }
 
+    /// Number of whole records that wait to be read.
+    #[must_use]
+    #[inline]
+    pub const fn records(&self) -> u32 {
+        self.records
+    }
+
     #[inline]
     pub fn clear(&mut self) {
         self.ring.clear();
         self.partial_frame_rem = 0;
+        self.records = 0;
+    }
+
+    /// Consumes the whole record of `frame_len` bytes at the head.
+    #[inline]
+    fn consume_record(&mut self, frame_len: usize) {
+        let _ = self.ring.consume_front(frame_len);
+        self.records = self.records.wrapping_sub(1);
     }
 
     /// Returns the buffered raw binary frames as up to two contiguous slices for zero-copy batch I/O.
@@ -224,8 +256,7 @@ impl<'a, C: Clock> Tracer<'a, C> {
         }
 
         if to_consume == avail {
-            self.ring.clear();
-            self.partial_frame_rem = 0;
+            self.clear();
             return avail;
         }
 
@@ -249,10 +280,10 @@ impl<'a, C: Clock> Tracer<'a, C> {
                 && flen <= self.ring.len()
             {
                 if rem >= flen {
-                    let _ = self.ring.consume_front(flen);
+                    self.consume_record(flen);
                     rem = rem.wrapping_sub(flen);
                 } else {
-                    let _ = self.ring.consume_front(rem);
+                    self.consume_record(rem);
                     self.partial_frame_rem = flen.wrapping_sub(rem) as u16;
                     rem = 0;
                 }
@@ -266,12 +297,13 @@ impl<'a, C: Clock> Tracer<'a, C> {
         to_consume
     }
 
-    /// Encodes and appends a structured trace event into the bounded ring buffer.
+    /// Encodes and appends a structured trace event into the bounded ring buffer. `trace` is the
+    /// place in a trace that the event belongs to, or [`TraceContext::NONE`].
     #[allow(clippy::cast_possible_truncation)]
     pub fn emit(
         &mut self,
         level: Level,
-        span: Option<SpanId>,
+        trace: &TraceContext<'_>,
         target: &str,
         message: &str,
         fields: &[Field<'_>],
@@ -281,7 +313,7 @@ impl<'a, C: Clock> Tracer<'a, C> {
             return EmitOutcome::Filtered;
         }
 
-        let Some(frame_len) = compute_frame_len(target, message, fields) else {
+        let Some(frame_len) = compute_frame_len(trace, target, message, fields) else {
             self.stats.dropped_events = self.stats.dropped_events.wrapping_add(1);
             return EmitOutcome::TooLarge;
         };
@@ -311,7 +343,7 @@ impl<'a, C: Clock> Tracer<'a, C> {
                             && old_len >= RECORD_HEADER_LEN
                             && old_len <= self.ring.len()
                         {
-                            let _ = self.ring.consume_front(old_len);
+                            self.consume_record(old_len);
                             evicted = evicted.wrapping_add(1);
                             self.stats.evicted_events = self.stats.evicted_events.wrapping_add(1);
                         } else {
@@ -324,23 +356,30 @@ impl<'a, C: Clock> Tracer<'a, C> {
         }
 
         let ts = self.clock.now().as_nanos();
-        let span_raw = span.map_or(0, SpanId::get);
         let hdr = make_header_bytes(
             frame_len,
             level,
             ts,
-            span_raw,
+            trace,
             target.len(),
             message.len(),
             fields.len(),
         );
 
         if carbyne_bytes::try_write_ring_contiguous(&mut self.ring, frame_len, |buf| {
-            encode_frame_into_buf(buf, hdr, target, message, fields);
+            encode_frame_into_buf(buf, hdr, trace_bytes(trace), target, message, fields);
         })
         .is_none()
         {
-            self.emit_wrapped_frame(frame_len, hdr, target, message, fields);
+            self.emit_wrapped_frame(frame_len, hdr, trace, target, message, fields);
+        }
+
+        self.records = self.records.wrapping_add(1);
+        if let Some((count, _)) = self.waiter
+            && self.is_due(count)
+            && let Some((_, waker)) = self.waiter.take()
+        {
+            waker.wake();
         }
 
         self.stats.written_events = self.stats.written_events.wrapping_add(1);
@@ -355,6 +394,7 @@ impl<'a, C: Clock> Tracer<'a, C> {
         &mut self,
         frame_len: usize,
         hdr: [u8; RECORD_HEADER_LEN],
+        trace: &TraceContext<'_>,
         target: &str,
         message: &str,
         fields: &[Field<'_>],
@@ -362,10 +402,14 @@ impl<'a, C: Clock> Tracer<'a, C> {
         if frame_len <= WRAP_STACK_BUF_LEN {
             let mut stack = [const { MaybeUninit::<u8>::uninit() }; WRAP_STACK_BUF_LEN];
             let mut buf = ByteBuf::from_uninit_slice(&mut stack);
-            encode_frame_into_buf(&mut buf, hdr, target, message, fields);
+            encode_frame_into_buf(&mut buf, hdr, trace_bytes(trace), target, message, fields);
             let _ = self.ring.enqueue_copied(buf.as_bytes());
         } else {
             let _ = self.ring.enqueue_copied(&hdr);
+            if let Some(trace) = trace_bytes(trace) {
+                let _ = self.ring.enqueue_copied(&trace);
+            }
+
             let _ = self.ring.enqueue_copied(target.as_bytes());
             let _ = self.ring.enqueue_copied(message.as_bytes());
 
@@ -380,56 +424,56 @@ impl<'a, C: Clock> Tracer<'a, C> {
     #[inline]
     pub fn error(
         &mut self,
-        span: Option<SpanId>,
+        trace: &TraceContext<'_>,
         target: &str,
         message: &str,
         fields: &[Field<'_>],
     ) -> EmitOutcome {
-        self.emit(Level::Error, span, target, message, fields)
+        self.emit(Level::Error, trace, target, message, fields)
     }
 
     #[inline]
     pub fn warn(
         &mut self,
-        span: Option<SpanId>,
+        trace: &TraceContext<'_>,
         target: &str,
         message: &str,
         fields: &[Field<'_>],
     ) -> EmitOutcome {
-        self.emit(Level::Warn, span, target, message, fields)
+        self.emit(Level::Warn, trace, target, message, fields)
     }
 
     #[inline]
     pub fn info(
         &mut self,
-        span: Option<SpanId>,
+        trace: &TraceContext<'_>,
         target: &str,
         message: &str,
         fields: &[Field<'_>],
     ) -> EmitOutcome {
-        self.emit(Level::Info, span, target, message, fields)
+        self.emit(Level::Info, trace, target, message, fields)
     }
 
     #[inline]
     pub fn debug(
         &mut self,
-        span: Option<SpanId>,
+        trace: &TraceContext<'_>,
         target: &str,
         message: &str,
         fields: &[Field<'_>],
     ) -> EmitOutcome {
-        self.emit(Level::Debug, span, target, message, fields)
+        self.emit(Level::Debug, trace, target, message, fields)
     }
 
     #[inline]
     pub fn trace(
         &mut self,
-        span: Option<SpanId>,
+        trace: &TraceContext<'_>,
         target: &str,
         message: &str,
         fields: &[Field<'_>],
     ) -> EmitOutcome {
-        self.emit(Level::Trace, span, target, message, fields)
+        self.emit(Level::Trace, trace, target, message, fields)
     }
 
     /// Pops the oldest framed binary record into `dst`, returning the populated sub-slice.
@@ -461,6 +505,7 @@ impl<'a, C: Clock> Tracer<'a, C> {
         };
 
         let copied = self.ring.dequeue_copied(target);
+        self.records = self.records.wrapping_sub(1);
         if copied != frame_len {
             return Err(PopRecordError::CorruptFrame);
         }
@@ -511,7 +556,7 @@ impl<'a, C: Clock> Tracer<'a, C> {
 
             match fmt_res {
                 Ok(_) => {
-                    let _ = self.ring.consume_front(frame_len);
+                    self.consume_record(frame_len);
                     count = count.wrapping_add(1);
                 }
                 Err(CapError) => break,
@@ -565,7 +610,7 @@ impl<'a, C: Clock> Tracer<'a, C> {
 
             match fmt_res {
                 Ok(_) => {
-                    let _ = self.ring.consume_front(frame_len);
+                    self.consume_record(frame_len);
                     count = count.wrapping_add(1);
                 }
                 Err(CapError) => break,
@@ -596,6 +641,95 @@ impl<'a, C: Clock> Tracer<'a, C> {
         self.drain_with_format(out, scratch, LogFormat::Console { color })
     }
 
+    /// Whether whoever wants `count` records should come now. A ring that is half full counts too,
+    /// or records could get lost before there are as many.
+    fn is_due(&self, count: u32) -> bool {
+        self.records >= count.max(1) || self.ring.len() > self.ring.capacity() / 2
+    }
+
+    /// Waits until `count` records can be taken, or fewer if the ring fills up before.
+    pub fn poll_records(&mut self, count: u32, cx: &Context<'_>) -> Poll<()> {
+        if self.is_due(count) {
+            return Poll::Ready(());
+        }
+
+        self.waiter = Some((count, cx.waker().clone()));
+        Poll::Pending
+    }
+
+    /// Moves up to `limit` records to `out`, as many as fit, and returns how many. With what
+    /// `out` held before, they are the body of an OTLP `POST /v1/logs`. Fails if not even one
+    /// fits.
+    ///
+    /// `scratch` should have room for the largest record: one that lies across the end of the
+    /// ring is put together there. This also reports to `tel` how many records were taken, and
+    /// how many were lost because the ring was full.
+    pub fn take_logs(
+        &mut self,
+        tel: ShardTelemetry<'_>,
+        limit: u32,
+        scratch: &mut ByteBuf<'_>,
+        out: &mut ByteBuf<'_>,
+    ) -> Result<u32, CapError> {
+        let processed = |error: ErrorType| tel.counter(LOG_PROCESSOR_PROCESSED, [0, error as u64]);
+        let lost = self
+            .stats
+            .dropped_events
+            .wrapping_add(self.stats.evicted_events);
+        if lost != self.reported_lost {
+            processed(ErrorType::QueueFull).add(lost.wrapping_sub(self.reported_lost));
+            self.reported_lost = lost;
+        }
+
+        if self.partial_frame_rem > 0 {
+            let _ = self.consume_raw_bytes(usize::from(self.partial_frame_rem));
+        }
+
+        if limit == 0 || self.ring.is_empty() {
+            return Ok(0);
+        }
+
+        let unix = u64::try_from(self.clock.unix_now().as_nanos_i128()).unwrap_or(0);
+        let epoch = unix.wrapping_sub(self.clock.now().as_nanos());
+        let mut request = LogsRequest::new(tel.shared(), out)?;
+        let mut taken = 0;
+        while taken < limit
+            && let Some(frame_len) = self.peek_front_frame_len()
+        {
+            let (s1, s2) = self.ring.as_slices();
+            let frame = if let Some(frame) = s1.get(..frame_len) {
+                frame
+            } else {
+                scratch.clear();
+                let rest = s2.get(..frame_len.wrapping_sub(s1.len())).unwrap_or(&[]);
+                if scratch.put_slice(s1).is_err() || scratch.put_slice(rest).is_err() {
+                    break;
+                }
+
+                scratch.as_bytes()
+            };
+
+            let Ok(record) = decode_record(frame) else {
+                // Only a bug here can cause that, and nothing after it could be found.
+                self.clear();
+                break;
+            };
+            if add_record(&mut request, &record, epoch).is_err() {
+                break;
+            }
+
+            self.consume_record(frame_len);
+            taken = taken.wrapping_add(1);
+        }
+
+        if request.finish() == 0 {
+            return Err(CapError);
+        }
+
+        processed(ErrorType::None).add(taken.into());
+        Ok(taken)
+    }
+
     #[inline]
     fn peek_front_frame_len(&self) -> Option<usize> {
         let (s1, s2) = self.ring.as_slices();
@@ -622,4 +756,56 @@ impl<'a, C: Clock> Tracer<'a, C> {
             d2.copy_from_slice(src2);
         }
     }
+}
+
+fn add_record(
+    request: &mut LogsRequest<'_, '_>,
+    record: &RecordView<'_>,
+    epoch: u64,
+) -> Result<(), CapError> {
+    let head = LogRecord {
+        unix_nanos: record.timestamp.as_nanos().wrapping_add(epoch),
+        severity: match record.level {
+            Level::Error => 17,
+            Level::Warn => 13,
+            Level::Info => 9,
+            Level::Debug => 5,
+            Level::Trace => 1,
+        },
+        level: record.level.as_str(),
+        logger: record.target,
+        message: record.message,
+        trace: record.trace,
+    };
+    request.add(&head, |attributes| {
+        for field in record.fields().flatten() {
+            add_field(attributes, field)?;
+        }
+
+        Ok(())
+    })
+}
+
+/// Adds what a field holds. Units and formats are those of JSON logs.
+fn add_field(attributes: &mut Attributes<'_, '_>, field: Field<'_>) -> Result<(), CapError> {
+    let mut text = InlineStr::<64>::new();
+    let shown = match field.value {
+        FieldValue::U64(v) => match i64::try_from(v) {
+            Ok(v) => return attributes.add(field.key, v),
+            // OTLP has no larger integers.
+            Err(_) => write!(text, "{v}"),
+        },
+        FieldValue::I64(v) => return attributes.add(field.key, v),
+        FieldValue::Bool(v) => return attributes.add(field.key, v),
+        FieldValue::Str(v) => return attributes.add(field.key, v),
+        FieldValue::Bytes(v) => return attributes.add(field.key, AttrValue::Bytes(v)),
+        FieldValue::Duration(v) => return attributes.add(field.key, v.as_nanos()),
+        FieldValue::OsError(v) => return attributes.add(field.key, v.code()),
+        FieldValue::Hex(v) => write!(text, "0x{v:x}"),
+        FieldValue::Ipv4(v) => write!(text, "{v}"),
+        FieldValue::Ipv6(v) => write!(text, "{v}"),
+        FieldValue::SocketAddr(v) => write!(text, "{v}"),
+    };
+    shown.map_err(|_| CapError)?;
+    attributes.add(field.key, text.as_str())
 }

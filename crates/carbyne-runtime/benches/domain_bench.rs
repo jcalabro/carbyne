@@ -9,9 +9,10 @@ use core::mem::MaybeUninit;
 
 use carbyne_bytes::ByteBuf;
 use carbyne_net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use carbyne_ops::TraceContext;
 use carbyne_path::{PathBuf, PathSlice};
 use carbyne_runtime::trace::{
-    Field, Level, OverflowPolicy, SpanId, Tracer, decode_record, format_record_text,
+    Field, Level, OverflowPolicy, Tracer, decode_record, format_record_text,
 };
 use carbyne_sys::ProcessArgs;
 use carbyne_time::{Clock, Duration, ManualClock, OsClock};
@@ -267,7 +268,7 @@ fn bench_trace_emit_only(
         let t0 = clock.now().as_nanos();
         for i in 0..iters {
             let _ = tracer.info(
-                SpanId::new(i + 1),
+                &TraceContext::new(7, i + 1, true),
                 "bench",
                 "req",
                 &[
@@ -319,7 +320,7 @@ fn bench_trace_full_rt(
         for i in 0..iters {
             let _ = sim_clock.advance(Duration::MICROSECOND);
             let _ = tracer.info(
-                SpanId::new(i + 1),
+                &TraceContext::new(7, i + 1, true),
                 "bench",
                 "req",
                 &[
@@ -382,7 +383,7 @@ fn bench_trace_drain(
             tracer.clear();
             for j in 0..8u64 {
                 let _ = tracer.info(
-                    SpanId::new(b * 8 + j + 1),
+                    &TraceContext::new(7, b * 8 + j + 1, true),
                     "bench",
                     "req",
                     &[

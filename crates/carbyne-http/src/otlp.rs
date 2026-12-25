@@ -1,17 +1,22 @@
-//! Sends traces and metrics to an OpenTelemetry collector.
+//! Sends traces, metrics, and logs to an OpenTelemetry collector.
 
+use core::cell::RefCell;
 use core::future::poll_fn;
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::task::{Context, Poll};
 
 use carbyne_alloc::{AllocError, Arena};
 use carbyne_bytes::{ByteBuf, FixedStr};
+use carbyne_collections::CapError;
 use carbyne_dns::DnsSocketFactory;
 use carbyne_net::Uri;
 use carbyne_ops::semconv::{
-    EXPORTER_DURATION, ErrorType, METRIC_EXPORTER_EXPORTED, SPAN_EXPORTER_EXPORTED,
+    EXPORTER_DURATION, ErrorType, LOG_EXPORTER_EXPORTED, METRIC_EXPORTER_EXPORTED,
+    SPAN_EXPORTER_EXPORTED,
 };
 use carbyne_ops::{Backoff, BackoffConfig, JitterMode, ShardTelemetry, otlp};
 use carbyne_rand::{SecureRng, Seed};
+use carbyne_runtime::trace::Tracer;
 use carbyne_runtime::{ShardCtx, race};
 use carbyne_time::{Clock, Duration, Instant, UnixTimestamp, parse_http_date_with_pivot};
 
@@ -42,8 +47,14 @@ const STOP_CHECK: Duration = Duration::from_nanos(50_000_000);
 /// Room for a response. A collector has little to say.
 const RESPONSE_BYTES: usize = 16 * 1024;
 
+/// Largest record that a [`Tracer`] can hold.
+const MAX_RECORD_BYTES: usize = 64 * 1024;
+
 /// Room for a request, whatever the configuration says. The largest span takes a quarter of it.
 const MIN_REQUEST_BYTES: usize = 64 * 1024;
+
+/// The same for logs. A record takes up to 64 KiB, and some more as OTLP.
+const MIN_LOGS_REQUEST_BYTES: usize = 128 * 1024;
 
 /// Where an [`OtlpExporter`] sends to, and when.
 #[derive(Debug, Clone, Copy)]
@@ -65,6 +76,12 @@ pub struct OtlpConfig<'a> {
     /// Number of finished spans that are sent without waiting any longer. Also how many go into
     /// one request at most.
     pub span_batch: u32,
+
+    /// Longest time that a log record waits before it is sent.
+    pub log_delay: Duration,
+
+    /// Like [`Self::span_batch`], for log records.
+    pub log_batch: u32,
 
     /// Time from one report of all metrics to the next.
     pub metric_interval: Duration,
@@ -97,6 +114,8 @@ impl<'a> OtlpConfig<'a> {
             headers: None,
             span_delay: Duration::from_nanos(5_000_000_000),
             span_batch: 512,
+            log_delay: Duration::from_nanos(1_000_000_000),
+            log_batch: 512,
             metric_interval: Duration::from_nanos(60_000_000_000),
             timeout: Duration::from_nanos(30_000_000_000),
             request_bytes: 256 * 1024,
@@ -109,13 +128,48 @@ impl<'a> OtlpConfig<'a> {
 enum Signal {
     Spans,
     Metrics,
+    Logs,
 }
 
-/// Sends one shard's spans, or the metrics of the whole process, to an OpenTelemetry collector
-/// with OTLP over HTTP. [`Self::run`] does the work and is a task of its own.
+/// A [`Tracer`] with any clock.
+trait LogSource {
+    fn records(&self) -> u32;
+    fn poll_records(&self, count: u32, cx: &Context<'_>) -> Poll<()>;
+    fn take_logs(
+        &self,
+        tel: ShardTelemetry<'_>,
+        limit: u32,
+        scratch: &mut ByteBuf<'_>,
+        out: &mut ByteBuf<'_>,
+    ) -> Result<u32, CapError>;
+}
+
+impl<C: Clock> LogSource for RefCell<Tracer<'_, C>> {
+    fn records(&self) -> u32 {
+        self.borrow().records()
+    }
+
+    fn poll_records(&self, count: u32, cx: &Context<'_>) -> Poll<()> {
+        self.borrow_mut().poll_records(count, cx)
+    }
+
+    fn take_logs(
+        &self,
+        tel: ShardTelemetry<'_>,
+        limit: u32,
+        scratch: &mut ByteBuf<'_>,
+        out: &mut ByteBuf<'_>,
+    ) -> Result<u32, CapError> {
+        self.borrow_mut().take_logs(tel, limit, scratch, out)
+    }
+}
+
+/// Sends one shard's spans or logs, or the metrics of the whole process, to an OpenTelemetry
+/// collector with OTLP over HTTP. [`Self::run`] does the work and is a task of its own.
 ///
 /// Nothing ever waits for an exporter. While the collector does not answer, spans collect in the
-/// shard's own memory until that is full, and new ones are then counted and dropped. Metrics are
+/// shard's own memory until that is full, and new ones are then counted and dropped. Logs do the
+/// same in the ring of their [`Tracer`], whose policy decides which records are lost. Metrics are
 /// totals, so the next report makes up for one that is lost.
 ///
 /// It reports about itself as `otel.sdk.exporter.*`, but its requests get neither spans nor
@@ -124,6 +178,8 @@ pub struct OtlpExporter<'a> {
     cfg: OtlpConfig<'a>,
     signal: Signal,
     tel: ShardTelemetry<'a>,
+    /// Of an exporter of logs.
+    logs: Option<&'a dyn LogSource>,
     target: &'a str,
     headers: Headers<'a, DEFAULT_MAX_HEADERS>,
     conns: ConnPool<'a>,
@@ -161,7 +217,7 @@ impl<'a> OtlpExporter<'a> {
         tel: ShardTelemetry<'a>,
         cfg: OtlpConfig<'a>,
     ) -> Result<Self, AllocError> {
-        Self::new_in(arena, tel, cfg, Signal::Spans)
+        Self::new_in(arena, tel, cfg, Signal::Spans, None)
     }
 
     /// Sends the metrics of all shards. One shard should do that.
@@ -170,7 +226,17 @@ impl<'a> OtlpExporter<'a> {
         tel: ShardTelemetry<'a>,
         cfg: OtlpConfig<'a>,
     ) -> Result<Self, AllocError> {
-        Self::new_in(arena, tel, cfg, Signal::Metrics)
+        Self::new_in(arena, tel, cfg, Signal::Metrics, None)
+    }
+
+    /// Sends the records of `log`, and takes them out of it. Every shard that logs needs its own.
+    pub fn logs_in<C: Clock>(
+        arena: &mut Arena<'a>,
+        tel: ShardTelemetry<'a>,
+        cfg: OtlpConfig<'a>,
+        log: &'a RefCell<Tracer<'a, C>>,
+    ) -> Result<Self, AllocError> {
+        Self::new_in(arena, tel, cfg, Signal::Logs, Some(log))
     }
 
     fn new_in(
@@ -178,10 +244,17 @@ impl<'a> OtlpExporter<'a> {
         tel: ShardTelemetry<'a>,
         cfg: OtlpConfig<'a>,
         signal: Signal,
+        logs: Option<&'a dyn LogSource>,
     ) -> Result<Self, AllocError> {
         let (path, domain) = match signal {
             Signal::Spans => ("/v1/traces", &b"otlp.spans"[..]),
             Signal::Metrics => ("/v1/metrics", &b"otlp.metrics"[..]),
+            Signal::Logs => ("/v1/logs", &b"otlp.logs"[..]),
+        };
+        // Records also need room to be put together.
+        let (min_request, response) = match signal {
+            Signal::Spans | Signal::Metrics => (MIN_REQUEST_BYTES, RESPONSE_BYTES),
+            Signal::Logs => (MIN_LOGS_REQUEST_BYTES, MAX_RECORD_BYTES),
         };
         arena.section("http.otlp");
         let room = arena.alloc_uninit(cfg.prefix.len() + path.len())?;
@@ -206,12 +279,13 @@ impl<'a> OtlpExporter<'a> {
             cfg,
             signal,
             tel,
+            logs,
             target: target.into_str(),
             headers,
             conns: ConnPool::new_in(arena, conns)?,
             rng: SecureRng::from_seed(cfg.seed.derive(domain, shard)),
-            request: ByteBuf::new_in(arena, cfg.request_bytes.max(MIN_REQUEST_BYTES))?,
-            response: ByteBuf::new_in(arena, RESPONSE_BYTES)?,
+            request: ByteBuf::new_in(arena, cfg.request_bytes.max(min_request))?,
+            response: ByteBuf::new_in(arena, response)?,
             quiet_until: Instant::EPOCH,
         })
     }
@@ -225,12 +299,12 @@ impl<'a> OtlpExporter<'a> {
         C: Clock + ?Sized,
     {
         match self.signal {
-            Signal::Spans => {
-                while self.wait_for_spans(io.ctx, stop).await {
-                    self.send_spans(&io, stop).await;
+            Signal::Spans | Signal::Logs => {
+                while self.wait_for_batch(io.ctx, stop).await {
+                    self.send_batches(&io, stop).await;
                 }
 
-                self.send_spans(&io, stop).await;
+                self.send_batches(&io, stop).await;
             }
             Signal::Metrics => {
                 let started = unix_nanos(io.clock.unix_now());
@@ -248,35 +322,63 @@ impl<'a> OtlpExporter<'a> {
         self.conns.close_all_idle(io.ctx, io.io_pool).await;
     }
 
-    /// Waits for a full batch, but not longer than a span may have to wait. Returns false if
-    /// `stop` is set.
-    async fn wait_for_spans(&self, ctx: ShardCtx<'_>, stop: Option<&AtomicBool>) -> bool {
-        let due = ctx.now().saturating_add(self.cfg.span_delay);
-        let full = poll_fn(|cx| self.tel.poll_spans(self.cfg.span_batch, cx));
+    /// How many go into one request, and how long to wait for them.
+    const fn batch(&self) -> (u32, Duration) {
+        let (batch, delay) = match self.signal {
+            Signal::Logs => (self.cfg.log_batch, self.cfg.log_delay),
+            _ => (self.cfg.span_batch, self.cfg.span_delay),
+        };
+        (if batch == 0 { 1 } else { batch }, delay)
+    }
+
+    /// Waits for a full batch, but not longer than a span or record may have to wait. Returns
+    /// false if `stop` is set.
+    async fn wait_for_batch(&self, ctx: ShardCtx<'_>, stop: Option<&AtomicBool>) -> bool {
+        let (batch, delay) = self.batch();
+        let due = ctx.now().saturating_add(delay);
+        let full = poll_fn(|cx| {
+            if let Some(logs) = self.logs {
+                return logs.poll_records(batch, cx);
+            }
+
+            self.tel.poll_spans(batch, cx)
+        });
         let _ = race(full, sleep_until(ctx, due, stop)).await;
         !is_set(stop)
     }
 
-    /// Sends the spans that have finished by now.
-    async fn send_spans<F, C>(&mut self, io: &PoolIo<'_, '_, '_, F, C>, stop: Option<&AtomicBool>)
+    /// Sends the spans that have finished by now, or the records that have been written.
+    async fn send_batches<F, C>(&mut self, io: &PoolIo<'_, '_, '_, F, C>, stop: Option<&AtomicBool>)
     where
         F: DnsSocketFactory + ?Sized,
         C: Clock + ?Sized,
     {
-        let mut left = self.tel.finished_spans();
+        let (batch, _) = self.batch();
+        let mut left = match self.logs {
+            Some(logs) => logs.records(),
+            None => self.tel.finished_spans(),
+        };
         while left > 0 && sleep_until(io.ctx, self.quiet_until, stop).await {
             self.request.clear();
-            let batch = left.min(self.cfg.span_batch.max(1));
-            let (now, unix_now) = (io.ctx.now(), io.clock.unix_now());
-            let taken = self.tel.take_spans(batch, now, unix_now, &mut self.request);
+            let limit = left.min(batch);
+            let now = io.ctx.now();
+            let taken = if let Some(logs) = self.logs {
+                logs.take_logs(self.tel, limit, &mut self.response, &mut self.request)
+            } else {
+                let unix_now = io.clock.unix_now();
+                self.tel.take_spans(limit, now, unix_now, &mut self.request)
+            };
             let Ok(taken) = taken else {
-                // Not one span fits behind the resource. That will not change, but whoever
-                // waits for this shard should not notice.
+                // Not one fits behind the resource. That will not change, but whoever waits for
+                // this shard should not notice.
                 let _ = sleep_until(io.ctx, now.saturating_add(ATTEMPT_TIMEOUT), stop).await;
                 return;
             };
+            if taken == 0 {
+                return;
+            }
 
-            left -= taken;
+            left = left.saturating_sub(taken);
             if !self.export(io, taken, stop).await && is_set(stop) {
                 return;
             }
@@ -303,8 +405,8 @@ impl<'a> OtlpExporter<'a> {
         }
     }
 
-    /// Sends the request until the collector takes it or it is time to give up. `count` spans or
-    /// data points are in it. Returns whether they have arrived.
+    /// Sends the request until the collector takes it or it is time to give up. `count` spans,
+    /// data points, or log records are in it. Returns whether they have arrived.
     async fn export<F, C>(
         &mut self,
         io: &PoolIo<'_, '_, '_, F, C>,
@@ -359,6 +461,7 @@ impl<'a> OtlpExporter<'a> {
         let counter = match self.signal {
             Signal::Spans => SPAN_EXPORTER_EXPORTED,
             Signal::Metrics => METRIC_EXPORTER_EXPORTED,
+            Signal::Logs => LOG_EXPORTER_EXPORTED,
         };
         let count = u64::from(count);
         let rejected = if last.error == 0 {

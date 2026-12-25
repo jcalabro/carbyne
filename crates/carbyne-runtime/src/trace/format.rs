@@ -3,7 +3,9 @@
 use carbyne_bytes::ByteBuf;
 use carbyne_collections::CapError;
 
-use super::record::{DecodeError, FieldValue, Level, RecordView, decode_record};
+use super::record::{
+    DecodeError, FieldValue, Level, RecordView, TRACE_KEYS, decode_record, trace_ids,
+};
 
 /// Output encoding selected for [`super::Tracer::drain_with_format`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -131,9 +133,12 @@ pub fn format_record_json(rec: &RecordView<'_>, buf: &mut ByteBuf<'_>) -> Result
         let _ = buf.put_slice(rec.level.as_str().as_bytes())?;
         buf.put_u8(b'"')?;
 
-        if let Some(span) = rec.span {
-            let _ = buf.put_slice(b",\"span\":")?;
-            let _ = buf.put_dec_u64(span.get())?;
+        if !rec.trace.is_none() {
+            for (key, id) in TRACE_KEYS.iter().zip(trace_ids(&rec.trace.traceparent())) {
+                for part in [",\"", key, "\":\"", id, "\""] {
+                    let _ = buf.put_slice(part.as_bytes())?;
+                }
+            }
         }
 
         if !rec.target.is_empty() {
@@ -273,9 +278,12 @@ pub fn format_record_console(
             let _ = buf.put_slice(level_plain_padded(rec.level))?;
         }
 
-        if let Some(span) = rec.span {
-            let _ = buf.put_slice(b" #")?;
-            let _ = buf.put_dec_u64(span.get())?;
+        if !rec.trace.is_none() {
+            let traceparent = rec.trace.traceparent();
+            let [trace_id, span_id, _] = trace_ids(&traceparent);
+            for part in [" #", trace_id, "-", span_id] {
+                let _ = buf.put_slice(part.as_bytes())?;
+            }
         }
 
         if !rec.target.is_empty() {

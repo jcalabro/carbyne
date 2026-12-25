@@ -13,6 +13,7 @@ use carbyne_net::{
     PrefixLenError, RawSockAddrError, SockAddrIn, SockAddrIn6, SockAddrStorage, SocketAddr,
     SocketAddrV4, SocketAddrV6,
 };
+use carbyne_ops::TraceContext;
 use carbyne_path::ArenaPathExt;
 use carbyne_path::{
     Component, DirFd, FileMode, FilePath, OpenFlags, OpenHow, OpenHowError, PathBuf, PathError,
@@ -22,10 +23,14 @@ use carbyne_rand::{Rng, Seed};
 use carbyne_runtime::ArenaRuntimeExt;
 use carbyne_runtime::trace::{
     DecodeError, EmitOutcome, Field, Level, OverflowPolicy, PopRecordError, RECORD_HEADER_LEN,
-    RECORD_VERSION, SpanId, Tracer, decode_record, format_record_str, format_record_text,
+    RECORD_VERSION, Tracer, decode_record, format_record_str, format_record_text,
 };
 use carbyne_sys::{OsError, ProcessArgs};
 use carbyne_time::{Duration, Instant, ManualClock};
+
+mod domain_logs;
+#[path = "../../carbyne-ops/tests/otlp_reader.rs"]
+mod otlp_reader;
 
 carbyne_sys::entry!(main);
 
@@ -636,12 +641,12 @@ fn test_trace_sink() -> Result<(), i32> {
 
     // Level filtering.
     check(
-        tracer.debug(None, "net", "ignored", &[]) == EmitOutcome::Filtered,
+        tracer.debug(&TraceContext::NONE, "net", "ignored", &[]) == EmitOutcome::Filtered,
         212,
     )?;
 
     check(
-        tracer.trace(None, "net", "ignored2", &[]) == EmitOutcome::Filtered,
+        tracer.trace(&TraceContext::NONE, "net", "ignored2", &[]) == EmitOutcome::Filtered,
         213,
     )?;
 
@@ -651,7 +656,7 @@ fn test_trace_sink() -> Result<(), i32> {
     )?;
 
     // Emit a rich event exercising every FieldValue variant.
-    let span = SpanId::new(42);
+    let place = TraceContext::new(0x4bf9_2f35_77b3_4da6_a3ce_929d_0e0e_4736, 42, true);
     let v4 = Ipv4Addr::new(10, 0, 0, 5);
     let v6 = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 9);
     let sa4 = SocketAddr::V4(SocketAddrV4::new(v4, 8080));
@@ -672,7 +677,7 @@ fn test_trace_sink() -> Result<(), i32> {
         Field::os_error("err", OsError::would_block()),
     ];
 
-    let out = tracer.info(span, "sim.net", "packet recv", &fields);
+    let out = tracer.info(&place, "sim.net", "packet recv", &fields);
     check(
         matches!(out, EmitOutcome::Written { bytes, evicted: 0 } if bytes > RECORD_HEADER_LEN),
         216,
@@ -695,7 +700,7 @@ fn test_trace_sink() -> Result<(), i32> {
     let rec = decode_record(frame).map_err(|_| 220)?;
     check(rec.level == Level::Info, 221)?;
     check(rec.timestamp == Instant::from_nanos(123_000_000), 222)?;
-    check(rec.span == span, 223)?;
+    check(rec.trace == place, 223)?;
     check(rec.target == "sim.net" && rec.message == "packet recv", 224)?;
     check(rec.field_count() == fields.len(), 225)?;
 
@@ -719,9 +724,10 @@ fn test_trace_sink() -> Result<(), i32> {
     check(n1 == n2 && text_buf.as_bytes() == text_str.as_bytes(), 231)?;
 
     check(
-        text_str
-            .as_str()
-            .starts_with("ts=123000000 level=INFO span=42 target=sim.net msg=\"packet recv\" "),
+        text_str.as_str().starts_with(
+            "ts=123000000 level=INFO trace_id=4bf92f3577b34da6a3ce929d0e0e4736 \
+                 span_id=000000000000002a trace_flags=01 target=sim.net msg=\"packet recv\" ",
+        ),
         232,
     )?;
 
@@ -730,7 +736,7 @@ fn test_trace_sink() -> Result<(), i32> {
     let mut dropped = false;
     for seq in 0u64..100 {
         let _ = clock.advance(Duration::NANOSECOND);
-        match tracer.error(None, "t", "m", &[Field::u64("seq", seq)]) {
+        match tracer.error(&TraceContext::NONE, "t", "m", &[Field::u64("seq", seq)]) {
             EmitOutcome::Written { .. } => filled += 1,
             EmitOutcome::Dropped => {
                 dropped = true;
@@ -747,7 +753,7 @@ fn test_trace_sink() -> Result<(), i32> {
     let mut total_evicted = 0usize;
     for seq in 100u64..150 {
         let _ = clock.advance(Duration::NANOSECOND);
-        match tracer.warn(None, "t", "evict", &[Field::u64("seq", seq)]) {
+        match tracer.warn(&TraceContext::NONE, "t", "evict", &[Field::u64("seq", seq)]) {
             EmitOutcome::Written { evicted, .. } => total_evicted += evicted,
             _ => return Err(235),
         }
@@ -771,13 +777,13 @@ fn test_trace_sink() -> Result<(), i32> {
     let big_msg = [b'x'; 600];
     let big_str = core::str::from_utf8(&big_msg).map_err(|_| 241)?;
     check(
-        tracer.error(None, "t", big_str, &[]) == EmitOutcome::TooLarge,
+        tracer.error(&TraceContext::NONE, "t", big_str, &[]) == EmitOutcome::TooLarge,
         242,
     )?;
 
     // drain_formatted partial flush without losing records.
     for i in 0u64..6 {
-        let _ = tracer.info(None, "d", "line", &[Field::u64("i", i)]);
+        let _ = tracer.info(&TraceContext::NONE, "d", "line", &[Field::u64("i", i)]);
     }
 
     let mut small_out_raw = [const { MaybeUninit::<u8>::uninit() }; 90];
@@ -928,7 +934,7 @@ fn test_deterministic_fuzz() -> Result<(), i32> {
     for step in 0..(iters / 2) {
         let _ = clock.advance(Duration::NANOSECOND);
         let _ = tracer.info(
-            SpanId::new(step as u64 + 1),
+            &TraceContext::new(1, step as u64 + 1, true),
             "fz",
             "ev",
             &[Field::u64("k", rng.next_u64())],
@@ -963,7 +969,7 @@ fn run_prefaulted_tracer_pass(
     for i in 0u64..1000 {
         let _ = clock.advance(Duration::MICROSECOND);
         let _ = tracer.info(
-            SpanId::new(i + 1),
+            &TraceContext::new(1, i + 1, true),
             "pf",
             "steady",
             &[
@@ -1075,7 +1081,7 @@ fn test_guard_page_boundaries(args: &ProcessArgs) -> Result<(), i32> {
         OverflowPolicy::DropOldest,
     )
     .map_err(|_| 294)?;
-    let _ = tracer.info(None, "miri", "ok", &[Field::u64("x", 7)]);
+    let _ = tracer.info(&TraceContext::NONE, "miri", "ok", &[Field::u64("x", 7)]);
     let mut scratch = [0u8; 128];
     let f = tracer
         .pop_record_bytes(&mut scratch)
@@ -1275,7 +1281,7 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
         .carve_tracer(2048, &clock, Level::Trace, OverflowPolicy::DropOldest)
         .map_err(|_| 351)?;
     let _ = tracer.info(
-        SpanId::new(9),
+        &TraceContext::new(9, 9, false),
         "bad target\nforged=1",
         "nul=\x00 ansi=\x1b[31m del=\x7f utf8=λ",
         &[Field::str("bad key=x\n", "v\x0b\x0c"), Field::u64("", 1)],
@@ -1309,7 +1315,7 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
     )
     .ok_or(359)?;
     let EmitOutcome::Written { bytes: flen1, .. } = sm_tr.info(
-        None,
+        &TraceContext::NONE,
         "a",
         "fake_\x18\x00\x01\x03_hdr",
         &[Field::u64("k", 1)],
@@ -1317,7 +1323,12 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
         return Err(360);
     };
 
-    let _ = sm_tr.info(None, "b", "second_frame", &[Field::u64("k", 2)]);
+    let _ = sm_tr.info(
+        &TraceContext::NONE,
+        "b",
+        "second_frame",
+        &[Field::u64("k", 2)],
+    );
     // Consume 1 byte (splitting the u16 header!) then 10 more bytes of frame 1.
     check(sm_tr.consume_raw_bytes(1) == 1, 361)?;
     check(sm_tr.consume_raw_bytes(10) == 10, 361)?;
@@ -1335,10 +1346,20 @@ fn test_audit_regressions(args: &ProcessArgs) -> Result<(), i32> {
     check(drained == 1 && sm_tr.is_empty(), 365)?;
 
     // Also test DropOldest while a partial frame is at head:
-    let _ = sm_tr.info(None, "a", "partial_victim", &[Field::u64("k", 10)]);
+    let _ = sm_tr.info(
+        &TraceContext::NONE,
+        "a",
+        "partial_victim",
+        &[Field::u64("k", 10)],
+    );
     let _ = sm_tr.consume_raw_bytes(7);
     for seq in 0..8u64 {
-        let _ = sm_tr.info(None, "b", "wrap_survivor", &[Field::u64("k", seq)]);
+        let _ = sm_tr.info(
+            &TraceContext::NONE,
+            "b",
+            "wrap_survivor",
+            &[Field::u64("k", seq)],
+        );
     }
 
     tb.clear();
@@ -1390,7 +1411,7 @@ fn test_slog_json_and_console() -> Result<(), i32> {
     .ok_or(380)?;
 
     let _ = tr.warn(
-        SpanId::new(7),
+        &TraceContext::new(7, 0xab, false),
         "carbyne::http",
         "bad \"quote\"\\line\n\x01",
         &[
@@ -1407,13 +1428,13 @@ fn test_slog_json_and_console() -> Result<(), i32> {
     let js = core::str::from_utf8(out.as_bytes()).map_err(|_| 383)?;
 
     check(
-        js == "{\"ts_ns\":42000,\"level\":\"WARN\",\"span\":7,\"target\":\"carbyne::http\",\"msg\":\"bad \\\"quote\\\"\\\\line\\n\\u0001\",\"status\":503,\"retry\":true,\"path\":\"/api/v1\"}\n",
+        js == "{\"ts_ns\":42000,\"level\":\"WARN\",\"trace_id\":\"00000000000000000000000000000007\",\"span_id\":\"00000000000000ab\",\"trace_flags\":\"00\",\"target\":\"carbyne::http\",\"msg\":\"bad \\\"quote\\\"\\\\line\\n\\u0001\",\"status\":503,\"retry\":true,\"path\":\"/api/v1\"}\n",
         384,
     )?;
 
     // Console plain & ANSI
     let _ = tr.info(
-        None,
+        &TraceContext::NONE,
         "net",
         "ready",
         &[Field::u64("port", 8080), Field::str("mode", "h2c")],
@@ -1431,7 +1452,12 @@ fn test_slog_json_and_console() -> Result<(), i32> {
         388,
     )?;
 
-    let _ = tr.error(None, "wal", "corrupt", &[Field::i64("code", -5)]);
+    let _ = tr.error(
+        &TraceContext::NONE,
+        "wal",
+        "corrupt",
+        &[Field::i64("code", -5)],
+    );
     out.clear();
     let n_ansi = tr.drain_console(&mut out, &mut [], true).map_err(|_| 389)?;
     check(n_ansi == 1, 390)?;
@@ -1467,6 +1493,13 @@ fn main(args: ProcessArgs) -> i32 {
     }
 
     if let Err(code) = test_slog_json_and_console() {
+        return carbyne_prop::fail_status("domain_suite", code);
+    }
+
+    // Miri would take half a minute for this, and the log has no unsafe code.
+    if !cfg!(miri)
+        && let Err(code) = domain_logs::test_logs_as_otlp(args)
+    {
         return carbyne_prop::fail_status("domain_suite", code);
     }
 

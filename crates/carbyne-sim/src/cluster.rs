@@ -12,7 +12,7 @@ use carbyne_io::{
 };
 use carbyne_net::SocketAddr;
 use carbyne_rand::{Rng, Seed};
-use carbyne_runtime::trace::{Field, Level, OverflowPolicy, SpanId, Tracer};
+use carbyne_runtime::trace::{Field, Level, OverflowPolicy, TraceContext, Tracer};
 use carbyne_runtime::{
     BuggifyHook, InlineSlabConfig, ShardConfig, ShardCtx, ShardExecutor, TaskExecState,
     TimerPrecision, WaitKind,
@@ -2440,9 +2440,13 @@ impl<'a> SimEngine<'a> {
             .tracer
             .clock_mut()
             .sync_global(Instant::from_nanos(at_ns));
-        let _ = self
-            .tracer
-            .emit(Level::Info, SpanId::new(1), "carbyne::sim", name, fields);
+        let _ = self.tracer.emit(
+            Level::Info,
+            &TraceContext::NONE,
+            "carbyne::sim",
+            name,
+            fields,
+        );
     }
 
     #[inline]

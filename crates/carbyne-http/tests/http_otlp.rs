@@ -1,7 +1,8 @@
-//! The OTLP exporter against a collector that fails in every way.
+//! The OTLP exporters against a collector that fails in every way.
 
 use core::cell::{Cell, RefCell};
 use core::fmt::Write;
+use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use carbyne_alloc::{Align, MemoryMap};
@@ -10,13 +11,15 @@ use carbyne_collections::InlineVec;
 use carbyne_http::{Headers, OtlpConfig, OtlpExporter, PoolIo};
 use carbyne_io::{IoPool, ShardId, StreamBuf, TcpListenerCap};
 use carbyne_ops::semconv::{
-    ErrorType, METRIC_EXPORTER_EXPORTED, SPAN_EXPORTER_EXPORTED, SPAN_PROCESSOR_PROCESSED,
+    ErrorType, LOG_EXPORTER_EXPORTED, LOG_PROCESSOR_PROCESSED, METRIC_EXPORTER_EXPORTED,
+    SPAN_EXPORTER_EXPORTED, SPAN_PROCESSOR_PROCESSED,
 };
 use carbyne_ops::{
     Label, Registry, RegistryConfig, Sampler, ShardTelemetry, SpanKind, TraceConfig, TraceContext,
 };
 use carbyne_rand::Seed;
 use carbyne_runtime::ShardCtx;
+use carbyne_runtime::trace::{Field, Level, OverflowPolicy, Tracer};
 use carbyne_sim::{SimConfig, SimEngine};
 use carbyne_sys::ProcessArgs;
 use carbyne_time::{Clock, Duration, Instant, UnixTimestamp};
@@ -49,16 +52,24 @@ enum Reply {
     HangUp,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Signal {
+    #[default]
+    Spans,
+    Metrics,
+    Logs,
+}
+
 /// What the collector got.
 #[derive(Debug, Clone, Copy, Default)]
 struct Seen {
     at_ms: u64,
     conn: u32,
-    /// Spans or data points.
+    signal: Signal,
+    /// Spans, data points, or log records.
     items: usize,
-    /// All span IDs, or the values of `jobs`, added up.
+    /// All span IDs, the values of `jobs`, or the lengths of all log messages, added up.
     sum: u64,
-    metrics: bool,
     /// When the values were read, in milliseconds since the process started.
     read_ms: u64,
     head_ok: bool,
@@ -142,19 +153,27 @@ fn parse(request: &[u8]) -> Option<Seen> {
         && has("x-key: 7")
         && head.contains("\r\nuser-agent: OTel-OTLP-Exporter-Carbyne/")
         && !head.contains("traceparent");
-    let metrics = head.starts_with("POST /otlp/v1/metrics HTTP/1.1\r\n");
+    let signal = match head.lines().next()? {
+        "POST /otlp/v1/traces HTTP/1.1" => Signal::Spans,
+        "POST /otlp/v1/metrics HTTP/1.1" => Signal::Metrics,
+        "POST /otlp/v1/logs HTTP/1.1" => Signal::Logs,
+        _ => return None,
+    };
     let mut seen = Seen {
-        metrics,
-        head_ok: head_ok && (metrics || head.starts_with("POST /otlp/v1/traces HTTP/1.1\r\n")),
+        signal,
+        head_ok,
         ..Seen::default()
     };
     let resources = Msg(body).all(1).map(Msg);
     for scope in resources.flat_map(|r| r.all(2).map(Msg)) {
         for item in scope.all(2).map(Msg) {
-            if !metrics {
-                let id = item.all(2).next()?.first_chunk()?;
-                seen.sum = seen.sum.wrapping_add(u64::from_be_bytes(*id));
+            if signal != Signal::Metrics {
                 seen.items += 1;
+                seen.sum = seen.sum.wrapping_add(if signal == Signal::Spans {
+                    u64::from_be_bytes(*item.all(2).next()?.first_chunk()?)
+                } else {
+                    Msg(item.all(5).next()?).text(1).len() as u64
+                });
                 continue;
             }
 
@@ -191,7 +210,18 @@ fn finish_spans(ctx: ShardCtx<'_>, tel: ShardTelemetry<'_>, count: usize) {
     }
 }
 
-/// One exporter of spans and one of metrics, for some simulated minutes.
+/// Writes a record for each of `lengths`, with a message that long.
+fn write_records<C: Clock>(log: &RefCell<Tracer<'_, C>>, lengths: Range<usize>) {
+    let text = [b'x'; 128];
+    for len in lengths {
+        let message = core::str::from_utf8(&text[..len]).unwrap_or("");
+        let field = Field::bool("ok", true);
+        let place = TraceContext::NONE;
+        let _ = log.borrow_mut().info(&place, "test", message, &[field]);
+    }
+}
+
+/// Exporters of spans, metrics, and logs, for some simulated minutes.
 #[allow(clippy::cast_possible_truncation)]
 pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
     // How many spans finish before the collector gets a request, and what it answers.
@@ -238,6 +268,7 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
     let mut sim = SimEngine::new_in(&mut arena, sim_cfg).map_err(|_| 1471)?;
     let (spans_ln, addr) = sim.bind_tcp_listener(0, 4318).map_err(|_| 1471)?;
     let (metrics_ln, _) = sim.bind_tcp_listener(0, 4319).map_err(|_| 1471)?;
+    let (logs_ln, _) = sim.bind_tcp_listener(0, 4321).map_err(|_| 1471)?;
     let (ctx0, pool0) = sim.shard_handles(0, ShardId::ZERO).ok_or(1471)?;
     let (ctx1, pool1) = sim.shard_handles(1, ShardId::ZERO).ok_or(1471)?;
 
@@ -257,13 +288,14 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
         tel.counter(jobs, [job]).add(job);
     }
 
-    let logs: &[Log; 2] = own.alloc_val(Default::default()).map_err(|_| 1473)?;
+    let logs: &[Log; 3] = own.alloc_val(Default::default()).map_err(|_| 1473)?;
     let sockets: &_ = own.alloc_val(sim.socket_factory(1)).map_err(|_| 1473)?;
 
     let replies: &_ = own
         .alloc_val(SCRIPT.map(|(_, reply)| reply))
         .map_err(|_| 1473)?;
-    let [mut spans_body, mut metrics_body] = [
+    let [mut spans_body, mut metrics_body, mut logs_body] = [
+        ByteBuf::new_in(&mut own, 256 * 1024).map_err(|_| 1473)?,
         ByteBuf::new_in(&mut own, 256 * 1024).map_err(|_| 1473)?,
         ByteBuf::new_in(&mut own, 256 * 1024).map_err(|_| 1473)?,
     ];
@@ -272,6 +304,13 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
     });
     let _ = sim.spawn_on(0, ShardId::ZERO, async move {
         collect(ctx0, pool0, &metrics_ln, &[], &mut metrics_body, &logs[1]).await;
+    });
+    let _ = sim.spawn_on(0, ShardId::ZERO, async move {
+        let replies = &[
+            OK,
+            Reply::Head("503 No\r\nretry-after: 20\r\ncontent-length: 0\r\n\r\n"),
+        ];
+        collect(ctx0, pool0, &logs_ln, replies, &mut logs_body, &logs[2]).await;
     });
 
     let clock: &_ = own.alloc_val(ShardClock(ctx1)).map_err(|_| 1474)?;
@@ -284,9 +323,9 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
         })
         .map_err(|_| 1474)?;
     let urls = own
-        .alloc_with(3, |_| InlineStr::<48>::new())
+        .alloc_with(4, |_| InlineStr::<48>::new())
         .map_err(|_| 1474)?;
-    for (url, port) in urls.iter_mut().zip([4318, 4319, 4320]) {
+    for (url, port) in urls.iter_mut().zip([4318, 4319, 4320, 4321]) {
         let _ = write!(url, "http://{}:{port}/otlp/", addr.ip());
     }
 
@@ -294,6 +333,7 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
         let mut cfg = OtlpConfig::new(Seed::from_u64(3), urls.get(i)?.as_str())?;
         cfg.headers = Some(headers);
         cfg.span_batch = 4;
+        cfg.log_batch = 4;
         cfg.request_bytes = 0;
         if i == 2 {
             cfg.timeout = Duration::from_secs_saturating(3);
@@ -302,13 +342,16 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
         Some(cfg)
     };
     let stop: &_ = own.alloc_val(AtomicBool::new(false)).map_err(|_| 1474)?;
-    let ended: &_ = own.alloc_val(Cell::new([0; 3])).map_err(|_| 1474)?;
-    for i in 0..3 {
+    let ended: &_ = own.alloc_val(Cell::new([0; 4])).map_err(|_| 1474)?;
+    let policy = OverflowPolicy::DropOldest;
+    let log = Tracer::new_in(&mut own, 4_096, clock, Level::Info, policy).map_err(|_| 1474)?;
+    let log: &_ = own.alloc_val(RefCell::new(log)).map_err(|_| 1474)?;
+    for i in 0..4 {
         let cfg = config(i).ok_or(1475)?;
-        let exporter = if i == 0 {
-            OtlpExporter::spans_in(&mut own, tel, cfg)
-        } else {
-            OtlpExporter::metrics_in(&mut own, tel, cfg)
+        let exporter = match i {
+            0 => OtlpExporter::spans_in(&mut own, tel, cfg),
+            3 => OtlpExporter::logs_in(&mut own, tel, cfg, log),
+            _ => OtlpExporter::metrics_in(&mut own, tel, cfg),
         };
         let exporter = exporter.map_err(|_| 1475)?;
         let exporter = own.alloc_val(exporter).map_err(|_| 1475)?;
@@ -347,7 +390,17 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
 
         let _ = ctx1.sleep(Duration::from_millis_saturating(20)).await;
         finish_spans(ctx1, tel, 7);
+        write_records(log, 106..112);
         stop.store(true, Ordering::Release);
+    });
+
+    let _ = sim.spawn_on(1, ShardId::ZERO, async move {
+        // One record waits for a second, and four go at once. The collector sends those back, and
+        // while it wants to be left alone, the oldest of a hundred more make room for the rest.
+        for lengths in [1..2, 2..6, 6..106] {
+            write_records(log, lengths);
+            let _ = ctx1.sleep(Duration::from_secs_saturating(3)).await;
+        }
     });
 
     let _ = sim.run_until(Instant::from_nanos(600_000_000_000), 4_000_000);
@@ -357,6 +410,7 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
     )?;
     check(pool1.in_use() == 0, 1477)?;
     check_requests(&logs[0].borrow(), &logs[1].borrow(), JOBS)?;
+    check_logs(&logs[2].borrow())?;
 
     let spans = |error: u64| telemetry.total(SPAN_EXPORTER_EXPORTED, [0, error]);
     for (i, (error, want)) in (0..).zip([
@@ -372,6 +426,10 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
     let processed = |error| telemetry.total(SPAN_PROCESSOR_PROCESSED, [0, error as u64]);
     check(processed(ErrorType::None) == 48, 1485)?;
     check(processed(ErrorType::QueueFull) == 4, 1486)?;
+    let records = |error| telemetry.total(LOG_PROCESSOR_PROCESSED, [0, error as u64]);
+    check(records(ErrorType::None) == 47, 1465)?;
+    check(records(ErrorType::QueueFull) == 64, 1466)?;
+    check(telemetry.total(LOG_EXPORTER_EXPORTED, [2, 0]) == 47, 1467)?;
     let points = |error| telemetry.total(METRIC_EXPORTER_EXPORTED, [1, error as u64]);
     let arrived: usize = logs[1].borrow().iter().map(|seen| seen.items).sum();
     check(points(ErrorType::None) == arrived as u64, 1487)?;
@@ -385,6 +443,31 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
     check(sum_samples(page, took, &refused) == 1, 1491)?;
     // Its own requests are not observed.
     check(!page.contains("\nhttp_client_"), 1492)
+}
+
+/// The message of a record says how long it is, so sums tell which records are in a request.
+fn check_logs(logs: &[Seen]) -> Result<(), i32> {
+    let sum = |lengths: Range<u64>| (lengths.end - lengths.start, lengths.sum());
+    let before = [(1_000, sum(1..2)), (3_000, sum(2..6)), (23_000, sum(2..6))];
+    // A record takes 25 bytes and its message, so the last 36 of the hundred fit in the ring.
+    let kept = (70..106).step_by(4).map(|at| (23_000, sum(at..at + 4)));
+    let last = [(369_000, sum(106..110)), (369_000, sum(110..112))];
+    let mut want = before.into_iter().chain(kept).chain(last);
+    for seen in logs {
+        let (due, (items, lengths)) = want.next().ok_or(1468)?;
+        let ok = (due..due + 300).contains(&seen.at_ms)
+            && (seen.items as u64, seen.sum) == (items, lengths)
+            && seen.head_ok
+            && seen.signal == Signal::Logs;
+        if !ok {
+            let mut line = InlineStr::<128>::new();
+            let _ = writeln!(line, "logs: {seen:?}");
+            let _ = carbyne_sys::write_stderr_all(line.as_bytes());
+            return Err(1469);
+        }
+    }
+
+    check(want.next().is_none(), 1468)
 }
 
 fn check_requests(spans: &[Seen], metrics: &[Seen], jobs: u64) -> Result<(), i32> {
@@ -417,7 +500,7 @@ fn check_requests(spans: &[Seen], metrics: &[Seen], jobs: u64) -> Result<(), i32
             && seen.items == items
             && (seen.sum == before.sum) == again
             && seen.head_ok
-            && !seen.metrics;
+            && seen.signal == Signal::Spans;
         if !ok {
             let mut line = InlineStr::<128>::new();
             let _ = writeln!(line, "request {i}: {seen:?}");
@@ -446,7 +529,7 @@ fn check_requests(spans: &[Seen], metrics: &[Seen], jobs: u64) -> Result<(), i32
         for seen in report {
             check((due..due + 300).contains(&seen.at_ms), 1498)?;
             check((due..=seen.at_ms).contains(&seen.read_ms), 1498)?;
-            check(seen.head_ok && seen.metrics, 1499)?;
+            check(seen.head_ok && seen.signal == Signal::Metrics, 1499)?;
         }
     }
 

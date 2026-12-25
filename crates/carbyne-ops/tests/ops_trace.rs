@@ -438,6 +438,7 @@ fn check_span(raw: &[u8], builtin: bool, want: &Want<'_>, mono_start: u64) -> Re
         let same = match value {
             None => got.is_none() && span.all(9).all(|kv| Msg(kv).text(1) != *key),
             Some(AttrValue::Str(s)) => got == Some((1, Value::Bytes(s.as_bytes()))),
+            Some(AttrValue::Bytes(b)) => got == Some((7, Value::Bytes(b))),
             Some(AttrValue::Bool(b)) => got == Some((2, Value::Int(u64::from(b)))),
             Some(AttrValue::Int(i)) => got == Some((3, Value::Int(i.cast_unsigned()))),
             Some(AttrValue::Float(f)) => got == Some((4, Value::Fixed64(f.to_bits()))),
@@ -498,25 +499,28 @@ fn check_request(raw: &[u8], want: &[Want<'_>], mono_start: u64) -> Result<usize
 
 fn random_value(rng: &mut PropRng) -> AttrValue<'static> {
     let len = rng.range_usize(TEXT.len() + 1);
-    match rng.range_u64(6) {
+    match rng.range_u64(7) {
         0 => rng.next_bool().into(),
+        3 => AttrValue::Bytes(&TEXT.as_bytes()[..len]),
         1 => rng.next_u64().cast_signed().into(),
         2 => AttrValue::Float(f64::from_bits(rng.next_u64() >> 2)),
         _ => TEXT[..len].into(),
     }
 }
 
-/// Bytes that a protobuf `KeyValue` takes here, by the rules of the format. Both messages
-/// inside it have lengths of two bytes.
+/// Bytes that a protobuf `KeyValue` takes, by the rules of the format.
 fn attribute_bytes(key: &str, value: &AttrValue<'_>) -> usize {
     let varint = |v: u64| (64 - (v | 1).leading_zeros() as usize).div_ceil(7);
     let value = match value {
         AttrValue::Str(s) => 1 + varint(s.len() as u64) + s.len(),
+        AttrValue::Bytes(b) => 1 + varint(b.len() as u64) + b.len(),
         AttrValue::Bool(_) => 2,
         AttrValue::Int(i) => 1 + varint(i.cast_unsigned()),
         AttrValue::Float(_) => 9,
     };
-    3 + (2 + key.len()) + 3 + value
+    let any_value = 1 + varint(value as u64) + value;
+    let whole = 2 + key.len() + any_value;
+    1 + varint(whole as u64) + whole
 }
 
 /// Random spans, open side by side, come out in the order they ended with exactly what was put

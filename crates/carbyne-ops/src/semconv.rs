@@ -134,7 +134,11 @@ pub const BUFFER_STATES: [&str; 2] = ["idle", "used"];
 pub const FILE_OPERATIONS: [&str; 5] = ["read", "write", "sync", "open", "_OTHER"];
 
 /// Values of `otel.component.type` for exporters, by index.
-pub const EXPORTERS: [&str; 2] = ["otlp_http_span_exporter", "otlp_http_metric_exporter"];
+pub const EXPORTERS: [&str; 3] = [
+    "otlp_http_span_exporter",
+    "otlp_http_metric_exporter",
+    "otlp_http_log_exporter",
+];
 
 /// Default buckets of `carbyne.runtime.tick.duration`. A tick should take microseconds.
 pub const TICK_BOUNDS: [Duration; 14] = [
@@ -169,7 +173,7 @@ const DIRECTION: Label = Label::one_of("network.io.direction", &IO_DIRECTIONS);
 const EXPORTER: Label = Label::one_of("otel.component.type", &EXPORTERS);
 const EXPORT_ERROR: Label = Label::one_of_or_code("error.type", &ErrorType::NAMES, 999);
 
-pub(crate) const BUILTIN: [Builtin; 27] = [
+pub(crate) const BUILTIN: [Builtin; 29] = [
     Builtin {
         name: "http.server.request.duration",
         unit: "s",
@@ -377,6 +381,23 @@ pub(crate) const BUILTIN: [Builtin; 27] = [
         kind: Kind::Histogram,
         labels: &[EXPORTER, STATUS, EXPORT_ERROR],
     },
+    Builtin {
+        name: "otel.sdk.processor.log.processed",
+        unit: "{log_record}",
+        help: "Log records handed to the exporter, or dropped because the queue was full.",
+        kind: Kind::Counter,
+        labels: &[
+            Label::one_of("otel.component.type", &["batching_log_processor"]),
+            ERROR,
+        ],
+    },
+    Builtin {
+        name: "otel.sdk.exporter.log.exported",
+        unit: "{log_record}",
+        help: "Log records whose export has ended, either successfully or not.",
+        kind: Kind::Counter,
+        labels: &[EXPORTER, EXPORT_ERROR],
+    },
 ];
 
 /// Labels: method, scheme, version, status code, route, error.
@@ -462,6 +483,12 @@ pub const METRIC_EXPORTER_EXPORTED: CounterId<2> = CounterId::at(index_of(25, Ki
 /// Labels: exporter, status code, error.
 pub const EXPORTER_DURATION: HistogramId<Duration, 3> =
     HistogramId::at(index_of(26, Kind::Histogram, 3));
+
+/// Labels: always 0, error.
+pub const LOG_PROCESSOR_PROCESSED: CounterId<2> = CounterId::at(index_of(27, Kind::Counter, 2));
+
+/// Labels: exporter, error.
+pub const LOG_EXPORTER_EXPORTED: CounterId<2> = CounterId::at(index_of(28, Kind::Counter, 2));
 
 /// `index` as a metric number. Fails the build if its entry in [`BUILTIN`] differs from the
 /// type of the constant that names it.

@@ -67,6 +67,22 @@ impl<'a> TraceContext<'a> {
         })
     }
 
+    /// The place of the span `span_id` in the trace `trace_id`, such as from a log record. Gives
+    /// [`Self::NONE`] if either is zero.
+    #[must_use]
+    pub const fn new(trace_id: u128, span_id: u64, sampled: bool) -> Self {
+        if trace_id == 0 || span_id == 0 {
+            return Self::NONE;
+        }
+
+        Self {
+            trace_id: halves(trace_id),
+            span_id,
+            sampled,
+            ..Self::NONE
+        }
+    }
+
     #[allow(clippy::cast_possible_truncation)]
     fn parse_ids(raw: &[u8]) -> Option<(u128, u64, bool)> {
         let version = hex(raw.get(..2)?)?;
@@ -85,22 +101,13 @@ impl<'a> TraceContext<'a> {
 
     /// Value of the `traceparent` header that makes this the parent of the next span.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
     pub fn traceparent(&self) -> [u8; 55] {
-        const fn digit(value: u8) -> u8 {
-            match value & 15 {
-                low @ 0..=9 => b'0' + low,
-                high => b'a' - 10 + high,
-            }
-        }
-
         let mut out = *b"00-00000000000000000000000000000000-0000000000000000-00";
-        for (i, byte) in out.iter_mut().skip(3).take(32).enumerate() {
-            *byte = digit((self.trace_id() >> (124 - 4 * i)) as u8);
-        }
-
-        for (i, byte) in out.iter_mut().skip(36).take(16).enumerate() {
-            *byte = digit((self.span_id >> (60 - 4 * i)) as u8);
+        let [high, low] = self.trace_id;
+        for (at, id) in [(3, high), (19, low), (36, self.span_id)] {
+            if let Some(digits) = out.get_mut(at..at + 16) {
+                digits.copy_from_slice(&hex_digits(id));
+            }
         }
 
         out[54] += u8::from(self.sampled);
@@ -154,6 +161,21 @@ impl<'a> TraceContext<'a> {
 #[allow(clippy::cast_possible_truncation)]
 const fn halves(trace_id: u128) -> [u64; 2] {
     [(trace_id >> 64) as u64, trace_id as u64]
+}
+
+/// `value` as 16 lowercase hexadecimal digits, eight of them at a time.
+fn hex_digits(value: u64) -> [u8; 16] {
+    let eight = |half: u64| {
+        // One digit per byte.
+        let x = (half << 16 | half) & 0x0000_ffff_0000_ffff;
+        let x = (x << 8 | x) & 0x00ff_00ff_00ff_00ff;
+        let x = (x << 4 | x) & 0x0f0f_0f0f_0f0f_0f0f;
+        // One for each digit over nine, which adding six carries into the upper half.
+        let letters = (x + 0x0606_0606_0606_0606) >> 4 & 0x0101_0101_0101_0101;
+        x + 0x3030_3030_3030_3030 + letters * u64::from(b'a' - b'0' - 10)
+    };
+    let digits = u128::from(eight(value >> 32)) << 64 | u128::from(eight(value & 0xffff_ffff));
+    digits.to_be_bytes()
 }
 
 /// Lowercase hex digits as a number.
@@ -280,10 +302,11 @@ pub enum SpanKind {
     Consumer = 5,
 }
 
-/// Value of a span's attribute.
+/// Value of an attribute of a span or log record.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AttrValue<'a> {
     Str(&'a str),
+    Bytes(&'a [u8]),
     Bool(bool),
     Int(i64),
     Float(f64),
@@ -802,7 +825,7 @@ impl SpanRecord<'_> {
         }
     }
 
-    /// Bytes left for attributes. One takes up to 12 bytes besides its key and text. Another 128
+    /// Bytes left for attributes. One takes up to 11 bytes besides its key and text. Another 128
     /// bytes are kept free until the span has its name.
     #[must_use]
     pub fn room(&self) -> usize {

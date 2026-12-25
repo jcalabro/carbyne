@@ -20,7 +20,7 @@
 //! - [`semconv`]: the metrics carbyne's own clients and servers report.
 //! - [`exposition`]: Prometheus text and `OpenMetrics` output of a registry.
 //! - [`trace`]: W3C trace context, sampling, and per-shard [`SpanRecord`]s.
-//! - [`otlp`]: metrics and spans as OpenTelemetry Protocol requests.
+//! - [`otlp`]: metrics, spans, and log records as OpenTelemetry Protocol requests.
 //! - [`hist`]: Sub-bucketed, mergeable [`HdrHist`] (`O(1)` integer recording, exact quantiles).
 //! - [`ewma`]: [`Ewma`] moving average.
 //! - [`ratelimit`]: Deterministic [`Gcra`] and [`TokenBucket`] rate limiters (explicit `Instant`).
@@ -49,7 +49,7 @@ pub use metrics::{
     Counter, CounterId, Gauge, GaugeId, Histogram, HistogramId, LATENCY_BOUNDS, Label, MAX_SERIES,
     Registry, RegistryConfig, RegistryError, Sample, ShardTelemetry, Telemetry,
 };
-pub use otlp::MetricsExport;
+pub use otlp::{Attributes, LogRecord, LogsRequest, MetricsExport};
 pub use ratelimit::{Gcra, LimitRejection, RateLimitError, TokenBucket};
 pub use trace::{AttrValue, Sampler, SpanKind, SpanRecord, TraceConfig, TraceContext};
 

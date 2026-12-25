@@ -61,6 +61,11 @@ pub(crate) fn varint(out: &mut impl Sink, mut value: u64) -> Result<(), CapError
     out.put(raw.get(..len).unwrap_or(&raw))
 }
 
+/// Bytes that [`varint`] takes for `value`.
+const fn varint_len(value: usize) -> usize {
+    (value | 1).ilog2() as usize / 7 + 1
+}
+
 #[inline]
 fn tag(out: &mut impl Sink, field: u32, wire: u32) -> Result<(), CapError> {
     varint(out, u64::from(field << 3 | wire))
@@ -173,9 +178,17 @@ pub(crate) fn attribute(
 ) -> Result<(), CapError> {
     match value {
         AttrValue::Str(s) => joined_attribute(out, field, key, &[s.as_bytes()]),
-        AttrValue::Bool(b) => key_value(out, field, key, |out| uint(out, 2, u64::from(b))),
-        AttrValue::Int(i) => key_value(out, field, key, |out| uint(out, 3, i.cast_unsigned())),
-        AttrValue::Float(f) => key_value(out, field, key, |out| double(out, 4, f)),
+        AttrValue::Bytes(b) => {
+            let len = text_len(b.len());
+            key_value(out, field, key, len, |out| text(out, 7, &[b]))
+        }
+        AttrValue::Bool(b) => key_value(out, field, key, 2, |out| uint(out, 2, u64::from(b))),
+        AttrValue::Int(i) => {
+            let i = i.cast_unsigned();
+            let len = 1 + (i | 1).ilog2() as usize / 7 + 1;
+            key_value(out, field, key, len, |out| uint(out, 3, i))
+        }
+        AttrValue::Float(f) => key_value(out, field, key, 9, |out| double(out, 4, f)),
     }
 }
 
@@ -186,19 +199,36 @@ pub(crate) fn joined_attribute(
     key: &str,
     parts: &[&[u8]],
 ) -> Result<(), CapError> {
-    key_value(out, field, key, |out| text(out, 1, parts))
+    let len = text_len(parts.iter().map(|p| p.len()).sum());
+    key_value(out, field, key, len, |out| text(out, 1, parts))
 }
 
+/// Bytes of a string field with a string of `len` bytes.
+const fn text_len(len: usize) -> usize {
+    1 + varint_len(len) + len
+}
+
+/// A `KeyValue` whose value consists of the `len` bytes that `value` writes.
 fn key_value<S: Sink>(
     out: &mut S,
     field: u32,
     key: &str,
+    len: usize,
     value: impl FnOnce(&mut S) -> Result<(), CapError>,
 ) -> Result<(), CapError> {
-    message(out, field, |out| {
-        text(out, 1, &[key.as_bytes()])?;
-        message(out, 2, value)
-    })
+    tag(out, field, LEN)?;
+    varint(out, (text_len(key.len()) + text_len(len)) as u64)?;
+    text(out, 1, &[key.as_bytes()])?;
+    tag(out, 2, LEN)?;
+    varint(out, len as u64)?;
+    value(out)
+}
+
+/// An `AnyValue` that is a string.
+pub(crate) fn any_text(out: &mut impl Sink, field: u32, value: &str) -> Result<(), CapError> {
+    tag(out, field, LEN)?;
+    varint(out, text_len(value.len()) as u64)?;
+    text(out, 1, &[value.as_bytes()])
 }
 
 /// Reads one field of a message: its number, its value if that is an integer, its bytes if it

@@ -1,18 +1,24 @@
 use core::fmt;
-use core::num::NonZeroU64;
 use core::str;
 
 use carbyne_bytes::{ByteBuf, ByteReader, FixedStr, str_from_utf8_fast};
 use carbyne_collections::CapError;
 use carbyne_net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use carbyne_ops::TraceContext;
 use carbyne_sys::OsError;
 use carbyne_time::{Duration, Instant};
 
 /// Binary record format version.
-pub const RECORD_VERSION: u8 = 1;
+pub const RECORD_VERSION: u8 = 2;
 
 /// Fixed binary header size in bytes.
-pub const RECORD_HEADER_LEN: usize = 24;
+pub const RECORD_HEADER_LEN: usize = 16;
+
+/// Set in the byte of the level if the header is followed by a place in a trace.
+const TRACED: u8 = 0x80;
+
+/// Size of that: the trace ID, the span ID, and whether the span is sampled.
+const TRACE_LEN: usize = 25;
 
 const TAG_U64: u8 = 1;
 const TAG_I64: u8 = 2;
@@ -68,28 +74,6 @@ impl Level {
 impl fmt::Display for Level {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.pad(self.as_str())
-    }
-}
-
-/// Non-zero span identifier for correlating related trace events.
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SpanId(NonZeroU64);
-
-impl SpanId {
-    #[must_use]
-    #[inline]
-    pub const fn new(raw: u64) -> Option<Self> {
-        match NonZeroU64::new(raw) {
-            Some(nz) => Some(Self(nz)),
-            None => None,
-        }
-    }
-
-    #[must_use]
-    #[inline]
-    pub const fn get(self) -> u64 {
-        self.0.get()
     }
 }
 
@@ -254,7 +238,8 @@ impl core::error::Error for DecodeError {}
 pub struct RecordView<'a> {
     pub level: Level,
     pub timestamp: Instant,
-    pub span: Option<SpanId>,
+    /// [`TraceContext::NONE`] if the event is not part of a trace.
+    pub trace: TraceContext<'static>,
     pub target: &'a str,
     pub message: &'a str,
     field_count: u8,
@@ -299,9 +284,20 @@ impl<'a> Iterator for FieldIter<'a> {
     }
 }
 
-/// Validates and decodes a complete binary trace record frame without allocation.
-pub fn decode_record(frame: &[u8]) -> Result<RecordView<'_>, DecodeError> {
-    let mut r = ByteReader::new(frame);
+/// A record up to its fields.
+struct Head<'a> {
+    level: Level,
+    mono_nanos: u64,
+    trace: TraceContext<'static>,
+    target: &'a str,
+    message: &'a str,
+    field_count: u8,
+}
+
+/// Reads the head of `frame`. `r` must be at its beginning, and is at the first field afterwards.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn decode_head<'a>(r: &mut ByteReader<'a>, frame: &[u8]) -> Result<Head<'a>, DecodeError> {
     let frame_len = usize::from(r.read_u16_le().ok_or(DecodeError::Truncated)?);
     if frame_len < RECORD_HEADER_LEN || frame_len != frame.len() {
         return Err(DecodeError::FrameLengthMismatch);
@@ -313,22 +309,48 @@ pub fn decode_record(frame: &[u8]) -> Result<RecordView<'_>, DecodeError> {
     }
 
     let raw_level = r.read_u8().ok_or(DecodeError::Truncated)?;
-    let level = Level::from_u8(raw_level).ok_or(DecodeError::InvalidLevel(raw_level))?;
+    let level = Level::from_u8(raw_level & !TRACED).ok_or(DecodeError::InvalidLevel(raw_level))?;
     let mono_nanos = r.read_u64_le().ok_or(DecodeError::Truncated)?;
-    let raw_span = r.read_u64_le().ok_or(DecodeError::Truncated)?;
     let target_len = usize::from(r.read_u8().ok_or(DecodeError::Truncated)?);
     let msg_len = usize::from(r.read_u16_le().ok_or(DecodeError::Truncated)?);
     let field_count = r.read_u8().ok_or(DecodeError::Truncated)?;
+
+    let trace = if raw_level & TRACED == 0 {
+        TraceContext::NONE
+    } else {
+        let trace_id = r.read_array::<16>().ok_or(DecodeError::Truncated)?;
+        let span_id = r.read_u64_le().ok_or(DecodeError::Truncated)?;
+        let sampled = match r.read_u8().ok_or(DecodeError::Truncated)? {
+            0 => false,
+            1 => true,
+            other => return Err(DecodeError::InvalidBool(other)),
+        };
+        TraceContext::new(u128::from_le_bytes(trace_id), span_id, sampled)
+    };
 
     let target_bytes = r.read_exact(target_len).ok_or(DecodeError::Truncated)?;
     let target = str_from_utf8_fast(target_bytes).map_err(|_| DecodeError::InvalidUtf8)?;
     let msg_bytes = r.read_exact(msg_len).ok_or(DecodeError::Truncated)?;
     let message = str_from_utf8_fast(msg_bytes).map_err(|_| DecodeError::InvalidUtf8)?;
+    Ok(Head {
+        level,
+        mono_nanos,
+        trace,
+        target,
+        message,
+        field_count,
+    })
+}
+
+/// Validates and decodes a complete binary trace record frame without allocation.
+pub fn decode_record(frame: &[u8]) -> Result<RecordView<'_>, DecodeError> {
+    let mut r = ByteReader::new(frame);
+    let head = decode_head(&mut r, frame)?;
 
     let fields_raw = r.as_slice();
     // Eagerly validate all field boundaries and UTF-8 so `RecordView` is guaranteed well-formed.
     let mut check_reader = ByteReader::new(fields_raw);
-    for _ in 0..field_count {
+    for _ in 0..head.field_count {
         let _ = decode_single_field(&mut check_reader)?;
     }
 
@@ -337,12 +359,12 @@ pub fn decode_record(frame: &[u8]) -> Result<RecordView<'_>, DecodeError> {
     }
 
     Ok(RecordView {
-        level,
-        timestamp: Instant::from_nanos(mono_nanos),
-        span: SpanId::new(raw_span),
-        target,
-        message,
-        field_count,
+        level: head.level,
+        timestamp: Instant::from_nanos(head.mono_nanos),
+        trace: head.trace,
+        target: head.target,
+        message: head.message,
+        field_count: head.field_count,
         fields_raw,
     })
 }
@@ -421,7 +443,12 @@ fn decode_single_field<'a>(r: &mut ByteReader<'a>) -> Result<Field<'a>, DecodeEr
 
 /// Computes the exact binary frame length for an event, returning `None` if any field exceeds limits.
 #[inline]
-pub(super) fn compute_frame_len(target: &str, msg: &str, fields: &[Field<'_>]) -> Option<usize> {
+pub(super) fn compute_frame_len(
+    trace: &TraceContext<'_>,
+    target: &str,
+    msg: &str,
+    fields: &[Field<'_>],
+) -> Option<usize> {
     if target.len() > u8::MAX as usize
         || msg.len() > u16::MAX as usize
         || fields.len() > u8::MAX as usize
@@ -429,8 +456,10 @@ pub(super) fn compute_frame_len(target: &str, msg: &str, fields: &[Field<'_>]) -
         return None;
     }
 
-    // Bounded sum: `24 + 255 + 65535 + 255 * (1 + 255 + 65538) = 16_844_129 < u32::MAX`.
+    // Bounded sum: `41 + 255 + 65535 + 255 * (1 + 255 + 65538) = 16_843_301 < u32::MAX`.
+    let trace_len = if trace.is_none() { 0 } else { TRACE_LEN };
     let mut total = RECORD_HEADER_LEN
+        .wrapping_add(trace_len)
         .wrapping_add(target.len())
         .wrapping_add(msg.len());
     for f in fields {
@@ -458,21 +487,21 @@ pub(super) const fn make_header_bytes(
     frame_len: usize,
     level: Level,
     ts: u64,
-    span_raw: u64,
+    trace: &TraceContext<'_>,
     target_len: usize,
     msg_len: usize,
     field_count: usize,
 ) -> [u8; RECORD_HEADER_LEN] {
     let fl = (frame_len as u16).to_le_bytes();
     let ts_b = ts.to_le_bytes();
-    let sp_b = span_raw.to_le_bytes();
     let ml = (msg_len as u16).to_le_bytes();
+    let traced = if trace.is_none() { 0 } else { TRACED };
 
     [
         fl[0],
         fl[1],
         RECORD_VERSION,
-        level as u8,
+        level as u8 | traced,
         ts_b[0],
         ts_b[1],
         ts_b[2],
@@ -481,19 +510,27 @@ pub(super) const fn make_header_bytes(
         ts_b[5],
         ts_b[6],
         ts_b[7],
-        sp_b[0],
-        sp_b[1],
-        sp_b[2],
-        sp_b[3],
-        sp_b[4],
-        sp_b[5],
-        sp_b[6],
-        sp_b[7],
         target_len as u8,
         ml[0],
         ml[1],
         field_count as u8,
     ]
+}
+
+/// What follows the header of an event that is part of a trace.
+#[inline]
+pub(super) fn trace_bytes(trace: &TraceContext<'_>) -> Option<[u8; TRACE_LEN]> {
+    if trace.is_none() {
+        return None;
+    }
+
+    let mut out = [0; TRACE_LEN];
+    let (trace_id, rest) = out.split_at_mut(16);
+    trace_id.copy_from_slice(&trace.trace_id().to_le_bytes());
+    let (span_id, sampled) = rest.split_at_mut(8);
+    span_id.copy_from_slice(&trace.span_id().to_le_bytes());
+    sampled.fill(u8::from(trace.is_sampled()));
+    Some(out)
 }
 
 /// Encodes an entire validated trace frame into `buf` (which has capacity `>= frame_len`).
@@ -502,12 +539,17 @@ pub(super) const fn make_header_bytes(
 pub(super) fn encode_frame_into_buf(
     buf: &mut ByteBuf<'_>,
     hdr: [u8; RECORD_HEADER_LEN],
+    trace: Option<[u8; TRACE_LEN]>,
     target: &str,
     message: &str,
     fields: &[Field<'_>],
 ) {
     let _ = buf.write_uninit(|w| {
         w.put_array(hdr)?;
+        if let Some(trace) = trace {
+            w.put_array(trace)?;
+        }
+
         w.put_slice(target.as_bytes())?;
         w.put_slice(message.as_bytes())?;
 
@@ -646,37 +688,17 @@ pub(super) fn decode_and_format_record(
     out: &mut ByteBuf<'_>,
 ) -> Result<Result<usize, CapError>, DecodeError> {
     let mut r = ByteReader::new(frame);
-    let frame_len = usize::from(r.read_u16_le().ok_or(DecodeError::Truncated)?);
-    if frame_len < RECORD_HEADER_LEN || frame_len != frame.len() {
-        return Err(DecodeError::FrameLengthMismatch);
-    }
-
-    let version = r.read_u8().ok_or(DecodeError::Truncated)?;
-    if version != RECORD_VERSION {
-        return Err(DecodeError::UnsupportedVersion(version));
-    }
-
-    let raw_level = r.read_u8().ok_or(DecodeError::Truncated)?;
-    let level = Level::from_u8(raw_level).ok_or(DecodeError::InvalidLevel(raw_level))?;
-    let mono_nanos = r.read_u64_le().ok_or(DecodeError::Truncated)?;
-    let raw_span = r.read_u64_le().ok_or(DecodeError::Truncated)?;
-    let target_len = usize::from(r.read_u8().ok_or(DecodeError::Truncated)?);
-    let msg_len = usize::from(r.read_u16_le().ok_or(DecodeError::Truncated)?);
-    let field_count = r.read_u8().ok_or(DecodeError::Truncated)?;
-
-    let target_bytes = r.read_exact(target_len).ok_or(DecodeError::Truncated)?;
-    let target = str_from_utf8_fast(target_bytes).map_err(|_| DecodeError::InvalidUtf8)?;
-    let msg_bytes = r.read_exact(msg_len).ok_or(DecodeError::Truncated)?;
-    let message = str_from_utf8_fast(msg_bytes).map_err(|_| DecodeError::InvalidUtf8)?;
+    let head = decode_head(&mut r, frame)?;
+    let field_count = head.field_count;
 
     let start = out.len();
     if write_record_prefix_buf(
         out,
-        mono_nanos,
-        level,
-        SpanId::new(raw_span),
-        target,
-        message,
+        head.mono_nanos,
+        head.level,
+        &head.trace,
+        head.target,
+        head.message,
     )
     .is_err()
     {
@@ -752,9 +774,12 @@ pub fn format_record_str(rec: &RecordView<'_>, out: &mut FixedStr<'_>) -> Result
         out.try_push_str(" level=")?;
         out.try_push_str(rec.level.as_str())?;
 
-        if let Some(span) = rec.span {
-            out.try_push_str(" span=")?;
-            out.put_dec_u64(span.get())?;
+        if !rec.trace.is_none() {
+            for (key, id) in TRACE_KEYS.iter().zip(trace_ids(&rec.trace.traceparent())) {
+                for part in [" ", key, "=", id] {
+                    out.try_push_str(part)?;
+                }
+            }
         }
 
         if !rec.target.is_empty() {
@@ -786,13 +811,24 @@ pub fn format_record_str(rec: &RecordView<'_>, out: &mut FixedStr<'_>) -> Result
     Ok(out.len().wrapping_sub(start))
 }
 
+/// Names that OpenTelemetry gives to the parts of a trace context in text logs.
+pub(super) const TRACE_KEYS: [&str; 3] = ["trace_id", "span_id", "trace_flags"];
+
+/// The trace ID, the span ID, and the flags in a `traceparent`.
+pub(super) fn trace_ids(traceparent: &[u8; 55]) -> [&str; 3] {
+    [3..35, 36..52, 53..55].map(|at| {
+        let digits = traceparent.get(at).unwrap_or(&[]);
+        str::from_utf8(digits).unwrap_or("")
+    })
+}
+
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn write_record_prefix_buf(
     buf: &mut ByteBuf<'_>,
     ts_nanos: u64,
     level: Level,
-    span: Option<SpanId>,
+    trace: &TraceContext<'_>,
     target: &str,
     message: &str,
 ) -> Result<(), CapError> {
@@ -816,9 +852,12 @@ fn write_record_prefix_buf(
         }
     }
 
-    if let Some(sp) = span {
-        let _ = buf.put_array(*b" span=")?;
-        let _ = buf.put_dec_u64(sp.get())?;
+    if !trace.is_none() {
+        for (key, id) in TRACE_KEYS.iter().zip(trace_ids(&trace.traceparent())) {
+            for part in [" ", key, "=", id] {
+                let _ = buf.put_slice(part.as_bytes())?;
+            }
+        }
     }
 
     if !target.is_empty() {
@@ -855,7 +894,7 @@ fn format_record_text_inner(rec: &RecordView<'_>, buf: &mut ByteBuf<'_>) -> Resu
         buf,
         rec.timestamp.as_nanos(),
         rec.level,
-        rec.span,
+        &rec.trace,
         rec.target,
         rec.message,
     )?;

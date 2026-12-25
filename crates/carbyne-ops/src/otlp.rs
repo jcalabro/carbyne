@@ -4,7 +4,7 @@
 
 use core::fmt;
 
-use carbyne_bytes::ByteBuf;
+use carbyne_bytes::{ByteBuf, InlineStr};
 use carbyne_collections::CapError;
 use carbyne_time::{Instant, UnixTimestamp};
 
@@ -13,12 +13,14 @@ use crate::metrics::{Kind, LabelValue, Metric, ShardTelemetry, Telemetry};
 use crate::proto::{self, Open};
 use crate::semconv::{ErrorType, SPAN_PROCESSOR_PROCESSED};
 use crate::table::MAX_TEXT_BYTES;
-use crate::trace::AttrValue;
+use crate::trace::{AttrValue, TraceContext};
 
 /// Messages that can hold a whole request: up to 256 MiB.
 type Large = Open<4>;
 
 const NANOS: f64 = 1e9;
+
+const MAX_LOGGER_BYTES: usize = 255;
 
 /// Starts a `ResourceSpans` or `ResourceMetrics` with what is known about this process. Writes
 /// nothing if it does not fit.
@@ -43,12 +45,16 @@ fn open_scope(
     tel: &Telemetry<'_>,
     builtin: bool,
 ) -> Result<Large, CapError> {
-    let open = Large::new(out, 2)?;
     let (name, version) = if builtin {
         ("carbyne", VERSION)
     } else {
         (tel.service, "")
     };
+    open_named_scope(out, name, version)
+}
+
+fn open_named_scope(out: &mut ByteBuf<'_>, name: &str, version: &str) -> Result<Large, CapError> {
+    let open = Large::new(out, 2)?;
     proto::message(out, 1, |out| {
         proto::text(out, 1, &[name.as_bytes()])?;
         proto::text(out, 2, &[version.as_bytes()])
@@ -138,6 +144,137 @@ fn put_cells(out: &mut ByteBuf<'_>, src: &[core::cell::Cell<u8>]) -> Result<(), 
     }
 
     Ok(())
+}
+
+/// One entry of a log, for [`LogsRequest::add`].
+#[derive(Debug, Clone, Copy)]
+pub struct LogRecord<'r> {
+    /// Nanoseconds since 1970.
+    pub unix_nanos: u64,
+    /// `SeverityNumber` of the OpenTelemetry log data model, from 1 (trace) to 24 (fatal).
+    pub severity: u8,
+    /// Name that the log itself uses for the severity.
+    pub level: &'r str,
+    /// The part of the program that wrote the record, in 255 bytes at most.
+    pub logger: &'r str,
+    pub message: &'r str,
+    pub trace: TraceContext<'r>,
+}
+
+/// Adds attributes to a log record.
+pub struct Attributes<'o, 'b>(&'o mut ByteBuf<'b>);
+
+impl fmt::Debug for Attributes<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Attributes").finish_non_exhaustive()
+    }
+}
+
+impl Attributes<'_, '_> {
+    #[inline]
+    pub fn add<'v>(&mut self, key: &str, value: impl Into<AttrValue<'v>>) -> Result<(), CapError> {
+        proto::attribute(self.0, 6, key, value.into())
+    }
+}
+
+/// The body of a `POST /v1/logs`, written record by record.
+#[must_use]
+pub struct LogsRequest<'o, 'b> {
+    out: &'o mut ByteBuf<'b>,
+    start: usize,
+    resource_logs: Large,
+    /// The logger of the last record, and the `ScopeLogs` it is in.
+    scope: Option<(InlineStr<MAX_LOGGER_BYTES>, Large)>,
+    count: u32,
+}
+
+impl fmt::Debug for LogsRequest<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LogsRequest")
+            .field("count", &self.count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'o, 'b> LogsRequest<'o, 'b> {
+    /// Starts a request behind whatever `out` holds.
+    pub fn new(tel: &Telemetry<'_>, out: &'o mut ByteBuf<'b>) -> Result<Self, CapError> {
+        let start = out.len();
+        let resource_logs = open_resource(out, tel)?;
+        Ok(Self {
+            out,
+            start,
+            resource_logs,
+            scope: None,
+            count: 0,
+        })
+    }
+
+    /// Adds a record with the attributes that `attributes` gives it. Fails if they do not fit,
+    /// and leaves the request as it was.
+    pub fn add(
+        &mut self,
+        record: &LogRecord<'_>,
+        attributes: impl FnOnce(&mut Attributes<'_, 'b>) -> Result<(), CapError>,
+    ) -> Result<(), CapError> {
+        let before = self.out.len();
+        self.put(record, attributes)
+            .inspect_err(|_| self.out.truncate(before))
+    }
+
+    fn put(
+        &mut self,
+        record: &LogRecord<'_>,
+        attributes: impl FnOnce(&mut Attributes<'_, 'b>) -> Result<(), CapError>,
+    ) -> Result<(), CapError> {
+        let before = self.out.len();
+        let same = |(logger, _): &(InlineStr<_>, _)| logger.as_str() == record.logger;
+        let new_scope = if self.scope.as_ref().is_some_and(same) {
+            None
+        } else {
+            let logger = InlineStr::try_from_str(record.logger)?;
+            Some((logger, open_named_scope(self.out, record.logger, "")?))
+        };
+
+        let log_record = Open::<3>::new(self.out, 2)?;
+        proto::fixed64(self.out, 1, record.unix_nanos)?;
+        proto::fixed64(self.out, 11, record.unix_nanos)?;
+        proto::uint(self.out, 2, record.severity.into())?;
+        proto::text(self.out, 3, &[record.level.as_bytes()])?;
+        proto::any_text(self.out, 5, record.message)?;
+        attributes(&mut Attributes(self.out))?;
+        if !record.trace.is_none() {
+            proto::fixed32(self.out, 8, record.trace.is_sampled().into())?;
+            proto::text(self.out, 9, &[&record.trace.trace_id().to_be_bytes()])?;
+            proto::text(self.out, 10, &[&record.trace.span_id().to_be_bytes()])?;
+        }
+
+        log_record.close(self.out);
+        if new_scope.is_some()
+            && let Some((_, old)) = core::mem::replace(&mut self.scope, new_scope)
+        {
+            // It ends where the new one begins.
+            old.close_at(self.out, before);
+        }
+
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Ends the request and returns how many records it has. Without any, `out` is as it was
+    /// before.
+    #[must_use]
+    pub fn finish(self) -> u32 {
+        match self.scope {
+            Some((_, scope)) => {
+                scope.close(self.out);
+                self.resource_logs.close(self.out);
+            }
+            None => self.out.truncate(self.start),
+        }
+
+        self.count
+    }
 }
 
 /// The metrics of a registry on their way out, from [`Telemetry::export_metrics`].

@@ -9,9 +9,10 @@ mod format;
 mod record;
 mod sink;
 
+pub use carbyne_ops::TraceContext;
 pub use format::{LogFormat, format_record_console, format_record_json};
 pub use record::{
     DecodeError, Field, FieldIter, FieldValue, Level, RECORD_HEADER_LEN, RECORD_VERSION,
-    RecordView, SpanId, decode_record, format_record_str, format_record_text,
+    RecordView, decode_record, format_record_str, format_record_text,
 };
 pub use sink::{EmitOutcome, OverflowPolicy, PopRecordError, Tracer, TracerStats};

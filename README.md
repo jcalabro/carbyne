@@ -94,7 +94,7 @@ Every crate in the workspace has API docs on docs.rs:
 | [carbyne-crypto](https://docs.rs/carbyne-crypto) | Constant-time classical and post-quantum cryptography |
 | [carbyne-dns](https://docs.rs/carbyne-dns) | Async cached DNS stub resolver |
 | [carbyne-tls](https://docs.rs/carbyne-tls) | Post-quantum TLS 1.3 and X.509 verifier |
-| [carbyne-http](https://docs.rs/carbyne-http) | HTTP/1.0, HTTP/1.1, and HTTP/2 server, client, and router, and exporters for metrics and traces |
+| [carbyne-http](https://docs.rs/carbyne-http) | HTTP/1.0, HTTP/1.1, and HTTP/2 server, client, and router, and exporters for metrics, traces, and logs |
 | [carbyne-storage](https://docs.rs/carbyne-storage) | Crash-safe checksummed WAL and atomic checkpoints |
 | [carbyne-sim](https://docs.rs/carbyne-sim) | Deterministic cluster simulator, fault injection, and shrinker |
 
