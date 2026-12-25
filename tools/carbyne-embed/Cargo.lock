@@ -272,6 +272,7 @@ dependencies = [
  "carbyne-hash",
  "carbyne-io",
  "carbyne-net",
+ "carbyne-ops",
  "carbyne-rand",
  "carbyne-runtime",
  "carbyne-sys",

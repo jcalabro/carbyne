@@ -33,6 +33,7 @@ carbyne-encoding = { workspace = true }
 carbyne-compress = { workspace = true }
 carbyne-crypto = { workspace = true, default-features = false }
 carbyne-net = { workspace = true }
+carbyne-ops = { workspace = true }
 carbyne-io = { workspace = true }
 carbyne-runtime = { workspace = true }
 

@@ -16,10 +16,12 @@ use carbyne_alloc::{Lease, Pool};
 use carbyne_crypto::NativeCrypto;
 use carbyne_crypto::provider::CryptoProvider;
 use carbyne_io::{IoBuf, IoPool, IoRole, StreamBuf, TcpConn};
+use carbyne_ops::ShardTelemetry;
+use carbyne_ops::semconv::{ErrorType, TLS_HANDSHAKE_DURATION};
 use carbyne_rand::SecureRng;
 use carbyne_runtime::ShardCtx;
 use carbyne_sys::OsError;
-use carbyne_time::{Deadline, UnixTimestamp};
+use carbyne_time::{Deadline, Instant, UnixTimestamp};
 
 use crate::TlsPoolsWith;
 use crate::handshake::{
@@ -69,6 +71,21 @@ impl fmt::Display for TlsStreamError {
 }
 
 impl core::error::Error for TlsStreamError {}
+
+impl TlsStreamError {
+    /// What a metric reports for this error.
+    #[must_use]
+    pub const fn error_type(&self) -> ErrorType {
+        match self {
+            Self::Tls(e) => e.error_type(),
+            Self::Io(e) => ErrorType::from_os(e.kind()),
+            Self::UnexpectedEof => ErrorType::ConnectionLost,
+            Self::PoolExhausted | Self::HandshakePoolExhausted | Self::BufferFull => {
+                ErrorType::Capacity
+            }
+        }
+    }
+}
 
 enum RxBacking<'t> {
     Pooled {
@@ -258,6 +275,77 @@ fn init_client_borrowed<'t, C: CryptoProvider>(
         ticket_sink: cfg
             .session_cache
             .map(|store| TicketSink::new(store, now, cfg.session_cache_port)),
+    }
+}
+
+/// Times one handshake for `carbyne.tls.handshake.duration`.
+///
+/// Start it before any of the handshake functions of [`TlsStreamWith`] and give it the result. If
+/// it is dropped first, the handshake counts as aborted.
+pub struct HandshakeTimer<'rt, 't> {
+    ctx: ShardCtx<'rt>,
+    tel: ShardTelemetry<'t>,
+    started: Instant,
+    server: bool,
+    resumed: bool,
+    error: ErrorType,
+}
+
+impl fmt::Debug for HandshakeTimer<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HandshakeTimer")
+            .field("started", &self.started)
+            .field("server", &self.server)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'rt, 't> HandshakeTimer<'rt, 't> {
+    #[must_use]
+    pub const fn client(ctx: ShardCtx<'rt>, tel: ShardTelemetry<'t>) -> Self {
+        Self::start(ctx, tel, false)
+    }
+
+    #[must_use]
+    pub const fn server(ctx: ShardCtx<'rt>, tel: ShardTelemetry<'t>) -> Self {
+        Self::start(ctx, tel, true)
+    }
+
+    const fn start(ctx: ShardCtx<'rt>, tel: ShardTelemetry<'t>, server: bool) -> Self {
+        Self {
+            ctx,
+            tel,
+            started: ctx.now(),
+            server,
+            resumed: false,
+            error: ErrorType::Aborted,
+        }
+    }
+
+    pub fn finish<C: CryptoProvider>(
+        mut self,
+        result: &Result<TlsStreamWith<'_, C>, TlsStreamError>,
+    ) {
+        match result {
+            Ok(stream) => {
+                self.resumed = stream.handshake_info().is_some_and(|i| i.resumed);
+                self.error = ErrorType::None;
+            }
+            Err(err) => self.error = err.error_type(),
+        }
+    }
+}
+
+impl Drop for HandshakeTimer<'_, '_> {
+    fn drop(&mut self) {
+        let labels = [
+            u64::from(self.server),
+            u64::from(self.resumed),
+            self.error as u64,
+        ];
+        self.tel
+            .histogram(TLS_HANDSHAKE_DURATION, labels)
+            .record(self.ctx.now().saturating_duration_since(self.started));
     }
 }
 

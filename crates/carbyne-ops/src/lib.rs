@@ -41,8 +41,8 @@ pub use ewma::Ewma;
 pub use exposition::{Scrape, TextFormat};
 pub use hist::{HdrHist, HistError, RecordedIter};
 pub use metrics::{
-    Counter, CounterId, Gauge, GaugeId, Histogram, HistogramId, LATENCY_BOUNDS, Label, Registry,
-    RegistryConfig, RegistryError, Sample, ShardTelemetry, Telemetry,
+    Counter, CounterId, Gauge, GaugeId, Histogram, HistogramId, LATENCY_BOUNDS, Label, MAX_SERIES,
+    Registry, RegistryConfig, RegistryError, Sample, ShardTelemetry, Telemetry,
 };
 pub use ratelimit::{Gcra, LimitRejection, RateLimitError, TokenBucket};
 

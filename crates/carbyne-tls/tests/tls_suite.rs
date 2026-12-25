@@ -37,6 +37,38 @@ use carbyne_tls::{
 
 carbyne_sys::entry!(main);
 
+/// A metric tells a certificate that was turned down, by either side, from a broken protocol.
+fn test_error_types() {
+    use AlertDescription as Alert;
+    use carbyne_ops::semconv::ErrorType;
+
+    let certificate = [
+        Alert::BadCertificate,
+        Alert::UnsupportedCertificate,
+        Alert::CertificateRevoked,
+        Alert::CertificateExpired,
+        Alert::CertificateUnknown,
+        Alert::UnknownCa,
+        Alert::BadCertificateStatusResponse,
+        Alert::CertificateRequired,
+    ];
+    let protocol = [
+        Alert::HandshakeFailure,
+        Alert::UnexpectedMessage,
+        Alert::BadRecordMac,
+        Alert::NoApplicationProtocol,
+    ];
+    for (alerts, want) in [
+        (certificate.as_slice(), ErrorType::Certificate),
+        (protocol.as_slice(), ErrorType::Protocol),
+    ] {
+        for &alert in alerts {
+            invariant!(TlsError::Alert(alert).error_type() == want);
+            invariant!(TlsError::PeerAlert(alert).error_type() == want);
+        }
+    }
+}
+
 const NOW_UNIX: i64 = 1_760_000_000; // 2025-10-09 UTC
 const NOT_BEFORE: i64 = NOW_UNIX - 86_400;
 const NOT_AFTER: i64 = NOW_UNIX + 30 * 86_400;
@@ -1899,6 +1931,7 @@ mod async_tests {
         TlsIdentity, TlsSigningKey, TrustPolicy, TrustStore, UnixTimestamp, build_cert_into,
         invariant, invariant_eq, now_ts, rng_u64,
     };
+    use carbyne_bytes::ByteBuf;
     use carbyne_io::StreamBuf;
     use carbyne_sim::{LinkState, SimConfig, SimEngine, SwarmProfile};
     use carbyne_sys::ShardId;
@@ -2708,7 +2741,8 @@ mod async_tests {
     #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
     pub(super) fn test_sim_psk_resumption_and_stek_rotation() {
         use carbyne_crypto::mldsa::MlDsa65SigningKey;
-        use carbyne_tls::{TicketKeyRing, TlsSessionCache};
+        use carbyne_ops::{Registry, RegistryConfig, TextFormat};
+        use carbyne_tls::{HandshakeTimer, TicketKeyRing, TlsSessionCache};
         use core::cell::{Cell, RefCell};
 
         let mut map = carbyne_sim::map_sim_memory(8 * 1024 * 1024).expect("sim map");
@@ -2790,6 +2824,11 @@ mod async_tests {
         ];
 
         let expected_resumed: [bool; 4] = [false, true, true, false];
+        let telemetry = Registry::new_in(&mut arena, RegistryConfig::new("resume", 2))
+            .and_then(Registry::finish)
+            .expect("telemetry");
+        let srv_tel = telemetry.claim(ShardId::ZERO).expect("claim");
+        let cli_tel = telemetry.claim(ShardId::new(1)).expect("claim");
         let stage_ok: &_ = arena.alloc_val(Cell::new(0u32)).expect("stage_ok");
 
         let mut cfg = SimConfig::new(Seed::from_u64(0x9E50_0001), 2, 1);
@@ -2818,7 +2857,8 @@ mod async_tests {
 
                     let mut sess = srv_pools.acquire_session().expect("srv sess");
                     let mut srng = rng_u64(0x5000 ^ (step as u64));
-                    let mut tls = TlsStream::accept_pooled(
+                    let timer = HandshakeTimer::server(ctx0, srv_tel);
+                    let accepted = TlsStream::accept_pooled(
                         ctx0,
                         pool0,
                         conn,
@@ -2829,8 +2869,9 @@ mod async_tests {
                         &mut srng,
                         None,
                     )
-                    .await
-                    .expect("srv accept");
+                    .await;
+                    timer.finish(&accepted);
+                    let mut tls = accepted.expect("srv accept");
                     let info = tls.handshake_info().expect("srv info");
                     invariant_eq!(info.resumed, expected_resumed[step]);
                     let mut buf = [0u8; 32];
@@ -2854,7 +2895,8 @@ mod async_tests {
                     ctx1.connect(&sock, addr, None).await.expect("connect");
                     let mut sess = cli_pools.acquire_session().expect("cli sess");
                     let mut crng = rng_u64(0x6000 ^ (step as u64));
-                    let mut tls = TlsStream::connect_pooled(
+                    let timer = HandshakeTimer::client(ctx1, cli_tel);
+                    let connected = TlsStream::connect_pooled(
                         ctx1,
                         pool1,
                         sock,
@@ -2866,8 +2908,9 @@ mod async_tests {
                         &mut crng,
                         None,
                     )
-                    .await
-                    .expect("cli connect");
+                    .await;
+                    timer.finish(&connected);
+                    let mut tls = connected.expect("cli connect");
                     let info = tls.handshake_info().expect("cli info");
                     invariant_eq!(info.resumed, expected_resumed[step]);
                     invariant_eq!(info.named_group, NamedGroup::X25519MlKem768);
@@ -2892,6 +2935,23 @@ mod async_tests {
 
         let _ = sim.run_until(carbyne_time::Instant::from_nanos(2_000_000_000), 200_000);
         invariant_eq!(stage_ok.get(), 4);
+
+        let mut page = ByteBuf::new_in(&mut arena, 16 * 1024).expect("page");
+        invariant!(telemetry.scrape(TextFormat::Prometheus).fill(&mut page) == Ok(true));
+        let page = core::str::from_utf8(page.as_bytes()).expect("utf8");
+        for role in ["client", "server"] {
+            for resumed in ["true", "false"] {
+                let count = page.lines().filter(|l| {
+                    l.starts_with("carbyne_tls_handshake_duration_seconds_count")
+                        && l.contains(role)
+                        && l.contains(resumed)
+                        && !l.contains("error_type")
+                        && l.ends_with(" 2")
+                });
+                invariant_eq!(count.count(), 1);
+            }
+        }
+
         invariant_eq!(
             srv_pools.sessions.available(),
             srv_pools.sessions.capacity()
@@ -6569,6 +6629,7 @@ fn main(args: ProcessArgs) -> i32 {
     let mut arena = map.arena();
 
     if miri_part == 0 || miri_part == 1 {
+        test_error_types();
         test_rfc8448_vectors();
     }
 

@@ -22,6 +22,7 @@ use carbyne_crypto::NativeCrypto;
 use carbyne_crypto::provider::{CryptoProvider, KexGroup, StreamingHash, TlsSigner};
 use carbyne_crypto::secret::{Secret, Zeroize};
 use carbyne_net::{DnsName, IpAddr};
+use carbyne_ops::semconv::ErrorType;
 use carbyne_rand::SecureRng;
 use carbyne_sys::invariant;
 use carbyne_time::UnixTimestamp;
@@ -283,6 +284,25 @@ impl fmt::Display for TlsError {
 }
 
 impl core::error::Error for TlsError {}
+
+impl TlsError {
+    /// What a metric reports for this error.
+    #[must_use]
+    pub const fn error_type(&self) -> ErrorType {
+        match self {
+            Self::X509(_) | Self::UnsupportedSystemTrust => ErrorType::Certificate,
+            Self::Alert(alert) | Self::PeerAlert(alert) if alert.is_about_certificate() => {
+                ErrorType::Certificate
+            }
+            Self::Alert(_) | Self::PeerAlert(_) | Self::Record(_) | Self::KeyExchangeFailed => {
+                ErrorType::Protocol
+            }
+            Self::Closed => ErrorType::ConnectionLost,
+            Self::BufferFull => ErrorType::Capacity,
+            Self::HandshakeNotComplete | Self::Internal => ErrorType::Other,
+        }
+    }
+}
 
 /// Borrowed certificate chain + signing key identity for a TLS server (or mTLS client),
 /// with pre-parsed leaf signature scheme and subordinate chain signature algorithms.

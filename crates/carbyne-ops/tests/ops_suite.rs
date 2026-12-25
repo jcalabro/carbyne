@@ -7,15 +7,15 @@ use core::mem::MaybeUninit;
 
 use carbyne_alloc::{Align, Arena, MemoryMap};
 use carbyne_bytes::{ByteBuf, InlineStr};
-use carbyne_ops::semconv::HTTP_SERVER_REQUEST_DURATION;
+use carbyne_ops::semconv::{ErrorType, HTTP_SERVER_REQUEST_DURATION};
 use carbyne_ops::{
     Backoff, BackoffConfig, CircuitBreaker, CircuitConfig, CircuitState, Ewma, Gcra, HdrHist,
-    HistError, JitterMode, Label, LimitRejection, RateLimitError, Registry, RegistryConfig,
-    RegistryError, ShardTelemetry, Telemetry, TextFormat, TokenBucket,
+    HistError, JitterMode, Label, LimitRejection, MAX_SERIES, RateLimitError, Registry,
+    RegistryConfig, RegistryError, ShardTelemetry, Telemetry, TextFormat, TokenBucket,
 };
 use carbyne_prop::PropRunner;
 use carbyne_rand::{Rng, Seed};
-use carbyne_sys::{ProcessArgs, ShardId};
+use carbyne_sys::{ErrorKind, ProcessArgs, ShardId};
 use carbyne_time::{Duration, Instant};
 
 carbyne_sys::entry!(main);
@@ -335,7 +335,7 @@ fn test_metrics_exposition(arena: &mut Arena<'_>) -> Result<(), i32> {
     a.histogram(size, []).record(10);
     b.histogram(size, []).record(11);
 
-    let key = |t: ShardTelemetry<'_>| [1, 1, 2, 503, t.text("/a\"b/:id"), 503];
+    let key = |t: ShardTelemetry<'_>| [1, 1, 3, 503, t.text("/a\"b/:id"), 503];
     if key(a) != key(b) {
         return Err(12);
     }
@@ -412,6 +412,22 @@ fn test_registry_errors(arena: &mut Arena<'_>) -> Result<(), i32> {
         }
     }
 
+    let too_many = RegistryConfig {
+        max_series: MAX_SERIES + 1,
+        ..config
+    };
+    if Registry::new_in(arena, too_many).err() != Some(RegistryError::TooManySeries) {
+        return Err(13);
+    }
+
+    let most = RegistryConfig {
+        max_series: MAX_SERIES,
+        ..config
+    };
+    if Registry::new_in(&mut arena.checkpoint(), most).err() == Some(RegistryError::TooManySeries) {
+        return Err(14);
+    }
+
     let cfg = RegistryConfig {
         max_metrics: 3,
         max_series: 8,
@@ -470,6 +486,27 @@ fn test_registry_errors(arena: &mut Arena<'_>) -> Result<(), i32> {
     let _ = reg.counter("y", "", "", []).map_err(|_| 11)?;
     if reg.counter("z", "", "", []).err() != Some(RegistryError::TooManyMetrics) {
         return Err(12);
+    }
+
+    Ok(())
+}
+
+fn test_error_types() -> Result<(), i32> {
+    for (kind, want) in [
+        (ErrorKind::TimedOut, ErrorType::Timeout),
+        (ErrorKind::Canceled, ErrorType::Aborted),
+        (ErrorKind::ConnectionRefused, ErrorType::ConnectionRefused),
+        (ErrorKind::ConnectionReset, ErrorType::ConnectionLost),
+        (ErrorKind::ConnectionAborted, ErrorType::ConnectionLost),
+        (ErrorKind::BrokenPipe, ErrorType::ConnectionLost),
+        (ErrorKind::NotConnected, ErrorType::ConnectionLost),
+        (ErrorKind::NetworkUnreachable, ErrorType::Unreachable),
+        (ErrorKind::HostUnreachable, ErrorType::Unreachable),
+        (ErrorKind::PermissionDenied, ErrorType::Io),
+    ] {
+        if ErrorType::from_os(kind) != want {
+            return Err(1);
+        }
     }
 
     Ok(())
@@ -940,6 +977,7 @@ fn test_metrics(args: ProcessArgs, arena: &mut Arena<'_>) -> Result<(), i32> {
 
     test_metrics_exposition(&mut arena.checkpoint()).map_err(|code| 1_000 + code)?;
     test_registry_errors(&mut arena.checkpoint()).map_err(|code| 2_000 + code)?;
+    test_error_types().map_err(|code| 2_100 + code)?;
     test_series_model(args, &mut arena.checkpoint()).map_err(|code| 3_000 + code)
 }
 

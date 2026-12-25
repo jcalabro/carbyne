@@ -26,8 +26,8 @@ use carbyne_runtime::{ArenaRuntimeExt, MEDIUM_TASK_BYTES, ShardCtx, TcpAccept};
 use carbyne_sys::{ErrorKind, OsError};
 use carbyne_time::{Clock, Deadline, Duration, Instant, UnixTimestamp, format_http_date};
 use carbyne_tls::{
-    ArenaTlsExt, ServerConfig as TlsServerConfig, ServerName as TlsServerName, TlsConn,
-    TlsHandshakeScratch, TlsPools, TlsRxScratch, TlsStream,
+    ArenaTlsExt, HandshakeTimer, ServerConfig as TlsServerConfig, ServerName as TlsServerName,
+    TlsConn, TlsHandshakeScratch, TlsPools, TlsRxScratch, TlsStream,
 };
 
 use crate::h1::{
@@ -798,7 +798,7 @@ impl<'a> HttpServer<'a> {
         self.active_conns.get()
     }
 
-    /// Reports this server's requests and connections as the `http.server.*` metrics of
+    /// Reports this server's requests, connections, and TLS handshakes as the metrics of
     /// [`carbyne_ops::semconv`]. Call it before serving; a second call does nothing.
     ///
     /// A request's time runs from its first byte until the kernel has taken its whole response,
@@ -1346,6 +1346,10 @@ impl<'a> HttpServer<'a> {
         };
 
         // Waiting for a handshake slot counts against the handshake deadline.
+        let timer = self
+            .observer
+            .telemetry()
+            .map(|tel| HandshakeTimer::server(ctx, tel));
         let hs_dl = Deadline::after(ctx.now(), self.cfg.header_read_timeout);
         let hs_permit = match &self.hs_gate {
             Some(gate) => gate.acquire(ctx, 1, hs_dl).await.ok(),
@@ -1357,7 +1361,7 @@ impl<'a> HttpServer<'a> {
             return stats;
         }
 
-        let Ok(mut tls) = TlsStream::accept_pooled(
+        let accepted = TlsStream::accept_pooled(
             ctx,
             self.io_pool,
             conn,
@@ -1368,8 +1372,12 @@ impl<'a> HttpServer<'a> {
             rng,
             hs_dl,
         )
-        .await
-        else {
+        .await;
+        if let Some(timer) = timer {
+            timer.finish(&accepted);
+        }
+
+        let Ok(mut tls) = accepted else {
             return stats;
         };
 

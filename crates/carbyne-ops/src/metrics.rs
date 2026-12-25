@@ -46,6 +46,12 @@ pub const LATENCY_BOUNDS: [Duration; 20] = [
     Duration::from_nanos(10_000_000_000),
 ];
 
+/// Largest [`RegistryConfig::max_series`]. The numbers of its strings fit in 14 bits, which is
+/// what the other labels of `http.client.request.duration` leave free.
+pub const MAX_SERIES: u32 = 13_106;
+
+const _: () = assert!(KeyTable::slots_for(MAX_SERIES).bit_width() == 14);
+
 /// Low bits of a series key that hold its metric's number plus one, so no key is zero.
 const METRIC_BITS: u32 = 8;
 
@@ -60,6 +66,9 @@ pub enum RegistryError {
 
     /// The registry already holds `max_metrics`.
     TooManyMetrics,
+
+    /// `max_series` is above [`MAX_SERIES`].
+    TooManySeries,
 
     /// A metric name must start with a letter and hold only letters, digits, and `_ . - /`.
     InvalidName,
@@ -93,6 +102,7 @@ impl fmt::Display for RegistryError {
             Self::Alloc => "arena exhausted allocating metric cells",
             Self::NoShards => "a registry needs at least one shard",
             Self::TooManyMetrics => "registry already holds max_metrics",
+            Self::TooManySeries => "max_series is above MAX_SERIES",
             Self::InvalidName => "invalid metric name",
             Self::DuplicateName => "metric name is already taken",
             Self::InvalidUnit => "a histogram of durations must have the unit \"s\"",
@@ -120,6 +130,7 @@ pub struct RegistryConfig<'a> {
     pub max_metrics: u8,
 
     /// Most labelled series kept over all counters and gauges, and again over all histograms.
+    /// Up to [`MAX_SERIES`].
     pub max_series: u32,
 
     /// Buckets of the built-in latency histograms. [`Registry::set_bounds`] changes a single one.
@@ -422,6 +433,10 @@ impl<'r, 'a> Registry<'r, 'a> {
     ) -> Result<Self, RegistryError> {
         if cfg.shards == 0 {
             return Err(RegistryError::NoShards);
+        }
+
+        if cfg.max_series > MAX_SERIES {
+            return Err(RegistryError::TooManySeries);
         }
 
         for (i, (key, _)) in cfg.resource.iter().enumerate() {

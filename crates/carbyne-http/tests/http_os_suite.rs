@@ -21,6 +21,7 @@ mod os_reactor_tests {
     };
     use carbyne_io::{IoPoolConfig, bind_tcp_listener, open_tcp_socket};
     use carbyne_net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+    use carbyne_ops::{Registry, RegistryConfig, TextFormat};
     use carbyne_rand::{SecureRng, Seed};
     use carbyne_runtime::{InlineSlabConfig, ShardedConfig, ShardedRuntime, TimerPrecision};
     use carbyne_sys::{OsError, ProcessArgs};
@@ -351,6 +352,11 @@ mod os_reactor_tests {
                 .map_err(|_| OsError::out_of_memory())?;
             let cp_val = ConnPool::new_in(shard.arena_mut(), ConnPoolConfig::default())
                 .map_err(|_| OsError::out_of_memory())?;
+            let telemetry = Registry::new_in(shard.arena_mut(), RegistryConfig::new("os", 1))
+                .and_then(Registry::finish)
+                .map_err(|_| OsError::out_of_memory())?;
+            let tel = telemetry.claim(shard.shard_id());
+            cp_val.observe(tel.ok_or_else(OsError::io)?);
             let conn_pool: &ConnPool<'_> = shard
                 .arena_mut()
                 .alloc_val(cp_val)
@@ -483,6 +489,21 @@ mod os_reactor_tests {
 
             let _ = shard.run_until_done()?;
             if !client_ok.get() || io_pool.in_use() != 0 {
+                return Err(OsError::io());
+            }
+
+            let mut page = ByteBuf::new_in(shard.arena_mut(), 16 * 1024)
+                .map_err(|_| OsError::out_of_memory())?;
+            let _ = telemetry.scrape(TextFormat::Prometheus).fill(&mut page);
+            let page = core::str::from_utf8(page.as_bytes()).unwrap_or("");
+            let counted = |method: &str, count: &str| {
+                page.lines().any(|l| {
+                    l.starts_with("http_client_request_duration_seconds_count")
+                        && l.contains(method)
+                        && l.ends_with(count)
+                })
+            };
+            if !counted("\"GET\"", "} 2") || !counted("\"POST\"", "} 4") {
                 return Err(OsError::io());
             }
 

@@ -1,14 +1,19 @@
-//! What an observed [`HttpServer`](crate::HttpServer) reports about its requests.
+//! What observed HTTP servers and clients report about their requests.
 
 use core::cell::OnceCell;
 
+use carbyne_net::Authority;
 use carbyne_ops::semconv::{
-    HTTP_ERROR_ABORTED, HTTP_SERVER_ACTIVE_REQUESTS, HTTP_SERVER_CONNECTIONS,
-    HTTP_SERVER_REFUSED_CONNECTIONS, HTTP_SERVER_REQUEST_DURATION,
+    ErrorType, HTTP_CLIENT_OPEN_CONNECTIONS, HTTP_CLIENT_REQUEST_DURATION,
+    HTTP_SERVER_ACTIVE_REQUESTS, HTTP_SERVER_CONNECTIONS, HTTP_SERVER_REFUSED_CONNECTIONS,
+    HTTP_SERVER_REQUEST_DURATION,
 };
 use carbyne_ops::{Counter, Gauge, ShardTelemetry};
+use carbyne_runtime::ShardCtx;
 use carbyne_time::Instant;
 
+use crate::client::{ClientError, ClientRequest, MAX_H2_BATCH_STREAMS};
+use crate::pool::{Origin, strip_ipv6_brackets};
 use crate::router::MethodMask;
 use crate::types::{Method, StatusCode, Version};
 
@@ -71,6 +76,18 @@ impl Drop for Exchange<'_> {
     }
 }
 
+/// Place of a method in [`carbyne_ops::semconv::HTTP_METHODS`].
+#[inline]
+fn method_index(method: Method<'_>) -> u8 {
+    MethodMask::from_method(method).map_or(0, MethodMask::semconv_index)
+}
+
+/// Place of a version in [`carbyne_ops::semconv::HTTP_VERSIONS`].
+#[inline]
+const fn version_index(version: Version) -> u8 {
+    version as u8 + 1
+}
+
 struct Cells<'a> {
     tel: ShardTelemetry<'a>,
     connections: Gauge<'a>,
@@ -93,6 +110,11 @@ impl<'a> ServerObserver<'a> {
     #[inline]
     pub(crate) fn is_set(&self) -> bool {
         self.0.get().is_some()
+    }
+
+    #[inline]
+    pub(crate) fn telemetry(&self) -> Option<ShardTelemetry<'a>> {
+        self.0.get().map(|cells| cells.tel)
     }
 
     #[inline]
@@ -125,10 +147,8 @@ impl<'a> ServerObserver<'a> {
         tls: bool,
     ) {
         if let Some(cells) = self.0.get() {
-            ex.method = method
-                .and_then(MethodMask::from_method)
-                .map_or(0, MethodMask::semconv_index);
-            ex.version = version as u8;
+            ex.method = method.map_or(0, method_index);
+            ex.version = version_index(version);
             ex.tls = tls;
             let labels = [u64::from(ex.method), u64::from(tls)];
             let active = cells.tel.gauge(HTTP_SERVER_ACTIVE_REQUESTS, labels);
@@ -159,7 +179,7 @@ impl<'a> ServerObserver<'a> {
             active.dec();
             let status = u64::from(ex.status);
             let error = match status {
-                _ if ex.failed || !sent => HTTP_ERROR_ABORTED,
+                _ if ex.failed || !sent => ErrorType::Aborted as u64,
                 500.. => status,
                 _ => 0,
             };
@@ -176,5 +196,144 @@ impl<'a> ServerObserver<'a> {
                 .histogram(HTTP_SERVER_REQUEST_DURATION, labels)
                 .record(now.saturating_duration_since(ex.started));
         }
+    }
+}
+
+/// Requests sent together to one server. Each is reported once, when it ends; whatever is still
+/// open when this is dropped was cancelled.
+pub(crate) struct Attempts<'t, 'rt> {
+    ctx: ShardCtx<'rt>,
+    tel: Option<ShardTelemetry<'t>>,
+    reqs: &'t [ClientRequest<'t>],
+    started: Instant,
+    /// Host name as the value of a text label.
+    host: u32,
+    port: u16,
+    /// One bit per request that has not ended.
+    open: u16,
+}
+
+impl<'t, 'rt> Attempts<'t, 'rt> {
+    pub(crate) fn start(
+        ctx: ShardCtx<'rt>,
+        tel: Option<ShardTelemetry<'t>>,
+        origin: Origin<'_>,
+        reqs: &'t [ClientRequest<'t>],
+    ) -> Self {
+        const { assert!(MAX_H2_BATCH_STREAMS == u16::BITS as usize) };
+        let host = tel.map_or(0, |tel| tel.text(strip_ipv6_brackets(origin.host)));
+        let count = u32::try_from(reqs.len()).unwrap_or(u32::MAX);
+        let open = !u16::MAX.unbounded_shl(count);
+        Self {
+            ctx,
+            tel,
+            reqs,
+            started: ctx.now(),
+            host: u32::try_from(host).unwrap_or(u32::MAX),
+            port: origin.port,
+            open: if tel.is_some() { open } else { 0 },
+        }
+    }
+
+    /// The other requests are not sent yet, so there is nothing to report about them.
+    pub(crate) const fn keep_first(&mut self) {
+        self.open &= 1;
+    }
+
+    /// Request `index` has its whole response.
+    #[inline]
+    pub(crate) fn finish(&mut self, index: usize, version: Version, status: StatusCode) {
+        let status = status.as_u16();
+        let error = if status >= 400 { u64::from(status) } else { 0 };
+        self.record(index, version_index(version), status, error);
+    }
+
+    /// Every request that has not ended failed with `err`.
+    pub(crate) fn fail(&mut self, err: ClientError) {
+        self.fail_open(err.error_type());
+    }
+
+    fn fail_open(&mut self, error: ErrorType) {
+        while self.open != 0 {
+            self.record(self.open.trailing_zeros() as usize, 0, 0, error as u64);
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, index: usize, version: u8, status: u16, error: u64) {
+        self.open &= !u32::try_from(index).map_or(0, |i| 1u16.unbounded_shl(i));
+        if let Some(req) = self.reqs.get(index)
+            && let Some(tel) = self.tel
+        {
+            let labels = [
+                u64::from(method_index(req.method)),
+                u64::from(self.host),
+                u64::from(self.port),
+                u64::from(version),
+                u64::from(status),
+                error,
+            ];
+            tel.histogram(HTTP_CLIENT_REQUEST_DURATION, labels)
+                .record(self.ctx.now().saturating_duration_since(self.started));
+        }
+    }
+}
+
+impl Drop for Attempts<'_, '_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.fail_open(ErrorType::Aborted);
+    }
+}
+
+/// The server a request names in its own `host`, for connections that no pool opened.
+pub(crate) fn origin_of<'a>(req: &ClientRequest<'a>, tls: bool) -> Origin<'a> {
+    let authority = req.host.and_then(|host| Authority::parse(host).ok());
+    authority.map_or(
+        Origin {
+            host: "",
+            port: 0,
+            tls,
+        },
+        |a| Origin::from_authority(&a, tls),
+    )
+}
+
+/// An open connection of an observed pool, counted as active or idle until this is dropped.
+pub(crate) struct OpenConnection<'a> {
+    active: Gauge<'a>,
+    idle: Gauge<'a>,
+    is_idle: bool,
+}
+
+impl<'a> OpenConnection<'a> {
+    pub(crate) fn active(tel: ShardTelemetry<'a>, origin: Origin<'_>) -> Self {
+        let host = tel.text(strip_ipv6_brackets(origin.host));
+        let port = u64::from(origin.port);
+        let [idle, active] =
+            [0, 1].map(|state| tel.gauge(HTTP_CLIENT_OPEN_CONNECTIONS, [state, host, port]));
+        active.inc();
+        Self {
+            active,
+            idle,
+            is_idle: false,
+        }
+    }
+
+    pub(crate) fn set_idle(&mut self, is_idle: bool) {
+        self.gauge().dec();
+        self.is_idle = is_idle;
+        self.gauge().inc();
+    }
+
+    const fn gauge(&self) -> Gauge<'a> {
+        if self.is_idle { self.idle } else { self.active }
+    }
+}
+
+impl Drop for OpenConnection<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.gauge().dec();
     }
 }

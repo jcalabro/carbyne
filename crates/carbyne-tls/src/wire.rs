@@ -158,6 +158,20 @@ pub enum AlertDescription {
 }
 
 impl AlertDescription {
+    pub(crate) const fn is_about_certificate(self) -> bool {
+        matches!(
+            self,
+            Self::BadCertificate
+                | Self::UnsupportedCertificate
+                | Self::CertificateRevoked
+                | Self::CertificateExpired
+                | Self::CertificateUnknown
+                | Self::UnknownCa
+                | Self::BadCertificateStatusResponse
+                | Self::CertificateRequired
+        )
+    }
+
     #[must_use]
     #[inline]
     pub const fn from_u8(v: u8) -> Option<Self> {

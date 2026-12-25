@@ -87,7 +87,7 @@ fn bench_metrics(args: &ProcessArgs, iters: u64, full: bool) -> Option<()> {
     let record = |tel: ShardTelemetry<'_>, i: u64| {
         let route = ROUTES[(i & 3) as usize];
         let status = if i.is_multiple_of(64) { 404 } else { 200 };
-        let labels = [1 + (i & 1), 0, 1, status, tel.text(black_box(route)), 0];
+        let labels = [1 + (i & 1), 0, 2, status, tel.text(black_box(route)), 0];
         tel.histogram(HTTP_SERVER_REQUEST_DURATION, black_box(labels))
             .record(Duration::from_nanos(
                 i.wrapping_mul(2_654_435_761) & 0xF_FFFF,

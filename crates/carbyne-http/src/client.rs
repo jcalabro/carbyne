@@ -3,10 +3,17 @@
 //!
 //! Runs identically over Linux `io_uring` and `carbyne-sim` deterministic simulation.
 
+// An `async fn` keeps its arguments twice, and these futures are large already.
+#![allow(clippy::manual_async_fn)]
+
+use core::slice;
+
 use carbyne_bytes::{ByteBuf, InlineStr};
 use carbyne_collections::InlineVec;
 use carbyne_dns::DnsError;
 use carbyne_io::{IoPool, StreamBuf, TcpConn};
+use carbyne_ops::ShardTelemetry;
+use carbyne_ops::semconv::ErrorType;
 use carbyne_runtime::ShardCtx;
 use carbyne_sys::OsError;
 use carbyne_time::{Deadline, Duration};
@@ -17,6 +24,7 @@ use crate::h1::{
     parse_response_head,
 };
 use crate::h2::{H2Connection, H2ErrorCode, H2Event};
+use crate::observe::{Attempts, origin_of};
 use crate::pool::{Origin, format_origin_host};
 use crate::transport::TransportError;
 use crate::types::{DEFAULT_MAX_HEADERS, Headers, HttpLimits, Method, StatusCode, Version};
@@ -86,6 +94,21 @@ impl core::fmt::Display for ClientError {
 
 impl core::error::Error for ClientError {}
 
+impl ClientError {
+    /// What a metric reports for this error.
+    #[must_use]
+    pub const fn error_type(&self) -> ErrorType {
+        match self {
+            Self::Io(e) => ErrorType::from_os(e.kind()),
+            Self::Tls(e) => e.error_type(),
+            Self::Dns(_) => ErrorType::Dns,
+            Self::Protocol(_) | Self::H2Protocol(_) => ErrorType::Protocol,
+            Self::UnexpectedEof => ErrorType::ConnectionLost,
+            Self::PoolExhausted | Self::Capacity => ErrorType::Capacity,
+        }
+    }
+}
+
 /// Self-documenting HTTP client request specification (eliminates positional-argument footguns).
 #[derive(Debug, Clone, Copy)]
 pub struct ClientRequest<'a> {
@@ -98,6 +121,7 @@ pub struct ClientRequest<'a> {
     pub body: &'a [u8],
     pub limits: HttpLimits,
     pub timeout: Duration,
+    pub tel: Option<ShardTelemetry<'a>>,
 }
 
 impl<'a> ClientRequest<'a> {
@@ -131,6 +155,7 @@ impl<'a> ClientRequest<'a> {
             body: &[],
             limits: HttpLimits::STANDARD,
             timeout: Duration::from_nanos(5_000_000_000),
+            tel: None,
         }
     }
 
@@ -210,6 +235,15 @@ impl<'a> ClientRequest<'a> {
     #[inline]
     pub const fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Reports this request as `http.client.request.duration`, under the server that
+    /// [`Self::host`] names. Not needed for requests through an observed [`crate::ConnPool`].
+    #[must_use]
+    #[inline]
+    pub const fn observe(mut self, tel: ShardTelemetry<'a>) -> Self {
+        self.tel = Some(tel);
         self
     }
 }
@@ -399,7 +433,7 @@ fn encode_h2_req_initial(
 }
 
 #[allow(clippy::too_many_lines)]
-pub(crate) async fn h1_request_transport_inner<'a>(
+pub(crate) fn h1_request_transport_inner<'a>(
     ctx: ShardCtx<'a>,
     transport: &mut TransportRef<'_, '_>,
     pool: &'a IoPool<'a>,
@@ -407,151 +441,153 @@ pub(crate) async fn h1_request_transport_inner<'a>(
     req: &ClientRequest<'_>,
     mut resp_hdrs_out: Option<&mut CapturedRespHeaders>,
     resp_body_out: &mut ByteBuf<'_>,
-) -> Result<(Version, StatusCode, usize, bool), ClientError> {
-    let mut tx_buf = pool.acquire_one().ok_or(ClientError::PoolExhausted)?;
-    let rx_buf = pool.acquire_one().ok_or(ClientError::PoolExhausted)?;
-    let deadline = Deadline::after(ctx.now(), req.timeout);
+) -> impl Future<Output = Result<(Version, StatusCode, usize, bool), ClientError>> {
+    async move {
+        let mut tx_buf = pool.acquire_one().ok_or(ClientError::PoolExhausted)?;
+        let rx_buf = pool.acquire_one().ok_or(ClientError::PoolExhausted)?;
+        let deadline = Deadline::after(ctx.now(), req.timeout);
 
-    // Encode request head (and body if it fits) directly into `tx_buf` with zero copies.
-    let mut body_off = encode_h1_req_initial(&mut tx_buf, default_origin, req)?;
+        // Encode request head (and body if it fits) directly into `tx_buf` with zero copies.
+        let mut body_off = encode_h1_req_initial(&mut tx_buf, default_origin, req)?;
 
-    // Single send loop handles both initial head(+body) buffer and any remaining body chunks.
-    loop {
-        let (res, returned) = transport.send_iobuf(ctx, pool, tx_buf, deadline).await;
-        tx_buf = returned;
-        res?;
-        if body_off >= req.body.len() {
-            break;
-        }
-
-        tx_buf.clear();
-        let take = (req.body.len() - body_off).min(tx_buf.capacity());
-        let _ = tx_buf.put_slice(req.body.get(body_off..body_off + take).unwrap_or(&[]));
-        body_off += take;
-    }
-
-    drop(tx_buf);
-
-    // Receive and parse response head (skipping intermediate 1xx informational responses except 101).
-    let mut stream = StreamBuf::new(rx_buf);
-    let (resp_ver, resp_status, framing, keep_alive) = loop {
-        if !stream.is_empty() {
-            match step_parse_resp_head_sync(
-                stream.readable(),
-                req.method,
-                &req.limits,
-                resp_hdrs_out.as_deref_mut(),
-            )? {
-                RespHeadStep::NeedMore => {}
-                RespHeadStep::SkipInfo(head_len) => {
-                    stream.consume(head_len);
-                    continue;
-                }
-                RespHeadStep::Done {
-                    head_len,
-                    version,
-                    status,
-                    framing,
-                    keep_alive,
-                } => {
-                    stream.consume(head_len);
-                    break (version, status, framing, keep_alive);
-                }
-            }
-        }
-
-        let n = transport
-            .recv_into_stream(ctx, pool, &mut stream, deadline)
-            .await?;
-        if n == 0 {
-            return Err(ClientError::UnexpectedEof);
-        }
-    };
-
-    let start_len = resp_body_out.len();
-    let mut chunk_dec = ChunkedDecoder::new(req.limits.max_body_bytes);
-    // Single body-read loop avoids duplicating `recv_into_stream` await states across framing arms.
-    loop {
-        let need_more = match framing {
-            BodyFraming::None | BodyFraming::Tunnel => false,
-            BodyFraming::ContentLength(total) => {
-                if total > req.limits.max_body_bytes {
-                    return Err(ClientError::Protocol(H1Error::BodyTooLarge));
-                }
-
-                let need = usize::try_from(total).map_err(|_| ClientError::Capacity)?;
-                let have = resp_body_out.len() - start_len;
-                if have >= need {
-                    false
-                } else if !stream.is_empty() {
-                    let take = (need - have).min(stream.readable_len());
-                    let _ = resp_body_out
-                        .put_slice(stream.readable().get(..take).unwrap_or(&[]))
-                        .map_err(|_| ClientError::Capacity)?;
-                    stream.consume(take);
-                    continue;
-                } else {
-                    true
-                }
-            }
-            BodyFraming::Chunked => match chunk_dec.decode(stream.readable(), resp_body_out) {
-                Ok(ChunkStep::Done { consumed, .. }) => {
-                    stream.consume(consumed);
-                    false
-                }
-                Ok(ChunkStep::Progress { consumed, .. }) => {
-                    stream.consume(consumed);
-                    continue;
-                }
-                Ok(ChunkStep::NeedMore) => true,
-                Ok(ChunkStep::OutputFull) => return Err(ClientError::Capacity),
-                Err(e) => return Err(ClientError::Protocol(e)),
-            },
-            BodyFraming::CloseDelimited => {
-                if !stream.is_empty() {
-                    let have = resp_body_out.len() - start_len;
-                    if ((have.saturating_add(stream.readable_len())) as u64)
-                        > req.limits.max_body_bytes
-                    {
-                        return Err(ClientError::Protocol(H1Error::BodyTooLarge));
-                    }
-
-                    let _ = resp_body_out
-                        .put_slice(stream.readable())
-                        .map_err(|_| ClientError::Capacity)?;
-                    stream.clear();
-                }
-
-                true
-            }
-        };
-
-        if !need_more {
-            break;
-        }
-
-        let n = transport
-            .recv_into_stream(ctx, pool, &mut stream, deadline)
-            .await?;
-        if n == 0 {
-            if matches!(framing, BodyFraming::CloseDelimited) {
+        // Single send loop handles both initial head(+body) buffer and any remaining body chunks.
+        loop {
+            let (res, returned) = transport.send_iobuf(ctx, pool, tx_buf, deadline).await;
+            tx_buf = returned;
+            res?;
+            if body_off >= req.body.len() {
                 break;
             }
 
-            return Err(ClientError::UnexpectedEof);
+            tx_buf.clear();
+            let take = (req.body.len() - body_off).min(tx_buf.capacity());
+            let _ = tx_buf.put_slice(req.body.get(body_off..body_off + take).unwrap_or(&[]));
+            body_off += take;
         }
-    }
 
-    Ok((
-        resp_ver,
-        resp_status,
-        resp_body_out.len() - start_len,
-        keep_alive,
-    ))
+        drop(tx_buf);
+
+        // Receive and parse response head (skipping intermediate 1xx informational responses except 101).
+        let mut stream = StreamBuf::new(rx_buf);
+        let (resp_ver, resp_status, framing, keep_alive) = loop {
+            if !stream.is_empty() {
+                match step_parse_resp_head_sync(
+                    stream.readable(),
+                    req.method,
+                    &req.limits,
+                    resp_hdrs_out.as_deref_mut(),
+                )? {
+                    RespHeadStep::NeedMore => {}
+                    RespHeadStep::SkipInfo(head_len) => {
+                        stream.consume(head_len);
+                        continue;
+                    }
+                    RespHeadStep::Done {
+                        head_len,
+                        version,
+                        status,
+                        framing,
+                        keep_alive,
+                    } => {
+                        stream.consume(head_len);
+                        break (version, status, framing, keep_alive);
+                    }
+                }
+            }
+
+            let n = transport
+                .recv_into_stream(ctx, pool, &mut stream, deadline)
+                .await?;
+            if n == 0 {
+                return Err(ClientError::UnexpectedEof);
+            }
+        };
+
+        let start_len = resp_body_out.len();
+        let mut chunk_dec = ChunkedDecoder::new(req.limits.max_body_bytes);
+        // Single body-read loop avoids duplicating `recv_into_stream` await states across framing arms.
+        loop {
+            let need_more = match framing {
+                BodyFraming::None | BodyFraming::Tunnel => false,
+                BodyFraming::ContentLength(total) => {
+                    if total > req.limits.max_body_bytes {
+                        return Err(ClientError::Protocol(H1Error::BodyTooLarge));
+                    }
+
+                    let need = usize::try_from(total).map_err(|_| ClientError::Capacity)?;
+                    let have = resp_body_out.len() - start_len;
+                    if have >= need {
+                        false
+                    } else if !stream.is_empty() {
+                        let take = (need - have).min(stream.readable_len());
+                        let _ = resp_body_out
+                            .put_slice(stream.readable().get(..take).unwrap_or(&[]))
+                            .map_err(|_| ClientError::Capacity)?;
+                        stream.consume(take);
+                        continue;
+                    } else {
+                        true
+                    }
+                }
+                BodyFraming::Chunked => match chunk_dec.decode(stream.readable(), resp_body_out) {
+                    Ok(ChunkStep::Done { consumed, .. }) => {
+                        stream.consume(consumed);
+                        false
+                    }
+                    Ok(ChunkStep::Progress { consumed, .. }) => {
+                        stream.consume(consumed);
+                        continue;
+                    }
+                    Ok(ChunkStep::NeedMore) => true,
+                    Ok(ChunkStep::OutputFull) => return Err(ClientError::Capacity),
+                    Err(e) => return Err(ClientError::Protocol(e)),
+                },
+                BodyFraming::CloseDelimited => {
+                    if !stream.is_empty() {
+                        let have = resp_body_out.len() - start_len;
+                        if ((have.saturating_add(stream.readable_len())) as u64)
+                            > req.limits.max_body_bytes
+                        {
+                            return Err(ClientError::Protocol(H1Error::BodyTooLarge));
+                        }
+
+                        let _ = resp_body_out
+                            .put_slice(stream.readable())
+                            .map_err(|_| ClientError::Capacity)?;
+                        stream.clear();
+                    }
+
+                    true
+                }
+            };
+
+            if !need_more {
+                break;
+            }
+
+            let n = transport
+                .recv_into_stream(ctx, pool, &mut stream, deadline)
+                .await?;
+            if n == 0 {
+                if matches!(framing, BodyFraming::CloseDelimited) {
+                    break;
+                }
+
+                return Err(ClientError::UnexpectedEof);
+            }
+        }
+
+        Ok((
+            resp_ver,
+            resp_status,
+            resp_body_out.len() - start_len,
+            keep_alive,
+        ))
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(crate) async fn h2_request_transport_inner<'a>(
+pub(crate) fn h2_request_transport_inner<'a>(
     ctx: ShardCtx<'a>,
     transport: &mut TransportRef<'_, '_>,
     pool: &'a IoPool<'a>,
@@ -561,294 +597,293 @@ pub(crate) async fn h2_request_transport_inner<'a>(
     req: &ClientRequest<'_>,
     mut resp_headers_out: Option<&mut CapturedRespHeaders>,
     resp_body_out: &mut ByteBuf<'_>,
-) -> Result<(Version, StatusCode, usize, bool), ClientError> {
-    let mut tx_buf = pool.acquire_one().ok_or(ClientError::PoolExhausted)?;
-    let rx_buf = pool.acquire_one().ok_or(ClientError::PoolExhausted)?;
-    let deadline = Deadline::after(ctx.now(), req.timeout);
+) -> impl Future<Output = Result<(Version, StatusCode, usize, bool), ClientError>> {
+    async move {
+        let mut tx_buf = pool.acquire_one().ok_or(ClientError::PoolExhausted)?;
+        let rx_buf = pool.acquire_one().ok_or(ClientError::PoolExhausted)?;
+        let deadline = Deadline::after(ctx.now(), req.timeout);
 
-    // Encode preface (first call only) + HEADERS + initial DATA directly into `tx_buf`.
-    let (stream_id, mut body_sent) = encode_h2_req_initial(
-        &mut tx_buf,
-        h2,
-        send_preface,
-        transport.is_tls(),
-        default_origin,
-        req,
-    )?;
+        // Encode preface (first call only) + HEADERS + initial DATA directly into `tx_buf`.
+        let (stream_id, mut body_sent) = encode_h2_req_initial(
+            &mut tx_buf,
+            h2,
+            send_preface,
+            transport.is_tls(),
+            default_origin,
+            req,
+        )?;
 
-    // Single send loop for initial preface/headers/data plus any remaining body chunks.
-    loop {
-        let (sres, returned) = transport.send_iobuf(ctx, pool, tx_buf, deadline).await;
-        tx_buf = returned;
-        sres?;
-        if body_sent >= req.body.len() {
-            break;
-        }
-
-        let rem = req.body.get(body_sent..).unwrap_or(&[]);
-        tx_buf.clear();
-        let n = tx_buf
-            .write_with(|out| h2.send_data(stream_id, rem, true, out))
-            .map_err(|_| ClientError::Capacity)?;
-        if n == 0 {
-            break;
-        }
-
-        body_sent += n;
-    }
-
-    let mut stream = StreamBuf::new(rx_buf);
-    let mut resp_status: Option<StatusCode> = None;
-    let start_len = resp_body_out.len();
-    let mut done = false;
-
-    while !done {
-        let need_flush = {
-            tx_buf.clear();
-            tx_buf.write_with(|out_buf| -> Result<(), ClientError> {
-                loop {
-                    match h2.step(stream.readable(), out_buf) {
-                        Ok((consumed, ev)) => match ev {
-                            Some(H2Event::Data {
-                                stream_id: sid,
-                                offset,
-                                len,
-                                end_stream,
-                            }) if sid == stream_id => {
-                                let d = stream
-                                    .readable()
-                                    .get(offset..offset.saturating_add(len))
-                                    .unwrap_or(&[]);
-                                let have = resp_body_out.len() - start_len;
-                                if ((have.saturating_add(d.len())) as u64)
-                                    > req.limits.max_body_bytes
-                                {
-                                    return Err(ClientError::Protocol(H1Error::BodyTooLarge));
-                                }
-
-                                let _ = resp_body_out
-                                    .put_slice(d)
-                                    .map_err(|_| ClientError::Capacity)?;
-                                if consumed > 0 {
-                                    stream.consume(consumed);
-                                }
-
-                                if end_stream {
-                                    done = true;
-                                    break;
-                                }
-                            }
-                            other => {
-                                if consumed > 0 {
-                                    stream.consume(consumed);
-                                }
-
-                                match other {
-                                    Some(H2Event::ResponseHeaders {
-                                        stream_id: sid,
-                                        status,
-                                        end_stream,
-                                    }) if sid == stream_id => {
-                                        if status.is_informational() {
-                                            if end_stream {
-                                                return Err(ClientError::H2Protocol(
-                                                    H2ErrorCode::ProtocolError,
-                                                ));
-                                            }
-                                        } else {
-                                            resp_status = Some(status);
-                                            if let Some(out_h) = resp_headers_out.as_deref_mut() {
-                                                out_h.clear();
-                                                if let Some(rh) = h2.last_response_headers() {
-                                                    for (k, v) in rh.iter_headers() {
-                                                        if let Ok(nk) =
-                                                            InlineStr::<32>::try_from_str(k)
-                                                            && let Ok(vs) = core::str::from_utf8(v)
-                                                            && let Ok(vk) =
-                                                                InlineStr::<96>::try_from_str(vs)
-                                                        {
-                                                            let _ = out_h.try_push((nk, vk));
-                                                        }
-                                                    }
-                                                }
-                                            }
-
-                                            if end_stream {
-                                                done = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    Some(H2Event::StreamReset {
-                                        stream_id: sid,
-                                        error,
-                                    }) if sid == stream_id => {
-                                        return Err(ClientError::H2Protocol(error));
-                                    }
-                                    Some(H2Event::GoAway { error, .. }) => {
-                                        return Err(ClientError::H2Protocol(error));
-                                    }
-                                    None if consumed == 0 => break,
-                                    _ => {}
-                                }
-                            }
-                        },
-                        Err(ce) => return Err(ClientError::H2Protocol(ce.code)),
-                    }
-                }
-
-                if body_sent < req.body.len() {
-                    let rem = req.body.get(body_sent..).unwrap_or(&[]);
-                    if let Ok(n) = h2.send_data(stream_id, rem, true, out_buf) {
-                        body_sent += n;
-                    }
-                }
-
-                Ok(())
-            })?;
-
-            !tx_buf.is_empty()
-        };
-
-        if need_flush {
+        // Single send loop for initial preface/headers/data plus any remaining body chunks.
+        loop {
             let (sres, returned) = transport.send_iobuf(ctx, pool, tx_buf, deadline).await;
             tx_buf = returned;
             sres?;
+            if body_sent >= req.body.len() {
+                break;
+            }
+
+            let rem = req.body.get(body_sent..).unwrap_or(&[]);
+            tx_buf.clear();
+            let n = tx_buf
+                .write_with(|out| h2.send_data(stream_id, rem, true, out))
+                .map_err(|_| ClientError::Capacity)?;
+            if n == 0 {
+                break;
+            }
+
+            body_sent += n;
         }
 
-        let can_send_more = body_sent < req.body.len() && h2.stream_send_window(stream_id) > 0;
-        if !done && !can_send_more {
-            let n = transport
-                .recv_into_stream(ctx, pool, &mut stream, deadline)
-                .await?;
-            if n == 0 {
-                return Err(ClientError::UnexpectedEof);
+        let mut stream = StreamBuf::new(rx_buf);
+        let mut resp_status: Option<StatusCode> = None;
+        let start_len = resp_body_out.len();
+        let mut done = false;
+
+        while !done {
+            let need_flush = {
+                tx_buf.clear();
+                tx_buf.write_with(|out_buf| -> Result<(), ClientError> {
+                    loop {
+                        match h2.step(stream.readable(), out_buf) {
+                            Ok((consumed, ev)) => match ev {
+                                Some(H2Event::Data {
+                                    stream_id: sid,
+                                    offset,
+                                    len,
+                                    end_stream,
+                                }) if sid == stream_id => {
+                                    let d = stream
+                                        .readable()
+                                        .get(offset..offset.saturating_add(len))
+                                        .unwrap_or(&[]);
+                                    let have = resp_body_out.len() - start_len;
+                                    if ((have.saturating_add(d.len())) as u64)
+                                        > req.limits.max_body_bytes
+                                    {
+                                        return Err(ClientError::Protocol(H1Error::BodyTooLarge));
+                                    }
+
+                                    let _ = resp_body_out
+                                        .put_slice(d)
+                                        .map_err(|_| ClientError::Capacity)?;
+                                    if consumed > 0 {
+                                        stream.consume(consumed);
+                                    }
+
+                                    if end_stream {
+                                        done = true;
+                                        break;
+                                    }
+                                }
+                                other => {
+                                    if consumed > 0 {
+                                        stream.consume(consumed);
+                                    }
+
+                                    match other {
+                                        Some(H2Event::ResponseHeaders {
+                                            stream_id: sid,
+                                            status,
+                                            end_stream,
+                                        }) if sid == stream_id => {
+                                            if status.is_informational() {
+                                                if end_stream {
+                                                    return Err(ClientError::H2Protocol(
+                                                        H2ErrorCode::ProtocolError,
+                                                    ));
+                                                }
+                                            } else {
+                                                resp_status = Some(status);
+                                                if let Some(out_h) = resp_headers_out.as_deref_mut()
+                                                {
+                                                    out_h.clear();
+                                                    if let Some(rh) = h2.last_response_headers() {
+                                                        for (k, v) in rh.iter_headers() {
+                                                            if let Ok(nk) =
+                                                                InlineStr::<32>::try_from_str(k)
+                                                                && let Ok(vs) =
+                                                                    core::str::from_utf8(v)
+                                                                && let Ok(vk) =
+                                                                    InlineStr::<96>::try_from_str(
+                                                                        vs,
+                                                                    )
+                                                            {
+                                                                let _ = out_h.try_push((nk, vk));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                if end_stream {
+                                                    done = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        Some(H2Event::StreamReset {
+                                            stream_id: sid,
+                                            error,
+                                        }) if sid == stream_id => {
+                                            return Err(ClientError::H2Protocol(error));
+                                        }
+                                        Some(H2Event::GoAway { error, .. }) => {
+                                            return Err(ClientError::H2Protocol(error));
+                                        }
+                                        None if consumed == 0 => break,
+                                        _ => {}
+                                    }
+                                }
+                            },
+                            Err(ce) => return Err(ClientError::H2Protocol(ce.code)),
+                        }
+                    }
+
+                    if body_sent < req.body.len() {
+                        let rem = req.body.get(body_sent..).unwrap_or(&[]);
+                        if let Ok(n) = h2.send_data(stream_id, rem, true, out_buf) {
+                            body_sent += n;
+                        }
+                    }
+
+                    Ok(())
+                })?;
+
+                !tx_buf.is_empty()
+            };
+
+            if need_flush {
+                let (sres, returned) = transport.send_iobuf(ctx, pool, tx_buf, deadline).await;
+                tx_buf = returned;
+                sres?;
+            }
+
+            let can_send_more = body_sent < req.body.len() && h2.stream_send_window(stream_id) > 0;
+            if !done && !can_send_more {
+                let n = transport
+                    .recv_into_stream(ctx, pool, &mut stream, deadline)
+                    .await?;
+                if n == 0 {
+                    return Err(ClientError::UnexpectedEof);
+                }
             }
         }
-    }
 
-    let status = resp_status.ok_or(ClientError::H2Protocol(H2ErrorCode::ProtocolError))?;
-    Ok((
-        Version::Http2,
-        status,
-        resp_body_out.len() - start_len,
-        true,
-    ))
+        let status = resp_status.ok_or(ClientError::H2Protocol(H2ErrorCode::ProtocolError))?;
+        Ok((
+            Version::Http2,
+            status,
+            resp_body_out.len() - start_len,
+            true,
+        ))
+    }
+}
+
+/// Sends `req` over `h2` if there is one, along with whether its preface is still due, and over
+/// HTTP/1.x otherwise.
+fn exchange<'a>(
+    ctx: ShardCtx<'a>,
+    mut transport: TransportRef<'_, '_>,
+    pool: &'a IoPool<'a>,
+    h2: Option<(&mut H2Connection, bool)>,
+    req: &ClientRequest<'_>,
+    resp_body_out: &mut ByteBuf<'_>,
+) -> impl Future<Output = Result<ClientResponse, ClientError>> {
+    async move {
+        let origin = origin_of(req, transport.is_tls());
+        let mut attempt = Attempts::start(ctx, req.tel, origin, slice::from_ref(req));
+        let mut headers = InlineVec::new();
+        let captured = Some(&mut headers);
+        let done = match h2 {
+            Some((h2, send_preface)) => {
+                h2_request_transport_inner(
+                    ctx,
+                    &mut transport,
+                    pool,
+                    h2,
+                    send_preface,
+                    None,
+                    req,
+                    captured,
+                    resp_body_out,
+                )
+                .await
+            }
+            None => {
+                h1_request_transport_inner(
+                    ctx,
+                    &mut transport,
+                    pool,
+                    None,
+                    req,
+                    captured,
+                    resp_body_out,
+                )
+                .await
+            }
+        };
+
+        let (version, status, body_len, keep_alive) = done.inspect_err(|&e| attempt.fail(e))?;
+        attempt.finish(0, version, status);
+        Ok(ClientResponse {
+            version,
+            status,
+            headers,
+            body_len,
+            keep_alive,
+        })
+    }
 }
 
 /// Performs a single HTTP/1.0 or HTTP/1.1 request/response exchange on an open `conn`.
-pub async fn http1_request<'a>(
+pub fn http1_request<'a>(
     ctx: ShardCtx<'a>,
     conn: &TcpConn,
     pool: &'a IoPool<'a>,
     req: &ClientRequest<'_>,
     resp_body_out: &mut ByteBuf<'_>,
-) -> Result<ClientResponse, ClientError> {
-    let mut out = ClientResponse {
-        version: Version::Http11,
-        status: StatusCode::OK,
-        headers: InlineVec::new(),
-        body_len: 0,
-        keep_alive: false,
-    };
-
-    let mut tr = TransportRef::Plain(conn);
-    let (version, status, body_len, keep_alive) = h1_request_transport_inner(
+) -> impl Future<Output = Result<ClientResponse, ClientError>> {
+    exchange(
         ctx,
-        &mut tr,
+        TransportRef::Plain(conn),
         pool,
         None,
         req,
-        Some(&mut out.headers),
         resp_body_out,
     )
-    .await?;
-    out.version = version;
-    out.status = status;
-    out.body_len = body_len;
-    out.keep_alive = keep_alive;
-    Ok(out)
 }
 
 /// Performs a complete HTTP/2 prior-knowledge (`h2c`) request/response exchange on an open `conn`.
 ///
 /// Reuses `h2` across multiple sequential requests on the same TCP connection (the preface and
 /// initial `SETTINGS` frame are automatically emitted once on the first call).
-pub async fn http2_request<'a>(
+pub fn http2_request<'a>(
     ctx: ShardCtx<'a>,
     conn: &TcpConn,
     pool: &'a IoPool<'a>,
     h2: &mut H2Connection,
     req: &ClientRequest<'_>,
     resp_body_out: &mut ByteBuf<'_>,
-) -> Result<ClientResponse, ClientError> {
-    let mut out = ClientResponse {
-        version: Version::Http2,
-        status: StatusCode::OK,
-        headers: InlineVec::new(),
-        body_len: 0,
-        keep_alive: true,
-    };
-
-    let mut tr = TransportRef::Plain(conn);
-    let (version, status, body_len, keep_alive) = h2_request_transport_inner(
-        ctx,
-        &mut tr,
-        pool,
-        h2,
-        true,
-        None,
-        req,
-        Some(&mut out.headers),
-        resp_body_out,
-    )
-    .await?;
-    out.version = version;
-    out.status = status;
-    out.body_len = body_len;
-    out.keep_alive = keep_alive;
-    Ok(out)
+) -> impl Future<Output = Result<ClientResponse, ClientError>> {
+    let transport = TransportRef::Plain(conn);
+    exchange(ctx, transport, pool, Some((h2, true)), req, resp_body_out)
 }
 
 /// Performs an HTTP/1.1 request/response exchange over an established PQ-first [`TlsStream`].
-pub async fn https1_request<'a>(
+pub fn https1_request<'a>(
     ctx: ShardCtx<'a>,
     tls: &mut TlsStream<'_>,
     pool: &'a IoPool<'a>,
     req: &ClientRequest<'_>,
     resp_body_out: &mut ByteBuf<'_>,
-) -> Result<ClientResponse, ClientError> {
-    let mut out = ClientResponse {
-        version: Version::Http11,
-        status: StatusCode::OK,
-        headers: InlineVec::new(),
-        body_len: 0,
-        keep_alive: false,
-    };
-
-    let mut tr = TransportRef::Tls(tls);
-    let (version, status, body_len, keep_alive) = h1_request_transport_inner(
-        ctx,
-        &mut tr,
-        pool,
-        None,
-        req,
-        Some(&mut out.headers),
-        resp_body_out,
-    )
-    .await?;
-    out.version = version;
-    out.status = status;
-    out.body_len = body_len;
-    out.keep_alive = keep_alive;
-    Ok(out)
+) -> impl Future<Output = Result<ClientResponse, ClientError>> {
+    exchange(ctx, TransportRef::Tls(tls), pool, None, req, resp_body_out)
 }
 
 /// Performs an HTTP/2 request over an established PQ-first [`TlsStream`] (ALPN `h2`).
 ///
 /// Set `send_preface = true` on the first request of an [`H2Connection`], and `false` on
 /// subsequent pooled/multiplexed requests reusing the same `H2Connection`.
-pub async fn https2_request<'a>(
+pub fn https2_request<'a>(
     ctx: ShardCtx<'a>,
     tls: &mut TlsStream<'_>,
     pool: &'a IoPool<'a>,
@@ -856,33 +891,10 @@ pub async fn https2_request<'a>(
     send_preface: bool,
     req: &ClientRequest<'_>,
     resp_body_out: &mut ByteBuf<'_>,
-) -> Result<ClientResponse, ClientError> {
-    let mut out = ClientResponse {
-        version: Version::Http2,
-        status: StatusCode::OK,
-        headers: InlineVec::new(),
-        body_len: 0,
-        keep_alive: true,
-    };
-
-    let mut tr = TransportRef::Tls(tls);
-    let (version, status, body_len, keep_alive) = h2_request_transport_inner(
-        ctx,
-        &mut tr,
-        pool,
-        h2,
-        send_preface,
-        None,
-        req,
-        Some(&mut out.headers),
-        resp_body_out,
-    )
-    .await?;
-    out.version = version;
-    out.status = status;
-    out.body_len = body_len;
-    out.keep_alive = keep_alive;
-    Ok(out)
+) -> impl Future<Output = Result<ClientResponse, ClientError>> {
+    let transport = TransportRef::Tls(tls);
+    let h2 = Some((h2, send_preface));
+    exchange(ctx, transport, pool, h2, req, resp_body_out)
 }
 
 /// Maximum concurrent HTTP/2 streams multiplexed in a single [`https2_request_batch`] call.
@@ -892,6 +904,8 @@ pub const MAX_H2_BATCH_STREAMS: usize = 16;
 ///
 /// Multiplexes all requests onto `h2` in a single coalesced write flight, writing each stream's
 /// status into `statuses_out[i]` and response body into `bodies_out[i]`.
+///
+/// The batch is observed as a whole if one of its requests is, under the first one's host.
 #[allow(clippy::too_many_arguments)]
 pub async fn https2_request_batch<'a>(
     ctx: ShardCtx<'a>,
@@ -903,6 +917,11 @@ pub async fn https2_request_batch<'a>(
     statuses_out: &mut [StatusCode],
     bodies_out: &mut [ByteBuf<'_>],
 ) -> Result<usize, ClientError> {
+    let origin = reqs
+        .first()
+        .map_or(Origin::https("", 0), |r| origin_of(r, true));
+    let tel = reqs.iter().find_map(|r| r.tel);
+    let mut attempts = Attempts::start(ctx, tel, origin, reqs);
     https2_request_batch_inner(
         ctx,
         tls,
@@ -911,10 +930,12 @@ pub async fn https2_request_batch<'a>(
         send_preface,
         None,
         reqs,
+        &mut attempts,
         statuses_out,
         bodies_out,
     )
     .await
+    .inspect_err(|&err| attempts.fail(err))
 }
 
 #[inline(never)]
@@ -971,7 +992,7 @@ fn encode_h2_batch_item(
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(crate) async fn https2_request_batch_inner<'a>(
+pub(crate) fn https2_request_batch_inner<'a>(
     ctx: ShardCtx<'a>,
     tls: &mut TlsStream<'_>,
     pool: &'a IoPool<'a>,
@@ -979,288 +1000,260 @@ pub(crate) async fn https2_request_batch_inner<'a>(
     send_preface: bool,
     default_origin: Option<Origin<'_>>,
     reqs: &[ClientRequest<'_>],
+    attempts: &mut Attempts<'_, '_>,
     statuses_out: &mut [StatusCode],
     bodies_out: &mut [ByteBuf<'_>],
-) -> Result<usize, ClientError> {
-    let count = reqs.len();
-    if count == 0 {
-        return Ok(0);
-    }
-
-    if count > MAX_H2_BATCH_STREAMS || statuses_out.len() < count || bodies_out.len() < count {
-        return Err(ClientError::Capacity);
-    }
-
-    let mut tx_buf = pool.acquire_one().ok_or(ClientError::PoolExhausted)?;
-    let rx_buf = pool.acquire_one().ok_or(ClientError::PoolExhausted)?;
-    let max_timeout = reqs
-        .iter()
-        .map(|r| r.timeout)
-        .max()
-        .unwrap_or(Duration::from_nanos(5_000_000_000));
-    let deadline = Deadline::after(ctx.now(), max_timeout);
-
-    let mut stream_ids = [0u32; MAX_H2_BATCH_STREAMS];
-    let mut body_sent = [0u32; MAX_H2_BATCH_STREAMS];
-    let mut body_start = [0u32; MAX_H2_BATCH_STREAMS];
-    let mut done_flags = [false; MAX_H2_BATCH_STREAMS];
-    let mut got_status = [false; MAX_H2_BATCH_STREAMS];
-
-    for (idx, b) in bodies_out.iter().take(count).enumerate() {
-        if let Some(slot) = body_start.get_mut(idx) {
-            *slot = u32::try_from(b.len()).map_err(|_| ClientError::Capacity)?;
-        }
-    }
-
-    // Pipeline preface (once) + all HEADERS + initial DATA frames into a coalesced TLS write flight.
-    tx_buf.clear();
-    let mut preface_pending = send_preface;
-    for (idx, req) in reqs.iter().enumerate() {
-        // Flush `tx_buf` if getting close to full so large batches never overflow a single IoBuf.
-        if tx_buf.remaining() < 512 + req.body.len().min(4096) && !tx_buf.is_empty() {
-            tls.write_all(ctx, pool, tx_buf.as_slice(), deadline)
-                .await?;
-            tx_buf.clear();
+) -> impl Future<Output = Result<usize, ClientError>> {
+    async move {
+        let count = reqs.len();
+        if count == 0 {
+            return Ok(0);
         }
 
-        let (sid, sent) =
-            encode_h2_batch_item(&mut tx_buf, h2, &mut preface_pending, default_origin, req)?;
-        if let Some(slot) = stream_ids.get_mut(idx) {
-            *slot = sid;
+        if count > MAX_H2_BATCH_STREAMS || statuses_out.len() < count || bodies_out.len() < count {
+            return Err(ClientError::Capacity);
         }
 
-        if let Some(bs) = body_sent.get_mut(idx) {
-            *bs = u32::try_from(sent).map_err(|_| ClientError::Capacity)?;
-        }
-    }
+        let mut tx_buf = pool.acquire_one().ok_or(ClientError::PoolExhausted)?;
+        let rx_buf = pool.acquire_one().ok_or(ClientError::PoolExhausted)?;
+        let max_timeout = reqs
+            .iter()
+            .map(|r| r.timeout)
+            .max()
+            .unwrap_or(Duration::from_nanos(5_000_000_000));
+        let deadline = Deadline::after(ctx.now(), max_timeout);
 
-    if !tx_buf.is_empty() {
-        tls.write_all(ctx, pool, tx_buf.as_slice(), deadline)
-            .await?;
-    }
+        let mut stream_ids = [0u32; MAX_H2_BATCH_STREAMS];
+        let mut body_sent = [0u32; MAX_H2_BATCH_STREAMS];
+        let mut body_start = [0u32; MAX_H2_BATCH_STREAMS];
+        let mut done_flags = [false; MAX_H2_BATCH_STREAMS];
+        let mut got_status = [false; MAX_H2_BATCH_STREAMS];
 
-    let mut stream = StreamBuf::new(rx_buf);
-    let mut remaining = count;
-    while remaining > 0 {
-        let need_flush = {
-            tx_buf.clear();
-            tx_buf.write_with(|out_buf| -> Result<(), ClientError> {
-                loop {
-                    match h2.step(stream.readable(), out_buf) {
-                        Ok((consumed, ev)) => match ev {
-                            Some(H2Event::Data {
-                                stream_id: sid,
-                                offset,
-                                len,
-                                end_stream,
-                            }) => {
-                                if let Some(idx) = stream_ids
-                                    .get(..count)
-                                    .and_then(|s| s.iter().position(|&x| x == sid))
-                                {
-                                    let d = stream
-                                        .readable()
-                                        .get(offset..offset.saturating_add(len))
-                                        .unwrap_or(&[]);
-                                    let max_body =
-                                        reqs.get(idx).map_or(u64::MAX, |r| r.limits.max_body_bytes);
-                                    let start_b =
-                                        body_start.get(idx).copied().unwrap_or(0) as usize;
-
-                                    if let Some(body) = bodies_out.get_mut(idx) {
-                                        let have = body.len().saturating_sub(start_b);
-                                        if ((have.saturating_add(d.len())) as u64) > max_body {
-                                            return Err(ClientError::Protocol(
-                                                H1Error::BodyTooLarge,
-                                            ));
-                                        }
-
-                                        let _ =
-                                            body.put_slice(d).map_err(|_| ClientError::Capacity)?;
-                                    }
-
-                                    if end_stream
-                                        && let Some(df) = done_flags.get_mut(idx)
-                                        && !*df
-                                    {
-                                        *df = true;
-                                        remaining = remaining.saturating_sub(1);
-                                    }
-                                }
-
-                                if consumed > 0 {
-                                    stream.consume(consumed);
-                                }
-
-                                if remaining == 0 {
-                                    break;
-                                }
-                            }
-                            other => {
-                                if consumed > 0 {
-                                    stream.consume(consumed);
-                                }
-
-                                match other {
-                                    Some(H2Event::ResponseHeaders {
-                                        stream_id: sid,
-                                        status,
-                                        end_stream,
-                                    }) => {
-                                        if status.is_informational() {
-                                            if end_stream {
-                                                return Err(ClientError::H2Protocol(
-                                                    H2ErrorCode::ProtocolError,
-                                                ));
-                                            }
-                                        } else if let Some(idx) = stream_ids
-                                            .get(..count)
-                                            .and_then(|s| s.iter().position(|&x| x == sid))
-                                        {
-                                            if let Some(st) = statuses_out.get_mut(idx) {
-                                                *st = status;
-                                            }
-
-                                            if let Some(gs) = got_status.get_mut(idx) {
-                                                *gs = true;
-                                            }
-
-                                            if end_stream
-                                                && let Some(df) = done_flags.get_mut(idx)
-                                                && !*df
-                                            {
-                                                *df = true;
-                                                remaining = remaining.saturating_sub(1);
-                                            }
-                                        }
-
-                                        if remaining == 0 {
-                                            break;
-                                        }
-                                    }
-                                    Some(
-                                        H2Event::StreamReset { error, .. }
-                                        | H2Event::GoAway { error, .. },
-                                    ) => {
-                                        return Err(ClientError::H2Protocol(error));
-                                    }
-                                    None if consumed == 0 => break,
-                                    _ => {}
-                                }
-                            }
-                        },
-                        Err(ce) => return Err(ClientError::H2Protocol(ce.code)),
-                    }
-                }
-
-                for (idx, req) in reqs.iter().enumerate() {
-                    let sent = body_sent.get(idx).map_or(req.body.len(), |&v| v as usize);
-                    let sid = stream_ids.get(idx).copied().unwrap_or(0);
-                    if sent < req.body.len()
-                        && sid != 0
-                        && let Some(rem) = req.body.get(sent..)
-                        && let Ok(n) = h2.send_data(sid, rem, true, out_buf)
-                        && let Some(bs) = body_sent.get_mut(idx)
-                    {
-                        *bs = bs.saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
-                    }
-
-                    if out_buf.remaining() < 64 {
-                        break;
-                    }
-                }
-
-                Ok(())
-            })?;
-
-            !tx_buf.is_empty()
-        };
-
-        if need_flush {
-            tls.write_all(ctx, pool, tx_buf.as_slice(), deadline)
-                .await?;
-        }
-
-        let can_send_more = reqs.iter().enumerate().any(|(idx, r)| {
-            let sent = body_sent.get(idx).map_or(r.body.len(), |&v| v as usize);
-            let sid = stream_ids.get(idx).copied().unwrap_or(0);
-            sent < r.body.len() && sid != 0 && h2.stream_send_window(sid) > 0
-        });
-
-        if remaining > 0 && !can_send_more {
-            let n = tls
-                .read_into_stream(ctx, pool, &mut stream, deadline)
-                .await?;
-            if n == 0 {
-                return Err(ClientError::UnexpectedEof);
+        for (idx, b) in bodies_out.iter().take(count).enumerate() {
+            if let Some(slot) = body_start.get_mut(idx) {
+                *slot = u32::try_from(b.len()).map_err(|_| ClientError::Capacity)?;
             }
         }
-    }
 
-    if got_status
-        .get(..count)
-        .is_some_and(|s| s.iter().all(|&g| g))
-    {
-        Ok(count)
-    } else {
-        Err(ClientError::H2Protocol(H2ErrorCode::ProtocolError))
+        // Pipeline preface (once) + all HEADERS + initial DATA frames into a coalesced TLS write flight.
+        tx_buf.clear();
+        let mut preface_pending = send_preface;
+        for (idx, req) in reqs.iter().enumerate() {
+            // Flush `tx_buf` if getting close to full so large batches never overflow a single IoBuf.
+            if tx_buf.remaining() < 512 + req.body.len().min(4096) && !tx_buf.is_empty() {
+                tls.write_all(ctx, pool, tx_buf.as_slice(), deadline)
+                    .await?;
+                tx_buf.clear();
+            }
+
+            let (sid, sent) =
+                encode_h2_batch_item(&mut tx_buf, h2, &mut preface_pending, default_origin, req)?;
+            if let Some(slot) = stream_ids.get_mut(idx) {
+                *slot = sid;
+            }
+
+            if let Some(bs) = body_sent.get_mut(idx) {
+                *bs = u32::try_from(sent).map_err(|_| ClientError::Capacity)?;
+            }
+        }
+
+        if !tx_buf.is_empty() {
+            tls.write_all(ctx, pool, tx_buf.as_slice(), deadline)
+                .await?;
+        }
+
+        let mut stream = StreamBuf::new(rx_buf);
+        let mut remaining = count;
+        while remaining > 0 {
+            let need_flush = {
+                tx_buf.clear();
+                tx_buf.write_with(|out_buf| -> Result<(), ClientError> {
+                    loop {
+                        match h2.step(stream.readable(), out_buf) {
+                            Ok((consumed, ev)) => match ev {
+                                Some(H2Event::Data {
+                                    stream_id: sid,
+                                    offset,
+                                    len,
+                                    end_stream,
+                                }) => {
+                                    if let Some(idx) = stream_ids
+                                        .get(..count)
+                                        .and_then(|s| s.iter().position(|&x| x == sid))
+                                    {
+                                        let d = stream
+                                            .readable()
+                                            .get(offset..offset.saturating_add(len))
+                                            .unwrap_or(&[]);
+                                        let max_body = reqs
+                                            .get(idx)
+                                            .map_or(u64::MAX, |r| r.limits.max_body_bytes);
+                                        let start_b =
+                                            body_start.get(idx).copied().unwrap_or(0) as usize;
+
+                                        if let Some(body) = bodies_out.get_mut(idx) {
+                                            let have = body.len().saturating_sub(start_b);
+                                            if ((have.saturating_add(d.len())) as u64) > max_body {
+                                                return Err(ClientError::Protocol(
+                                                    H1Error::BodyTooLarge,
+                                                ));
+                                            }
+
+                                            let _ = body
+                                                .put_slice(d)
+                                                .map_err(|_| ClientError::Capacity)?;
+                                        }
+
+                                        if end_stream
+                                            && let Some(df) = done_flags.get_mut(idx)
+                                            && !*df
+                                        {
+                                            *df = true;
+                                            remaining = remaining.saturating_sub(1);
+                                            if got_status.get(idx) == Some(&true)
+                                                && let Some(&status) = statuses_out.get(idx)
+                                            {
+                                                attempts.finish(idx, Version::Http2, status);
+                                            }
+                                        }
+                                    }
+
+                                    if consumed > 0 {
+                                        stream.consume(consumed);
+                                    }
+
+                                    if remaining == 0 {
+                                        break;
+                                    }
+                                }
+                                other => {
+                                    if consumed > 0 {
+                                        stream.consume(consumed);
+                                    }
+
+                                    match other {
+                                        Some(H2Event::ResponseHeaders {
+                                            stream_id: sid,
+                                            status,
+                                            end_stream,
+                                        }) => {
+                                            if status.is_informational() {
+                                                if end_stream {
+                                                    return Err(ClientError::H2Protocol(
+                                                        H2ErrorCode::ProtocolError,
+                                                    ));
+                                                }
+                                            } else if let Some(idx) = stream_ids
+                                                .get(..count)
+                                                .and_then(|s| s.iter().position(|&x| x == sid))
+                                            {
+                                                if let Some(st) = statuses_out.get_mut(idx) {
+                                                    *st = status;
+                                                }
+
+                                                if let Some(gs) = got_status.get_mut(idx) {
+                                                    *gs = true;
+                                                }
+
+                                                if end_stream
+                                                    && let Some(df) = done_flags.get_mut(idx)
+                                                    && !*df
+                                                {
+                                                    *df = true;
+                                                    remaining = remaining.saturating_sub(1);
+                                                    attempts.finish(idx, Version::Http2, status);
+                                                }
+                                            }
+
+                                            if remaining == 0 {
+                                                break;
+                                            }
+                                        }
+                                        Some(
+                                            H2Event::StreamReset { error, .. }
+                                            | H2Event::GoAway { error, .. },
+                                        ) => {
+                                            return Err(ClientError::H2Protocol(error));
+                                        }
+                                        None if consumed == 0 => break,
+                                        _ => {}
+                                    }
+                                }
+                            },
+                            Err(ce) => return Err(ClientError::H2Protocol(ce.code)),
+                        }
+                    }
+
+                    for (idx, req) in reqs.iter().enumerate() {
+                        let sent = body_sent.get(idx).map_or(req.body.len(), |&v| v as usize);
+                        let sid = stream_ids.get(idx).copied().unwrap_or(0);
+                        if sent < req.body.len()
+                            && sid != 0
+                            && let Some(rem) = req.body.get(sent..)
+                            && let Ok(n) = h2.send_data(sid, rem, true, out_buf)
+                            && let Some(bs) = body_sent.get_mut(idx)
+                        {
+                            *bs = bs.saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
+                        }
+
+                        if out_buf.remaining() < 64 {
+                            break;
+                        }
+                    }
+
+                    Ok(())
+                })?;
+
+                !tx_buf.is_empty()
+            };
+
+            if need_flush {
+                tls.write_all(ctx, pool, tx_buf.as_slice(), deadline)
+                    .await?;
+            }
+
+            let can_send_more = reqs.iter().enumerate().any(|(idx, r)| {
+                let sent = body_sent.get(idx).map_or(r.body.len(), |&v| v as usize);
+                let sid = stream_ids.get(idx).copied().unwrap_or(0);
+                sent < r.body.len() && sid != 0 && h2.stream_send_window(sid) > 0
+            });
+
+            if remaining > 0 && !can_send_more {
+                let n = tls
+                    .read_into_stream(ctx, pool, &mut stream, deadline)
+                    .await?;
+                if n == 0 {
+                    return Err(ClientError::UnexpectedEof);
+                }
+            }
+        }
+
+        if got_status
+            .get(..count)
+            .is_some_and(|s| s.iter().all(|&g| g))
+        {
+            Ok(count)
+        } else {
+            Err(ClientError::H2Protocol(H2ErrorCode::ProtocolError))
+        }
     }
 }
 
 /// Performs an HTTPS request automatically selecting HTTP/2 or HTTP/1.1 from negotiated TLS ALPN.
-pub async fn https_request<'a>(
+pub fn https_request<'a>(
     ctx: ShardCtx<'a>,
     tls: &mut TlsStream<'_>,
     pool: &'a IoPool<'a>,
     h2: Option<(&mut H2Connection, bool)>,
     req: &ClientRequest<'_>,
     resp_body_out: &mut ByteBuf<'_>,
-) -> Result<ClientResponse, ClientError> {
+) -> impl Future<Output = Result<ClientResponse, ClientError>> {
     let alpn_h2 = tls
         .handshake_info()
         .and_then(|i| i.alpn)
         .is_some_and(|a| a.as_str() == "h2");
-    let mut out = ClientResponse {
-        version: Version::Http11,
-        status: StatusCode::OK,
-        headers: InlineVec::new(),
-        body_len: 0,
-        keep_alive: false,
-    };
-
-    let mut tr = TransportRef::Tls(tls);
-    let (version, status, body_len, keep_alive) =
-        if alpn_h2 && let Some((h2_conn, send_preface)) = h2 {
-            h2_request_transport_inner(
-                ctx,
-                &mut tr,
-                pool,
-                h2_conn,
-                send_preface,
-                None,
-                req,
-                Some(&mut out.headers),
-                resp_body_out,
-            )
-            .await?
-        } else {
-            h1_request_transport_inner(
-                ctx,
-                &mut tr,
-                pool,
-                None,
-                req,
-                Some(&mut out.headers),
-                resp_body_out,
-            )
-            .await?
-        };
-
-    out.version = version;
-    out.status = status;
-    out.body_len = body_len;
-    out.keep_alive = keep_alive;
-    Ok(out)
+    let h2 = h2.filter(|_| alpn_h2);
+    exchange(ctx, TransportRef::Tls(tls), pool, h2, req, resp_body_out)
 }
 
 enum RespHeadStep {

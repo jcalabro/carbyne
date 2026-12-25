@@ -78,7 +78,7 @@ pub use crate::resumption::{
 pub use crate::resumption::{TicketKey, TicketKeyRing};
 #[cfg(feature = "native-crypto")]
 pub use crate::stream::TlsStream;
-pub use crate::stream::{TlsStreamError, TlsStreamWith};
+pub use crate::stream::{HandshakeTimer, TlsStreamError, TlsStreamWith};
 pub use crate::wire::{
     AlertDescription, AlertLevel, CertificateCompressionAlgorithm, CipherSuite, ContentType,
     HandshakeType, NamedGroup, SignatureScheme,
