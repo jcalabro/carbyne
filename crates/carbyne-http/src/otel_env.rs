@@ -6,7 +6,6 @@ use carbyne_alloc::{AllocError, Arena};
 use carbyne_bytes::ByteBuf;
 use carbyne_encoding::percent;
 use carbyne_ops::{RegistryConfig, Sampler};
-use carbyne_rand::Seed;
 use carbyne_sys::EnvEntry;
 use carbyne_time::Duration;
 use carbyne_tls::ClientPemFiles;
@@ -26,7 +25,7 @@ const NO_LIMIT: Duration = Duration::from_nanos(u32::MAX as u64 * 1_000_000);
 /// you want to leave to whoever starts the process:
 ///
 /// ```ignore
-/// let otel = OtelEnv::read_in(&mut arena, seed, args.envs())?;
+/// let otel = OtelEnv::read_in(&mut arena, args.envs())?;
 /// let mut cfg = RegistryConfig::new(otel.service.unwrap_or("shop"), shards);
 /// cfg.resource = otel.resource_in(&mut arena, &[("service.version", "1.4.2")])?;
 /// ```
@@ -72,11 +71,9 @@ pub struct OtelEnv<'a> {
 }
 
 impl<'a> OtelEnv<'a> {
-    /// Reads the variables among `envs`, which is [`carbyne_sys::ProcessArgs::envs`]. `seed` is
-    /// that of [`OtlpConfig::new`].
+    /// Reads the variables among `envs`, which is [`carbyne_sys::ProcessArgs::envs`].
     pub fn read_in(
         arena: &mut Arena<'a>,
-        seed: Seed,
         envs: impl Iterator<Item = EnvEntry<'a>> + Clone,
     ) -> Result<Self, AllocError> {
         let mut found = envs.filter_map(Var::from_entry);
@@ -98,7 +95,7 @@ impl<'a> OtelEnv<'a> {
         let _ = vars.get(["OTEL_PROPAGATORS"], |v| only(v, "tracecontext"));
         let max_spans = vars.get(["OTEL_BSP_MAX_QUEUE_SIZE"], count_of);
 
-        let mut all = OtlpConfig::local(seed);
+        let mut all = OtlpConfig::local();
         for (name, delay) in [
             ("OTEL_BSP_SCHEDULE_DELAY", &mut all.span_delay),
             ("OTEL_BLRP_SCHEDULE_DELAY", &mut all.log_delay),

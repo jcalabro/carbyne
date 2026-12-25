@@ -659,7 +659,6 @@ mod os_server {
     fn read_otel_env<'a>(
         arena: &mut Arena<'a>,
         args: ProcessArgs,
-        seed: Seed,
         cfg: &mut RegistryConfig<'a>,
     ) -> Option<OtelEnv<'a>> {
         let say = |parts: &[&str]| {
@@ -667,7 +666,7 @@ mod os_server {
                 let _ = carbyne_sys::write_stderr_all(part.as_bytes());
             }
         };
-        let read = OtelEnv::read_in(arena, seed, args.envs())
+        let read = OtelEnv::read_in(arena, args.envs())
             .and_then(|otel| Ok((otel, otel.resource_in(arena, &[])?)));
         let Ok((otel, resource)) = read else {
             say(&["the OTEL_* variables are too long\n"]);
@@ -952,14 +951,8 @@ mod os_server {
         };
         let mut metrics_arena = metrics_map.arena();
         let mut metrics_cfg = RegistryConfig::new("carbyne_http_server", shards);
-        let Ok(seed) = Seed::from_os() else {
-            let _ = carbyne_sys::write_stderr_all(b"the OS gave no random numbers\n");
-            return 1;
-        };
         let otel = if opts.otel {
-            let otlp_seed = seed.derive(b"otlp", 0);
-            let Some(otel) = read_otel_env(&mut metrics_arena, args, otlp_seed, &mut metrics_cfg)
-            else {
+            let Some(otel) = read_otel_env(&mut metrics_arena, args, &mut metrics_cfg) else {
                 return 2;
             };
 
@@ -974,10 +967,12 @@ mod os_server {
 
         let traces = otel.is_some_and(|otel| otel.traces.is_some());
         let sampler = otel.and_then(|otel| otel.sampler);
-        let mut trace_cfg = TraceConfig::new(
-            seed.derive(b"trace", 0),
-            sampler.unwrap_or(Sampler::parent_or_ratio(1.0)),
-        );
+        let Ok(seed) = Seed::from_os() else {
+            let _ = carbyne_sys::write_stderr_all(b"the OS gave no random numbers\n");
+            return 1;
+        };
+        let mut trace_cfg =
+            TraceConfig::new(seed, sampler.unwrap_or(Sampler::parent_or_ratio(1.0)));
         if let Some(count) = otel.and_then(|otel| otel.max_spans) {
             trace_cfg.max_spans = count;
         }
@@ -1346,9 +1341,10 @@ mod os_server {
                     let spans = match otel.traces {
                         Some(cfg) => {
                             let io = with_otel_tls(io, shard.arena_mut(), cfg, &args)?;
-                            let spans = OtlpExporter::spans_in(shard.arena_mut(), tel, cfg)
-                                .and_then(|e| shard.arena_mut().alloc_val(e))
-                                .map_err(|_| OsError::out_of_memory())?;
+                            let spans =
+                                OtlpExporter::spans_in(shard.arena_mut(), tel, cfg, &mut rng)
+                                    .and_then(|e| shard.arena_mut().alloc_val(e))
+                                    .map_err(|_| OsError::out_of_memory())?;
                             Some((spans, io))
                         }
                         None => None,
@@ -1374,9 +1370,10 @@ mod os_server {
                         && shard.shard_id() == ShardId::ZERO
                     {
                         let io = with_otel_tls(io, shard.arena_mut(), cfg, &args)?;
-                        let metrics = OtlpExporter::metrics_in(shard.arena_mut(), tel, cfg)
-                            .and_then(|e| shard.arena_mut().alloc_val(e))
-                            .map_err(|_| OsError::out_of_memory())?;
+                        let metrics =
+                            OtlpExporter::metrics_in(shard.arena_mut(), tel, cfg, &mut rng)
+                                .and_then(|e| shard.arena_mut().alloc_val(e))
+                                .map_err(|_| OsError::out_of_memory())?;
                         let _ = shard.spawn(metrics.run(io, Some(&RECORDED)));
                     }
                 }

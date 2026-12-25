@@ -18,7 +18,7 @@ use carbyne_ops::semconv::{
 use carbyne_ops::{
     Label, Registry, RegistryConfig, Sampler, ShardTelemetry, SpanKind, TraceConfig, TraceContext,
 };
-use carbyne_rand::{Rng, Seed};
+use carbyne_rand::{Rng, SecureRng, Seed};
 use carbyne_runtime::ShardCtx;
 use carbyne_runtime::trace::{Field, Level, OverflowPolicy, Tracer};
 use carbyne_sim::{SimConfig, SimEngine};
@@ -362,11 +362,10 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
 
     let config = |i: usize| {
         let url = urls.get(i)?.as_str();
-        let seed = Seed::from_u64(3);
         let mut cfg = if i == 3 {
-            OtlpConfig::new(seed, "http://localhost")?.with_url(url)?
+            OtlpConfig::new("http://localhost")?.with_url(url)?
         } else {
-            OtlpConfig::new(seed, url)?
+            OtlpConfig::new(url)?
         };
         cfg.headers = Some(headers);
         cfg.span_batch = 4;
@@ -381,12 +380,13 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
     let policy = OverflowPolicy::DropOldest;
     let log = Tracer::new_in(&mut own, 4_096, clock, Level::Info, policy).map_err(|_| 1474)?;
     let log: &_ = own.alloc_val(RefCell::new(log)).map_err(|_| 1474)?;
+    let mut rng = SecureRng::from_seed(Seed::from_u64(3));
     for i in 0..4 {
         let cfg = config(i).ok_or(1475)?;
         let exporter = match i {
-            0 => OtlpExporter::spans_in(&mut own, tel, cfg),
-            3 => OtlpExporter::logs_in(&mut own, tel, cfg, log),
-            _ => OtlpExporter::metrics_in(&mut own, tel, cfg),
+            0 => OtlpExporter::spans_in(&mut own, tel, cfg, &mut rng),
+            3 => OtlpExporter::logs_in(&mut own, tel, cfg, log, &mut rng),
+            _ => OtlpExporter::metrics_in(&mut own, tel, cfg, &mut rng),
         };
         let exporter = exporter.map_err(|_| 1475)?;
         let exporter = own.alloc_val(exporter).map_err(|_| 1475)?;
@@ -435,7 +435,7 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
     let quiet_stop: &_ = own.alloc_val(AtomicBool::new(false)).map_err(|_| 1474)?;
     let mut cfg = config(0).ok_or(1475)?;
     cfg.log_delay = Duration::ZERO;
-    let exporter = OtlpExporter::logs_in(&mut own, tel, cfg, quiet).map_err(|_| 1475)?;
+    let exporter = OtlpExporter::logs_in(&mut own, tel, cfg, quiet, &mut rng).map_err(|_| 1475)?;
     let exporter = own.alloc_val(exporter).map_err(|_| 1475)?;
     let _ = sim.spawn_on(1, ShardId::ZERO, async move {
         exporter.run(io, Some(quiet_stop)).await;
@@ -608,7 +608,7 @@ fn run_outage(args: &ProcessArgs, outage: &Outage) -> Result<(), i32> {
 
     let url = own.alloc_val(InlineStr::<48>::new()).map_err(|_| 4)?;
     let _ = write!(url, "http://{}:4318/otlp", addr.ip());
-    let mut cfg = OtlpConfig::new(Seed::from_u64(3), url.as_str()).ok_or(4)?;
+    let mut cfg = OtlpConfig::new(url.as_str()).ok_or(4)?;
     let (timeout, request_timeout) = outage.timeouts;
     cfg.timeout = Duration::from_secs_saturating(timeout);
     cfg.request_timeout = Duration::from_secs_saturating(request_timeout);
@@ -619,7 +619,8 @@ fn run_outage(args: &ProcessArgs, outage: &Outage) -> Result<(), i32> {
         cfg.request_bytes = 0;
     }
 
-    let exporter = OtlpExporter::spans_in(&mut own, tel, cfg).map_err(|_| 4)?;
+    let mut rng = SecureRng::from_seed(Seed::from_u64(3));
+    let exporter = OtlpExporter::spans_in(&mut own, tel, cfg, &mut rng).map_err(|_| 4)?;
     let exporter = own.alloc_val(exporter).map_err(|_| 4)?;
     let clock: &_ = own.alloc_val(ShardClock(ctx1)).map_err(|_| 4)?;
     let io = PoolIo::new(ctx1, pool1, sockets, clock);

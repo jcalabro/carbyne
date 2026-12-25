@@ -9,7 +9,7 @@ use carbyne_collections::InlineVec;
 use carbyne_http::{Headers, OtelEnv, OtlpConfig, OtlpExporter};
 use carbyne_ops::{Registry, RegistryConfig, Sampler, ShardTelemetry};
 use carbyne_prop::{PropRng, PropRunner};
-use carbyne_rand::Seed;
+use carbyne_rand::{SecureRng, Seed};
 use carbyne_runtime::trace::{Level, OverflowPolicy, Tracer};
 use carbyne_sys::{EnvEntry, ProcessArgs, ShardId};
 use carbyne_time::ManualClock;
@@ -416,7 +416,7 @@ struct Setup<'a> {
 
 fn read<'a>(arena: &mut Arena<'a>, entries: &[&'a [u8]]) -> Option<OtelEnv<'a>> {
     let entries = entries.iter().map(|raw| EnvEntry::new(raw));
-    OtelEnv::read_in(arena, Seed::from_u64(1), entries).ok()
+    OtelEnv::read_in(arena, entries).ok()
 }
 
 /// Writes a line about each signal: where an exporter sends it to, the timeout, the delay, the
@@ -434,19 +434,20 @@ fn describe_signal<'a>(
     let origin = cfg.origin;
     cfg.origin.tls = false;
     cfg.request_bytes = 0;
+    let rng = &mut SecureRng::from_seed(Seed::from_u64(1));
     let (exporter, delay, batch) = match signal {
         "traces" => (
-            OtlpExporter::spans_in(arena, setup.tel, cfg),
+            OtlpExporter::spans_in(arena, setup.tel, cfg, rng),
             cfg.span_delay,
             Some(cfg.span_batch),
         ),
         "metrics" => (
-            OtlpExporter::metrics_in(arena, setup.tel, cfg),
+            OtlpExporter::metrics_in(arena, setup.tel, cfg, rng),
             cfg.metric_interval,
             None,
         ),
         _ => (
-            OtlpExporter::logs_in(arena, setup.tel, cfg, setup.log),
+            OtlpExporter::logs_in(arena, setup.tel, cfg, setup.log, rng),
             cfg.log_delay,
             Some(cfg.log_batch),
         ),

@@ -410,9 +410,10 @@ mod os_reactor_tests {
                 .arena_mut()
                 .alloc_val(url)
                 .map_err(|_| OsError::out_of_memory())?;
-            let otlp_cfg = OtlpConfig::new(Seed::from_u64(0xE2E3), url.as_str());
+            let otlp_cfg = OtlpConfig::new(url.as_str());
             let otlp_cfg = otlp_cfg.ok_or_else(OsError::io)?;
-            let exporter = OtlpExporter::metrics_in(shard.arena_mut(), tel, otlp_cfg)
+            let mut rng = SecureRng::from_seed(Seed::from_u64(0xE2E3));
+            let exporter = OtlpExporter::metrics_in(shard.arena_mut(), tel, otlp_cfg, &mut rng)
                 .and_then(|e| shard.arena_mut().alloc_val(e))
                 .map_err(|_| OsError::out_of_memory())?;
 

@@ -17,7 +17,7 @@ use carbyne_ops::semconv::{
     SPAN_EXPORTER_EXPORTED,
 };
 use carbyne_ops::{Backoff, BackoffConfig, JitterMode, ShardTelemetry, otlp};
-use carbyne_rand::{SecureRng, Seed};
+use carbyne_rand::SecureRng;
 use carbyne_runtime::trace::Tracer;
 use carbyne_runtime::{ShardCtx, race};
 use carbyne_time::{Clock, Duration, Instant, UnixTimestamp, parse_http_date_with_pivot};
@@ -82,7 +82,6 @@ enum Path<'a> {
 /// Where an [`OtlpExporter`] sends to, and when.
 #[derive(Clone, Copy)]
 pub struct OtlpConfig<'a> {
-    seed: Seed,
     path: Path<'a>,
 
     /// The collector, as [`Self::new`] found it in the endpoint. A host name needs
@@ -130,7 +129,7 @@ pub struct OtlpConfig<'a> {
 }
 
 impl core::fmt::Debug for OtlpConfig<'_> {
-    /// Leaves out the seed and the headers, which are secrets.
+    /// Leaves out the headers, which are secrets.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("OtlpConfig")
             .field("origin", &self.origin)
@@ -144,13 +143,11 @@ impl<'a> OtlpConfig<'a> {
     /// `/v1/traces` below it, metrics to `/v1/metrics`, and logs to `/v1/logs`. `None` if it is
     /// not an `http` or `https` URL.
     ///
-    /// With `http`, `localhost` means 127.0.0.1 and needs no DNS.
-    ///
-    /// TLS keys come from `seed`, so it has to be a secret, such as [`Seed::from_os`]. All
-    /// shards may share one configuration.
+    /// With `http`, `localhost` means 127.0.0.1 and needs no DNS. All shards may share one
+    /// configuration.
     #[must_use]
-    pub fn new(seed: Seed, endpoint: &'a str) -> Option<Self> {
-        Self::local(seed).with_endpoint(endpoint)
+    pub fn new(endpoint: &'a str) -> Option<Self> {
+        Self::local().with_endpoint(endpoint)
     }
 
     /// The same settings, but requests go to `url` exactly as it is. An exporter of another
@@ -185,9 +182,8 @@ impl<'a> OtlpConfig<'a> {
     }
 
     /// Where collectors listen unless told otherwise.
-    pub(crate) const fn local(seed: Seed) -> Self {
+    pub(crate) const fn local() -> Self {
         Self {
-            seed,
             path: Path::Base(""),
             origin: Origin::http("127.0.0.1", 4318),
             tls_files: ClientPemFiles {
@@ -345,8 +341,9 @@ impl<'a> OtlpExporter<'a> {
         arena: &mut Arena<'a>,
         tel: ShardTelemetry<'a>,
         cfg: OtlpConfig<'a>,
+        rng: &mut SecureRng,
     ) -> Result<Self, AllocError> {
-        Self::new_in(arena, tel, cfg, Signal::Spans, None)
+        Self::new_in(arena, tel, cfg, Signal::Spans, None, rng)
     }
 
     /// Sends the metrics of all shards. One shard should do that.
@@ -354,8 +351,9 @@ impl<'a> OtlpExporter<'a> {
         arena: &mut Arena<'a>,
         tel: ShardTelemetry<'a>,
         cfg: OtlpConfig<'a>,
+        rng: &mut SecureRng,
     ) -> Result<Self, AllocError> {
-        Self::new_in(arena, tel, cfg, Signal::Metrics, None)
+        Self::new_in(arena, tel, cfg, Signal::Metrics, None, rng)
     }
 
     /// Sends the records of `log`, and takes them out of it. Every shard that logs needs its own.
@@ -364,8 +362,9 @@ impl<'a> OtlpExporter<'a> {
         tel: ShardTelemetry<'a>,
         cfg: OtlpConfig<'a>,
         log: &'a RefCell<Tracer<'a, C>>,
+        rng: &mut SecureRng,
     ) -> Result<Self, AllocError> {
-        Self::new_in(arena, tel, cfg, Signal::Logs, Some(log))
+        Self::new_in(arena, tel, cfg, Signal::Logs, Some(log), rng)
     }
 
     fn new_in(
@@ -374,11 +373,12 @@ impl<'a> OtlpExporter<'a> {
         cfg: OtlpConfig<'a>,
         signal: Signal,
         logs: Option<&'a dyn LogSource>,
+        rng: &mut SecureRng,
     ) -> Result<Self, AllocError> {
-        let (path, domain) = match signal {
-            Signal::Spans => ("/v1/traces", &b"otlp.spans"[..]),
-            Signal::Metrics => ("/v1/metrics", &b"otlp.metrics"[..]),
-            Signal::Logs => ("/v1/logs", &b"otlp.logs"[..]),
+        let path = match signal {
+            Signal::Spans => "/v1/traces",
+            Signal::Metrics => "/v1/metrics",
+            Signal::Logs => "/v1/logs",
         };
         // Records also need room to be put together.
         let (min_request, response) = match signal {
@@ -419,7 +419,6 @@ impl<'a> OtlpExporter<'a> {
             enable_h2: cfg.origin.tls,
             ..ConnPoolConfig::cleartext_http1(1)
         };
-        let shard = u64::from(tel.shard_id().as_u16());
         Ok(Self {
             cfg,
             signal,
@@ -428,7 +427,7 @@ impl<'a> OtlpExporter<'a> {
             target: target.into_str(),
             headers,
             conns: ConnPool::new_in(arena, conns)?,
-            rng: SecureRng::from_seed(cfg.seed.derive(domain, shard)),
+            rng: rng.fork(),
             request: ByteBuf::new_in(arena, request_bytes)?,
             gzip,
             response: ByteBuf::new_in(arena, response)?,
