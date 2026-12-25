@@ -9,10 +9,12 @@
 
 mod vectors;
 
+use core::fmt::Write;
+
 use carbyne_alloc::{Align, Arena, MemoryMap};
 use carbyne_bytes::ByteBuf;
 use carbyne_compress::deflate::{
-    deflate_compress_in, gzip_compress_in, gzip_decompress, inflate, zlib_compress_in,
+    GzipEncoder, deflate_compress_in, gzip_compress_in, gzip_decompress, inflate, zlib_compress_in,
     zlib_decompress,
 };
 use carbyne_compress::lz4::{
@@ -406,6 +408,141 @@ fn test_deflate(arena: &mut Arena<'_>, runner: &mut carbyne_prop::PropRunner) ->
     0
 }
 
+/// One encoder for many inputs, each done in steps, gives what a new one does all at once.
+fn test_gzip_steps(
+    arena: &mut Arena<'_>,
+    runner: &mut carbyne_prop::PropRunner,
+) -> Result<(), i32> {
+    // Enough for several blocks and a window that moves.
+    let most = 200 * 1024;
+    let mut arena = arena.checkpoint();
+    let src = arena.alloc_zeroed::<u8>(most).map_err(|_| 1)?;
+    let mut want = ByteBuf::new_in(&mut arena, most + 1024).map_err(|_| 1)?;
+    let mut got = ByteBuf::new_in(&mut arena, most + 1024).map_err(|_| 1)?;
+    let mut back = ByteBuf::new_in(&mut arena, most).map_err(|_| 1)?;
+    for level in [Level::Store, Level::Fast, Level::Default, Level::Best] {
+        let mut arena = arena.checkpoint();
+        let mut encoder = GzipEncoder::new_in(&mut arena, level).map_err(|_| 1)?;
+        let checked = runner.check("gzip_steps", 4, 2, |rng| {
+            let len = rng.range_usize(most + 1);
+            let src = &mut src[..len];
+            let mut at = 0;
+            while at < len {
+                let run = (1 + rng.range_usize(most / 8)).min(len - at);
+                let back = rng.range_usize(at + 1);
+                if back > 0 && rng.range_u32(2) == 0 {
+                    // From anywhere before, so some of it is too far away to refer to.
+                    let run = run.min(back);
+                    src.copy_within(at - back..at - back + run, at);
+                    at += run;
+                } else {
+                    fill_compress_payload(rng, &mut src[at..at + run]);
+                    at += run;
+                }
+            }
+
+            want.clear();
+            let mut fresh = arena.checkpoint();
+            let _ = gzip_compress_in(src, &mut want, level, &mut fresh).map_err(|_| 2)?;
+
+            // It runs out of room, and the encoder is as good as new after that.
+            let mut small = ByteBuf::new_in(&mut fresh, 16).map_err(|_| 1)?;
+            let mut gzip = encoder.start(src, &mut small).map_err(|_| 3)?;
+            let short = loop {
+                match gzip.step(4_096) {
+                    Ok(false) => {}
+                    other => break other,
+                }
+            };
+            if short != Err(CompressError::OutputTooSmall) {
+                return Err(4);
+            }
+
+            got.clear();
+            let mut gzip = encoder.start(src, &mut got).map_err(|_| 5)?;
+            while !gzip.step(rng.range_usize(most / 4)).map_err(|_| 6)? {}
+            if gzip.step(1) != Ok(true) || got.as_bytes() != want.as_bytes() {
+                return Err(7);
+            }
+
+            back.clear();
+            let taken = gzip_decompress(got.as_bytes(), &mut back, most);
+            if taken != Ok(len) || back.as_bytes() != src {
+                return Err(8);
+            }
+
+            Ok(())
+        });
+        checked.map_err(|_| 9)?;
+    }
+
+    Ok(())
+}
+
+/// Whatever the encoder does wrong, it still finds a format that decodes. So this is about how
+/// small the result is.
+fn test_deflate_sizes(arena: &mut Arena<'_>) -> Result<(), i32> {
+    let mut arena = arena.checkpoint();
+    let mut rng = carbyne_prop::PropRng::from_seed(1);
+    let mut log = ByteBuf::new_in(&mut arena, 128 * 1024).map_err(|_| 1)?;
+    for id in 0..2_000 {
+        let (user, took) = (rng.range_u32(500), 40 + rng.range_u32(300));
+        let _ = writeln!(log, "{id} GET /users/{user} 200 in {took} us from shop");
+    }
+
+    let mut noise = [0; 5_000];
+    rng.fill_bytes(&mut noise);
+
+    // The rarest of these bytes want codes of 16 bits and more, but the format has a limit of 15.
+    // First come some that are each as frequent as the two before them together.
+    let mut skewed = ByteBuf::new_in(&mut arena, 16 * 1024).map_err(|_| 1)?;
+    let (mut count, mut next) = (1, 2);
+    for byte in 0..=244 {
+        for _ in 0..if byte < 15 { count } else { 58 } {
+            let _ = skewed.put_slice(&[byte]);
+        }
+
+        if byte < 15 {
+            (count, next) = (next, count + next);
+        }
+    }
+
+    let skewed = skewed.into_slice();
+    let mut rng = carbyne_prop::PropRng::from_seed(12);
+    for i in (1..skewed.len()).rev() {
+        skewed.swap(i, rng.range_usize(i + 1));
+    }
+
+    // At its levels 1, 6, and 9, zlib needs 16,364, 13,963, and 13,343 bytes for the first, and
+    // 15,259, 15,259, and 15,325 bytes for the third.
+    let cases: [(&[u8], [usize; 4]); 4] = [
+        (log.as_bytes(), [86_032, 17_511, 15_480, 14_719]),
+        (&noise, [5_005; 4]),
+        (skewed, [15_927, 15_313, 15_323, 15_323]),
+        (b"hello hello hello hello", [28, 9, 9, 9]),
+    ];
+    let mut out = ByteBuf::new_in(&mut arena, 128 * 1024).map_err(|_| 1)?;
+    let mut back = ByteBuf::new_in(&mut arena, 128 * 1024).map_err(|_| 1)?;
+    let levels = [Level::Store, Level::Fast, Level::Default, Level::Best];
+    for (src, want) in cases {
+        for (level, most) in levels.into_iter().zip(want) {
+            out.clear();
+            let size = deflate_compress_in(src, &mut out, level, &mut arena.checkpoint());
+            if !size.is_ok_and(|size| size <= most) {
+                return Err(2);
+            }
+
+            back.clear();
+            let taken = inflate(out.as_bytes(), &mut back, src.len());
+            if taken != Ok(src.len()) || back.as_bytes() != src {
+                return Err(3);
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn test_zstd(arena: &mut Arena<'_>) -> i32 {
     let sc_bytes = if cfg!(miri) { 768 * 1024 } else { 1024 * 1024 };
     let buf_bytes = if cfg!(miri) { 8 * 1024 } else { 256 * 1024 };
@@ -743,6 +880,21 @@ fn main(args: ProcessArgs) -> i32 {
         if rc2 != 0 {
             let _ = carbyne_sys::write_stderr_all(b"compress_suite: deflate failed\n");
             return 100 + rc2;
+        }
+
+        // Miri would take long for these two, and the encoder has no unsafe code.
+        if !cfg!(miri)
+            && let Err(code) = test_gzip_steps(&mut arena, &mut runner)
+        {
+            let _ = carbyne_sys::write_stderr_all(b"compress_suite: gzip in steps failed\n");
+            return 50 + code;
+        }
+
+        if !cfg!(miri)
+            && let Err(code) = test_deflate_sizes(&mut arena)
+        {
+            let _ = carbyne_sys::write_stderr_all(b"compress_suite: deflate sizes failed\n");
+            return 60 + code;
         }
     }
 

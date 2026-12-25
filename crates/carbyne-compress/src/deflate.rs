@@ -10,9 +10,11 @@
     clippy::too_many_lines
 )]
 
-use carbyne_alloc::Arena;
+use core::fmt;
+
+use carbyne_alloc::{AllocError, Arena};
 use carbyne_bytes::{BitError, BitReader, BitWriter, ByteBuf};
-use carbyne_hash::{adler32, crc32};
+use carbyne_hash::{Crc32, adler32, crc32};
 
 use crate::{CompressError, Level, copy_match};
 
@@ -678,6 +680,11 @@ pub fn gzip_decompress(
 // DEFLATE / Zlib / Gzip Encoder (LZ77 Hash-Chain + Fixed & Dynamic Huffman)
 // =============================================================================
 
+const HASH_SIZE: usize = 4096;
+const WIN_SIZE: usize = 32_768;
+const WIN_MASK: usize = WIN_SIZE - 1;
+const BLOCK_MAX_TOKENS: usize = 16_384;
+
 #[derive(Clone, Copy)]
 enum Token {
     Lit(u8),
@@ -867,132 +874,77 @@ fn build_canonical_codes(lengths: &[u8], codes_out: &mut [u16]) {
 
 /// Builds optimal length-limited (<= `max_bits`) Huffman code lengths from symbol frequencies.
 fn build_huff_lengths(freqs: &[u32], max_bits: u8, out_lens: &mut [u8]) {
-    let n = freqs.len().min(out_lens.len());
-    for slot in out_lens.iter_mut() {
-        *slot = 0;
-    }
+    out_lens.fill(0);
 
-    // Collect active symbols (max 286).
-    let mut syms = [0u16; 288];
-    let mut weights = [0u64; 288];
+    // Symbols that occur, the rarest first.
+    let mut leaves = [(0u32, 0u16); 288];
     let mut active = 0usize;
-
-    for (i, &f) in freqs.iter().take(n).enumerate() {
-        if f > 0 {
-            if let (Some(s), Some(w)) = (syms.get_mut(active), weights.get_mut(active)) {
-                *s = i as u16;
-                *w = u64::from(f);
-            }
-
+    for (sym, &freq) in freqs.iter().take(out_lens.len()).enumerate() {
+        if freq > 0
+            && let Some(leaf) = leaves.get_mut(active)
+        {
+            *leaf = (freq, sym as u16);
             active += 1;
         }
     }
 
-    if active == 0 {
-        return;
-    }
-
-    if active == 1 {
-        let s0 = usize::from(syms.first().copied().unwrap_or(0));
-        if let Some(l) = out_lens.get_mut(s0) {
-            *l = 1;
+    let leaves = leaves.get_mut(..active).unwrap_or_default();
+    leaves.sort_unstable();
+    if let [(_, sym)] = *leaves {
+        if let Some(len) = out_lens.get_mut(usize::from(sym)) {
+            *len = 1;
         }
 
         return;
     }
 
-    // Simple binary Huffman tree via sorted array + parent links, followed by Kraft depth clamping.
-    // Max internal nodes = active - 1 <= 287; total nodes <= 576.
-    let mut parent = [u16::MAX; 576];
-    let mut node_w = [u64::MAX; 576];
-    let mut alive = [false; 576];
+    // Inner nodes come behind the leaves and are made in order of weight too. So the two lightest
+    // nodes without a parent are always at the front of those two queues.
+    let mut weights = [0u64; 576];
+    let mut parents = [0u16; 576];
+    for (weight, &(freq, _)) in weights.iter_mut().zip(leaves.iter()) {
+        *weight = u64::from(freq);
+    }
 
-    for i in 0..active {
-        if let (Some(nw), Some(a), Some(&w)) = (node_w.get_mut(i), alive.get_mut(i), weights.get(i))
-        {
-            *nw = w;
-            *a = true;
+    let (mut leaf, mut inner) = (0usize, active);
+    let nodes = (2 * active).saturating_sub(1);
+    for node in active..nodes {
+        let mut sum = 0u64;
+        for _ in 0..2 {
+            let weight = |i: usize| weights.get(i).copied().unwrap_or(0);
+            let next = if leaf < active && (inner == node || weight(leaf) <= weight(inner)) {
+                &mut leaf
+            } else {
+                &mut inner
+            };
+            sum += weight(*next);
+            if let Some(parent) = parents.get_mut(*next) {
+                *parent = node as u16;
+            }
+
+            *next += 1;
+        }
+
+        if let Some(weight) = weights.get_mut(node) {
+            *weight = sum;
         }
     }
 
-    let mut next_node = active;
-    for _ in 0..(active - 1) {
-        // Pick two smallest alive nodes.
-        let mut m1 = usize::MAX;
-        let mut m2 = usize::MAX;
-        let mut w1 = u64::MAX;
-        let mut w2 = u64::MAX;
-
-        for i in 0..next_node {
-            if !alive.get(i).copied().unwrap_or(false) {
-                continue;
-            }
-
-            let wi = node_w.get(i).copied().unwrap_or(u64::MAX);
-            if wi < w1 {
-                m2 = m1;
-                w2 = w1;
-                m1 = i;
-                w1 = wi;
-            } else if wi < w2 {
-                m2 = i;
-                w2 = wi;
-            }
+    // From the root, which is the last node, down to the leaves.
+    let mut node_depths = [0u16; 576];
+    for node in (0..nodes.saturating_sub(1)).rev() {
+        let parent = usize::from(parents.get(node).copied().unwrap_or(0));
+        let depth = node_depths.get(parent).copied().unwrap_or(0) + 1;
+        if let Some(slot) = node_depths.get_mut(node) {
+            *slot = depth;
         }
-
-        if m1 == usize::MAX || m2 == usize::MAX {
-            break;
-        }
-
-        if let Some(a) = alive.get_mut(m1) {
-            *a = false;
-        }
-
-        if let Some(a) = alive.get_mut(m2) {
-            *a = false;
-        }
-
-        if let Some(p) = parent.get_mut(m1) {
-            *p = next_node as u16;
-        }
-
-        if let Some(p) = parent.get_mut(m2) {
-            *p = next_node as u16;
-        }
-
-        if let Some(nw) = node_w.get_mut(next_node) {
-            *nw = w1.saturating_add(w2);
-        }
-
-        if let Some(a) = alive.get_mut(next_node) {
-            *a = true;
-        }
-
-        next_node += 1;
     }
 
     let mut depths = [0u8; 288];
     let mut overflow = false;
-    for i in 0..active {
-        let mut d = 0u8;
-        let mut cur = i;
-        while let Some(&p) = parent.get(cur) {
-            if p == u16::MAX {
-                break;
-            }
-
-            d = d.saturating_add(1);
-            cur = usize::from(p);
-        }
-
-        if d > max_bits {
-            d = max_bits;
-            overflow = true;
-        }
-
-        if let Some(slot) = depths.get_mut(i) {
-            *slot = d;
-        }
+    for (slot, &depth) in depths.iter_mut().zip(&node_depths).take(active) {
+        overflow |= depth > u16::from(max_bits);
+        *slot = depth.min(u16::from(max_bits)) as u8;
     }
 
     if overflow {
@@ -1004,31 +956,10 @@ fn build_huff_lengths(freqs: &[u32], max_bits: u8, out_lens: &mut [u8]) {
             kraft += 1i64 << (max_bits - d);
         }
 
-        // Sort indices by weight ascending so we lengthen lowest-frequency symbols first.
-        let mut order = [0u16; 288];
-        for (i, o) in order.iter_mut().take(active).enumerate() {
-            *o = i as u16;
-        }
-
-        for i in 1..active {
-            let mut j = i;
-            while j > 0 {
-                let a = usize::from(order.get(j - 1).copied().unwrap_or(0));
-                let b = usize::from(order.get(j).copied().unwrap_or(0));
-                if weights.get(a).copied().unwrap_or(0) > weights.get(b).copied().unwrap_or(0) {
-                    order.swap(j - 1, j);
-                    j -= 1;
-                } else {
-                    break;
-                }
-            }
-        }
-
         // Reduce kraft sum while > target by incrementing depths < max_bits.
         while kraft > target {
             let mut changed = false;
-            for &idx_u16 in order.iter().take(active) {
-                let idx = usize::from(idx_u16);
+            for idx in 0..active {
                 let d = depths.get(idx).copied().unwrap_or(max_bits);
                 if d < max_bits {
                     if let Some(slot) = depths.get_mut(idx) {
@@ -1051,8 +982,7 @@ fn build_huff_lengths(freqs: &[u32], max_bits: u8, out_lens: &mut [u8]) {
         // Increase kraft sum if < target by decrementing highest-frequency depths > 1.
         while kraft < target {
             let mut changed = false;
-            for &idx_u16 in order.iter().take(active).rev() {
-                let idx = usize::from(idx_u16);
+            for idx in (0..active).rev() {
                 let d = depths.get(idx).copied().unwrap_or(1);
                 if d > 1 {
                     let gain = 1i64 << (max_bits - d);
@@ -1076,11 +1006,9 @@ fn build_huff_lengths(freqs: &[u32], max_bits: u8, out_lens: &mut [u8]) {
         }
     }
 
-    for i in 0..active {
-        let sym = usize::from(syms.get(i).copied().unwrap_or(0));
-        let d = depths.get(i).copied().unwrap_or(0);
-        if let Some(slot) = out_lens.get_mut(sym) {
-            *slot = d;
+    for (&(_, sym), &depth) in leaves.iter().zip(&depths) {
+        if let Some(slot) = out_lens.get_mut(usize::from(sym)) {
+            *slot = depth;
         }
     }
 }
@@ -1116,52 +1044,122 @@ fn write_stored_blocks(src: &[u8], bw: &mut BitWriter<'_, '_>) -> Result<(), Com
     Ok(())
 }
 
-/// Compresses `src` into raw RFC 1951 DEFLATE appended to `out`, using `arena` for LZ77 hash chains.
-pub fn deflate_compress_in(
-    src: &[u8],
-    out: &mut ByteBuf<'_>,
-    level: Level,
-    arena: &mut Arena<'_>,
-) -> Result<usize, CompressError> {
-    const HASH_SIZE: usize = 4096;
-    const WIN_SIZE: usize = 32_768;
-    const WIN_MASK: usize = WIN_SIZE - 1;
-    const BLOCK_MAX_TOKENS: usize = 16_384;
+/// Memory of a DEFLATE encoder. [`Level::Store`] does without it.
+struct Tables<'a> {
+    /// Last position of each hash, plus one.
+    head: &'a mut [u32],
+    /// For each position in the window, the one before it with the same hash. Only what `head`
+    /// leads to is valid.
+    prev: &'a mut [u32],
+    tokens: &'a mut [Token],
+    block: &'a mut Block,
+}
 
-    let start_len = out.len();
-    let mut bw = BitWriter::new_lsb(out);
+/// The block that is being put together.
+struct Block {
+    start: usize,
+    tok_count: usize,
+    ll_freqs: [u32; 286],
+    d_freqs: [u32; 30],
+}
 
-    if level == Level::Store || src.is_empty() {
-        write_stored_blocks(src, &mut bw)?;
-        let _ = bw.finish_zero_padded().map_err(map_bit_err)?;
-        return Ok(out.len() - start_len);
+impl Block {
+    const fn new(start: usize) -> Self {
+        Self {
+            start,
+            tok_count: 0,
+            ll_freqs: [0; 286],
+            d_freqs: [0; 30],
+        }
+    }
+}
+
+impl<'a> Tables<'a> {
+    fn new_in(arena: &mut Arena<'a>, level: Level) -> Result<Option<Self>, AllocError> {
+        if level == Level::Store {
+            return Ok(None);
+        }
+
+        Ok(Some(Self {
+            head: arena.alloc_zeroed(HASH_SIZE)?,
+            prev: arena.alloc_zeroed(WIN_SIZE)?,
+            tokens: arena.alloc_copied(BLOCK_MAX_TOKENS, Token::Lit(0))?,
+            block: arena.alloc_val(Block::new(0))?,
+        }))
     }
 
-    let (max_chain, max_insert_len) = match level {
-        Level::Store => (0usize, 0usize),
-        Level::Fast => (4usize, 0usize),
-        Level::Default => (16usize, 16usize),
-        Level::Best => (64usize, 258usize),
-    };
+    /// The same memory, for a new input.
+    fn reset(&mut self) -> Tables<'_> {
+        self.head.fill(0);
+        *self.block = Block::new(0);
+        Tables {
+            head: self.head,
+            prev: self.prev,
+            tokens: self.tokens,
+            block: self.block,
+        }
+    }
+}
 
-    let mut sc = arena.checkpoint();
-    let head = sc.alloc_zeroed::<u32>(HASH_SIZE)?;
-    let prev = sc.alloc_zeroed::<u32>(WIN_SIZE)?;
-    let tokens = sc.alloc_copied(BLOCK_MAX_TOKENS, Token::Lit(0))?;
+/// A DEFLATE stream in the making.
+struct Deflater<'s, 'b> {
+    src: &'s [u8],
+    pos: usize,
+    level: Level,
+    tables: Option<Tables<'s>>,
+    bw: BitWriter<'s, 'b>,
+}
 
-    let fixed_ll_lens = &FIXED_LL_LENS;
-    let fixed_ll_codes = &FIXED_LL_CODES;
-    let fixed_d_lens = &FIXED_D_LENS;
-    let fixed_d_codes = &FIXED_D_CODES;
+impl Deflater<'_, '_> {
+    /// Takes up to `bytes` more of the input, and a bit more to finish a match. Returns whether
+    /// that was all of it. Must not be called again then.
+    fn step(&mut self, bytes: usize) -> Result<bool, CompressError> {
+        let src = self.src;
+        let Some(tables) = self.tables.as_mut().filter(|_| !src.is_empty()) else {
+            write_stored_blocks(src, &mut self.bw)?;
+            self.bw.align_to_byte(false).map_err(map_bit_err)?;
+            self.pos = src.len();
+            return Ok(true);
+        };
 
-    let mut pos = 0usize;
-    while pos < src.len() {
-        let block_start = pos;
-        let mut tok_count = 0usize;
-        let mut ll_freqs = [0u32; 286];
-        let mut d_freqs = [0u32; 30];
+        let end = self.pos.saturating_add(bytes.max(1)).min(src.len());
+        self.pos = tables.tokenize(src, self.pos, end, self.level);
+        let is_final = self.pos >= src.len();
+        let tokens = tables.tokens.get(..tables.block.tok_count).unwrap_or(&[]);
+        if is_final || tokens.len() == tables.tokens.len() {
+            let raw = src.get(tables.block.start..self.pos).unwrap_or(&[]);
+            write_block(raw, tokens, tables.block, is_final, &mut self.bw)?;
+            *tables.block = Block::new(self.pos);
+        }
 
-        while pos < src.len() && tok_count < BLOCK_MAX_TOKENS {
+        if is_final {
+            self.bw.align_to_byte(false).map_err(map_bit_err)?;
+        }
+
+        Ok(is_final)
+    }
+}
+
+impl Tables<'_> {
+    /// Adds tokens to the block for `src[pos..end]`, or for less if it is full. Returns where the
+    /// next one starts.
+    fn tokenize(&mut self, src: &[u8], mut pos: usize, end: usize, level: Level) -> usize {
+        let (max_chain, max_insert_len) = match level {
+            Level::Store => (0usize, 0usize),
+            Level::Fast => (4usize, 0usize),
+            Level::Default => (16usize, 16usize),
+            Level::Best => (64usize, 258usize),
+        };
+        let (head, prev, tokens) = (&mut *self.head, &mut *self.prev, &mut *self.tokens);
+        let Block {
+            tok_count: count,
+            ll_freqs,
+            d_freqs,
+            ..
+        } = &mut *self.block;
+        let mut tok_count = *count;
+
+        while pos < end && tok_count < BLOCK_MAX_TOKENS {
             let rem = src.len() - pos;
             let mut best_len = 0usize;
             let mut best_dist = 0usize;
@@ -1261,94 +1259,131 @@ pub fn deflate_compress_in(
             }
         }
 
-        ll_freqs[256] = 1; // End-of-block symbol
-        let is_final = pos >= src.len();
-        let block_raw = src.get(block_start..pos).unwrap_or(&[]);
+        *count = tok_count;
+        pos
+    }
+}
 
-        // Build dynamic Huffman trees & estimate bit cost vs Fixed vs Stored.
-        let mut dyn_ll_lens = [0u8; 286];
-        let mut dyn_d_lens = [0u8; 30];
-        build_huff_lengths(&ll_freqs, 15, &mut dyn_ll_lens);
-        build_huff_lengths(&d_freqs, 15, &mut dyn_d_lens);
-        // Ensure at least one distance code exists if distance table is empty.
-        if dyn_d_lens.iter().all(|&l| l == 0) {
-            dyn_d_lens[0] = 1;
+/// Writes one block in whichever of the three formats is the shortest. `raw` is what `tokens`
+/// stand for.
+fn write_block(
+    raw: &[u8],
+    tokens: &[Token],
+    block: &mut Block,
+    is_final: bool,
+    bw: &mut BitWriter<'_, '_>,
+) -> Result<(), CompressError> {
+    block.ll_freqs[256] = 1; // End-of-block symbol
+
+    // Build dynamic Huffman trees & estimate bit cost vs Fixed vs Stored.
+    let mut dyn_ll_lens = [0u8; 286];
+    let mut dyn_d_lens = [0u8; 30];
+    build_huff_lengths(&block.ll_freqs, 15, &mut dyn_ll_lens);
+    build_huff_lengths(&block.d_freqs, 15, &mut dyn_d_lens);
+    // Ensure at least one distance code exists if distance table is empty.
+    if dyn_d_lens.iter().all(|&l| l == 0) {
+        dyn_d_lens[0] = 1;
+    }
+
+    let mut hlit = 286usize;
+    while hlit > 257 && dyn_ll_lens.get(hlit - 1).copied().unwrap_or(0) == 0 {
+        hlit -= 1;
+    }
+
+    let mut hdist = 30usize;
+    while hdist > 1 && dyn_d_lens.get(hdist - 1).copied().unwrap_or(0) == 0 {
+        hdist -= 1;
+    }
+
+    // Encode code lengths using RLE symbols 0..=18.
+    let mut rle_syms = [0u8; 320];
+    let mut rle_extra = [0u8; 320];
+    let mut rle_len = 0usize;
+    let mut cl_freqs = [0u32; 19];
+
+    {
+        let mut combined = [0u8; 320];
+        let total = hlit + hdist;
+        if let Some(d) = combined.get_mut(..hlit) {
+            d.copy_from_slice(dyn_ll_lens.get(..hlit).unwrap_or(&[]));
         }
 
-        let mut hlit = 286usize;
-        while hlit > 257 && dyn_ll_lens.get(hlit - 1).copied().unwrap_or(0) == 0 {
-            hlit -= 1;
+        if let Some(d) = combined.get_mut(hlit..total) {
+            d.copy_from_slice(dyn_d_lens.get(..hdist).unwrap_or(&[]));
         }
 
-        let mut hdist = 30usize;
-        while hdist > 1 && dyn_d_lens.get(hdist - 1).copied().unwrap_or(0) == 0 {
-            hdist -= 1;
-        }
-
-        // Encode code lengths using RLE symbols 0..=18.
-        let mut rle_syms = [0u8; 320];
-        let mut rle_extra = [0u8; 320];
-        let mut rle_len = 0usize;
-        let mut cl_freqs = [0u32; 19];
-
-        {
-            let mut combined = [0u8; 320];
-            let total = hlit + hdist;
-            if let Some(d) = combined.get_mut(..hlit) {
-                d.copy_from_slice(dyn_ll_lens.get(..hlit).unwrap_or(&[]));
+        let mut i = 0usize;
+        while i < total {
+            let v = combined.get(i).copied().unwrap_or(0);
+            let mut run = 1usize;
+            while i + run < total && combined.get(i + run).copied().unwrap_or(255) == v {
+                run += 1;
             }
 
-            if let Some(d) = combined.get_mut(hlit..total) {
-                d.copy_from_slice(dyn_d_lens.get(..hdist).unwrap_or(&[]));
-            }
+            if v == 0 {
+                while run >= 11 {
+                    let take = run.min(138);
+                    if let (Some(s), Some(e)) =
+                        (rle_syms.get_mut(rle_len), rle_extra.get_mut(rle_len))
+                    {
+                        *s = 18;
+                        *e = (take - 11) as u8;
+                    }
 
-            let mut i = 0usize;
-            while i < total {
-                let v = combined.get(i).copied().unwrap_or(0);
-                let mut run = 1usize;
-                while i + run < total && combined.get(i + run).copied().unwrap_or(255) == v {
-                    run += 1;
+                    cl_freqs[18] += 1;
+                    rle_len += 1;
+                    run -= take;
                 }
 
-                if v == 0 {
-                    while run >= 11 {
-                        let take = run.min(138);
-                        if let (Some(s), Some(e)) =
-                            (rle_syms.get_mut(rle_len), rle_extra.get_mut(rle_len))
-                        {
-                            *s = 18;
-                            *e = (take - 11) as u8;
-                        }
-
-                        cl_freqs[18] += 1;
-                        rle_len += 1;
-                        run -= take;
+                while run >= 3 {
+                    let take = run.min(10);
+                    if let (Some(s), Some(e)) =
+                        (rle_syms.get_mut(rle_len), rle_extra.get_mut(rle_len))
+                    {
+                        *s = 17;
+                        *e = (take - 3) as u8;
                     }
 
-                    while run >= 3 {
-                        let take = run.min(10);
-                        if let (Some(s), Some(e)) =
-                            (rle_syms.get_mut(rle_len), rle_extra.get_mut(rle_len))
-                        {
-                            *s = 17;
-                            *e = (take - 3) as u8;
-                        }
+                    cl_freqs[17] += 1;
+                    rle_len += 1;
+                    run -= take;
+                }
 
-                        cl_freqs[17] += 1;
-                        rle_len += 1;
-                        run -= take;
+                while run > 0 {
+                    if let Some(s) = rle_syms.get_mut(rle_len) {
+                        *s = 0;
                     }
 
-                    while run > 0 {
-                        if let Some(s) = rle_syms.get_mut(rle_len) {
-                            *s = 0;
-                        }
+                    cl_freqs[0] += 1;
+                    rle_len += 1;
+                    run -= 1;
+                }
+            } else {
+                if let Some(s) = rle_syms.get_mut(rle_len) {
+                    *s = v;
+                }
 
-                        cl_freqs[0] += 1;
-                        rle_len += 1;
-                        run -= 1;
+                if let Some(f) = cl_freqs.get_mut(usize::from(v)) {
+                    *f += 1;
+                }
+
+                rle_len += 1;
+                run -= 1;
+                while run >= 3 {
+                    let take = run.min(6);
+                    if let (Some(s), Some(e)) =
+                        (rle_syms.get_mut(rle_len), rle_extra.get_mut(rle_len))
+                    {
+                        *s = 16;
+                        *e = (take - 3) as u8;
                     }
-                } else {
+
+                    cl_freqs[16] += 1;
+                    rle_len += 1;
+                    run -= take;
+                }
+
+                while run > 0 {
                     if let Some(s) = rle_syms.get_mut(rle_len) {
                         *s = v;
                     }
@@ -1359,167 +1394,159 @@ pub fn deflate_compress_in(
 
                     rle_len += 1;
                     run -= 1;
-                    while run >= 3 {
-                        let take = run.min(6);
-                        if let (Some(s), Some(e)) =
-                            (rle_syms.get_mut(rle_len), rle_extra.get_mut(rle_len))
-                        {
-                            *s = 16;
-                            *e = (take - 3) as u8;
-                        }
-
-                        cl_freqs[16] += 1;
-                        rle_len += 1;
-                        run -= take;
-                    }
-
-                    while run > 0 {
-                        if let Some(s) = rle_syms.get_mut(rle_len) {
-                            *s = v;
-                        }
-
-                        if let Some(f) = cl_freqs.get_mut(usize::from(v)) {
-                            *f += 1;
-                        }
-
-                        rle_len += 1;
-                        run -= 1;
-                    }
-                }
-
-                i += {
-                    let mut r = 1usize;
-                    while i + r < total && combined.get(i + r).copied().unwrap_or(255) == v {
-                        r += 1;
-                    }
-
-                    r
-                };
-            }
-        }
-
-        let mut cl_lens = [0u8; 19];
-        build_huff_lengths(&cl_freqs, 7, &mut cl_lens);
-        let mut hclen = 19usize;
-
-        while hclen > 4 {
-            let ord = CL_ORDER.get(hclen - 1).copied().unwrap_or(0);
-            if cl_lens.get(ord).copied().unwrap_or(0) != 0 {
-                break;
-            }
-
-            hclen -= 1;
-        }
-
-        // Compute exact bit lengths for Fixed vs Dynamic vs Stored.
-        let mut fixed_bits = 3u64;
-        let mut dyn_bits = 3u64 + 14 + (hclen as u64) * 3;
-        for (sym, &freq) in ll_freqs.iter().enumerate() {
-            if freq > 0 {
-                fixed_bits +=
-                    u64::from(freq) * u64::from(fixed_ll_lens.get(sym).copied().unwrap_or(0));
-                dyn_bits += u64::from(freq) * u64::from(dyn_ll_lens.get(sym).copied().unwrap_or(0));
-                if sym >= 257 {
-                    let ex = u64::from(LEN_EXTRA.get(sym - 257).copied().unwrap_or(0));
-                    fixed_bits += u64::from(freq) * ex;
-                    dyn_bits += u64::from(freq) * ex;
                 }
             }
-        }
 
-        for (sym, &freq) in d_freqs.iter().enumerate() {
-            if freq > 0 {
-                let ex = u64::from(DIST_EXTRA.get(sym).copied().unwrap_or(0));
-                fixed_bits += u64::from(freq) * (5 + ex);
-                dyn_bits +=
-                    u64::from(freq) * (u64::from(dyn_d_lens.get(sym).copied().unwrap_or(0)) + ex);
-            }
-        }
+            i += {
+                let mut r = 1usize;
+                while i + r < total && combined.get(i + r).copied().unwrap_or(255) == v {
+                    r += 1;
+                }
 
-        for &sym in rle_syms.iter().take(rle_len) {
-            dyn_bits += u64::from(cl_lens.get(usize::from(sym)).copied().unwrap_or(0));
-            dyn_bits += match sym {
-                16 => 2,
-                17 => 3,
-                18 => 7,
-                _ => 0,
+                r
             };
-        }
-
-        let stored_bits = if block_raw.len() <= 65_535 {
-            (block_raw.len() as u64) * 8 + 40
-        } else {
-            u64::MAX
-        };
-
-        if stored_bits <= fixed_bits && stored_bits <= dyn_bits {
-            bw.write_bit(is_final).map_err(map_bit_err)?;
-            bw.write_bits(0, 2).map_err(map_bit_err)?;
-            bw.align_to_byte(false).map_err(map_bit_err)?;
-            let l16 = block_raw.len() as u16;
-            bw.write_aligned_bytes(&l16.to_le_bytes())
-                .map_err(map_bit_err)?;
-            bw.write_aligned_bytes(&(!l16).to_le_bytes())
-                .map_err(map_bit_err)?;
-            bw.write_aligned_bytes(block_raw).map_err(map_bit_err)?;
-        } else if dyn_bits < fixed_bits {
-            let mut dyn_ll_codes = [0u16; 286];
-            let mut dyn_d_codes = [0u16; 30];
-            let mut cl_codes = [0u16; 19];
-            build_canonical_codes(&dyn_ll_lens, &mut dyn_ll_codes);
-            build_canonical_codes(&dyn_d_lens, &mut dyn_d_codes);
-            build_canonical_codes(&cl_lens, &mut cl_codes);
-
-            bw.write_bit(is_final).map_err(map_bit_err)?;
-            bw.write_bits(2, 2).map_err(map_bit_err)?;
-            bw.write_bits((hlit - 257) as u64, 5).map_err(map_bit_err)?;
-            bw.write_bits((hdist - 1) as u64, 5).map_err(map_bit_err)?;
-            bw.write_bits((hclen - 4) as u64, 4).map_err(map_bit_err)?;
-
-            for i in 0..hclen {
-                let ord = CL_ORDER.get(i).copied().unwrap_or(0);
-                bw.write_bits(u64::from(cl_lens.get(ord).copied().unwrap_or(0)), 3)
-                    .map_err(map_bit_err)?;
-            }
-
-            for i in 0..rle_len {
-                let sym = usize::from(rle_syms.get(i).copied().unwrap_or(0));
-                let c = u64::from(cl_codes.get(sym).copied().unwrap_or(0));
-                let l = u32::from(cl_lens.get(sym).copied().unwrap_or(0));
-                bw.write_bits(c, l).map_err(map_bit_err)?;
-                let ex = u64::from(rle_extra.get(i).copied().unwrap_or(0));
-
-                match sym {
-                    16 => bw.write_bits(ex, 2).map_err(map_bit_err)?,
-                    17 => bw.write_bits(ex, 3).map_err(map_bit_err)?,
-                    18 => bw.write_bits(ex, 7).map_err(map_bit_err)?,
-                    _ => {}
-                }
-            }
-
-            emit_tokens(
-                tokens.get(..tok_count).unwrap_or(&[]),
-                &dyn_ll_codes,
-                &dyn_ll_lens,
-                &dyn_d_codes,
-                &dyn_d_lens,
-                &mut bw,
-            )?;
-        } else {
-            bw.write_bit(is_final).map_err(map_bit_err)?;
-            bw.write_bits(1, 2).map_err(map_bit_err)?;
-            emit_tokens(
-                tokens.get(..tok_count).unwrap_or(&[]),
-                fixed_ll_codes,
-                fixed_ll_lens,
-                fixed_d_codes,
-                fixed_d_lens,
-                &mut bw,
-            )?;
         }
     }
 
-    let _ = bw.finish_zero_padded().map_err(map_bit_err)?;
+    let mut cl_lens = [0u8; 19];
+    build_huff_lengths(&cl_freqs, 7, &mut cl_lens);
+    let mut hclen = 19usize;
+
+    while hclen > 4 {
+        let ord = CL_ORDER.get(hclen - 1).copied().unwrap_or(0);
+        if cl_lens.get(ord).copied().unwrap_or(0) != 0 {
+            break;
+        }
+
+        hclen -= 1;
+    }
+
+    // Compute exact bit lengths for Fixed vs Dynamic vs Stored.
+    let mut fixed_bits = 3u64;
+    let mut dyn_bits = 3u64 + 14 + (hclen as u64) * 3;
+    for (sym, &freq) in block.ll_freqs.iter().enumerate() {
+        if freq > 0 {
+            fixed_bits += u64::from(freq) * u64::from(FIXED_LL_LENS.get(sym).copied().unwrap_or(0));
+            dyn_bits += u64::from(freq) * u64::from(dyn_ll_lens.get(sym).copied().unwrap_or(0));
+            if sym >= 257 {
+                let ex = u64::from(LEN_EXTRA.get(sym - 257).copied().unwrap_or(0));
+                fixed_bits += u64::from(freq) * ex;
+                dyn_bits += u64::from(freq) * ex;
+            }
+        }
+    }
+
+    for (sym, &freq) in block.d_freqs.iter().enumerate() {
+        if freq > 0 {
+            let ex = u64::from(DIST_EXTRA.get(sym).copied().unwrap_or(0));
+            fixed_bits += u64::from(freq) * (5 + ex);
+            dyn_bits +=
+                u64::from(freq) * (u64::from(dyn_d_lens.get(sym).copied().unwrap_or(0)) + ex);
+        }
+    }
+
+    for &sym in rle_syms.iter().take(rle_len) {
+        dyn_bits += u64::from(cl_lens.get(usize::from(sym)).copied().unwrap_or(0));
+        dyn_bits += match sym {
+            16 => 2,
+            17 => 3,
+            18 => 7,
+            _ => 0,
+        };
+    }
+
+    let stored_bits = if raw.len() <= 65_535 {
+        (raw.len() as u64) * 8 + 40
+    } else {
+        u64::MAX
+    };
+
+    if stored_bits <= fixed_bits && stored_bits <= dyn_bits {
+        bw.write_bit(is_final).map_err(map_bit_err)?;
+        bw.write_bits(0, 2).map_err(map_bit_err)?;
+        bw.align_to_byte(false).map_err(map_bit_err)?;
+        let l16 = raw.len() as u16;
+        bw.write_aligned_bytes(&l16.to_le_bytes())
+            .map_err(map_bit_err)?;
+        bw.write_aligned_bytes(&(!l16).to_le_bytes())
+            .map_err(map_bit_err)?;
+        bw.write_aligned_bytes(raw).map_err(map_bit_err)?;
+    } else if dyn_bits < fixed_bits {
+        let mut dyn_ll_codes = [0u16; 286];
+        let mut dyn_d_codes = [0u16; 30];
+        let mut cl_codes = [0u16; 19];
+        build_canonical_codes(&dyn_ll_lens, &mut dyn_ll_codes);
+        build_canonical_codes(&dyn_d_lens, &mut dyn_d_codes);
+        build_canonical_codes(&cl_lens, &mut cl_codes);
+
+        bw.write_bit(is_final).map_err(map_bit_err)?;
+        bw.write_bits(2, 2).map_err(map_bit_err)?;
+        bw.write_bits((hlit - 257) as u64, 5).map_err(map_bit_err)?;
+        bw.write_bits((hdist - 1) as u64, 5).map_err(map_bit_err)?;
+        bw.write_bits((hclen - 4) as u64, 4).map_err(map_bit_err)?;
+
+        for i in 0..hclen {
+            let ord = CL_ORDER.get(i).copied().unwrap_or(0);
+            bw.write_bits(u64::from(cl_lens.get(ord).copied().unwrap_or(0)), 3)
+                .map_err(map_bit_err)?;
+        }
+
+        for i in 0..rle_len {
+            let sym = usize::from(rle_syms.get(i).copied().unwrap_or(0));
+            let c = u64::from(cl_codes.get(sym).copied().unwrap_or(0));
+            let l = u32::from(cl_lens.get(sym).copied().unwrap_or(0));
+            bw.write_bits(c, l).map_err(map_bit_err)?;
+            let ex = u64::from(rle_extra.get(i).copied().unwrap_or(0));
+
+            match sym {
+                16 => bw.write_bits(ex, 2).map_err(map_bit_err)?,
+                17 => bw.write_bits(ex, 3).map_err(map_bit_err)?,
+                18 => bw.write_bits(ex, 7).map_err(map_bit_err)?,
+                _ => {}
+            }
+        }
+
+        emit_tokens(
+            tokens,
+            &dyn_ll_codes,
+            &dyn_ll_lens,
+            &dyn_d_codes,
+            &dyn_d_lens,
+            bw,
+        )?;
+    } else {
+        bw.write_bit(is_final).map_err(map_bit_err)?;
+        bw.write_bits(1, 2).map_err(map_bit_err)?;
+        emit_tokens(
+            tokens,
+            &FIXED_LL_CODES,
+            &FIXED_LL_LENS,
+            &FIXED_D_CODES,
+            &FIXED_D_LENS,
+            bw,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Compresses `src` into raw RFC 1951 DEFLATE appended to `out`, using `arena` for LZ77 hash chains.
+pub fn deflate_compress_in(
+    src: &[u8],
+    out: &mut ByteBuf<'_>,
+    level: Level,
+    arena: &mut Arena<'_>,
+) -> Result<usize, CompressError> {
+    let start_len = out.len();
+    let mut sc = arena.checkpoint();
+    let mut deflater = Deflater {
+        src,
+        pos: 0,
+        level,
+        tables: Tables::new_in(&mut sc, level)?,
+        bw: BitWriter::new_lsb(out),
+    };
+    while !deflater.step(usize::MAX)? {}
     Ok(out.len() - start_len)
 }
 
@@ -1602,18 +1629,107 @@ pub fn gzip_compress_in(
     arena: &mut Arena<'_>,
 ) -> Result<usize, CompressError> {
     let start_len = out.len();
-    // Standard 10-byte Gzip header: ID1=1f, ID2=8b, CM=8, FLG=0, MTIME=0, XFL=0, OS=255
-    let _ = out
-        .put_slice(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff])
-        .map_err(|_| CompressError::OutputTooSmall)?;
-    let _ = deflate_compress_in(src, out, level, arena)?;
-    let crc = crc32(src);
-    let isize_val = src.len() as u32;
-    let _ = out
-        .put_slice(&crc.to_le_bytes())
-        .map_err(|_| CompressError::OutputTooSmall)?;
-    let _ = out
-        .put_slice(&isize_val.to_le_bytes())
-        .map_err(|_| CompressError::OutputTooSmall)?;
+    let mut encoder = GzipEncoder::new_in(&mut arena.checkpoint(), level)?;
+    let mut stream = encoder.start(src, out)?;
+    while !stream.step(usize::MAX)? {}
     Ok(out.len() - start_len)
+}
+
+/// Compresses one input after another as RFC 1952 Gzip in memory of its own, 240 KiB.
+///
+/// A long input can be done in steps, so that nothing else has to wait for it:
+///
+/// ```ignore
+/// let mut gzip = encoder.start(src, &mut out)?;
+/// while !gzip.step(32 * 1024)? {
+///     ctx.sleep(Duration::from_nanos(1)).await;
+/// }
+/// ```
+pub struct GzipEncoder<'a> {
+    level: Level,
+    tables: Option<Tables<'a>>,
+}
+
+impl fmt::Debug for GzipEncoder<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GzipEncoder")
+            .field("level", &self.level)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> GzipEncoder<'a> {
+    pub fn new_in(arena: &mut Arena<'a>, level: Level) -> Result<Self, AllocError> {
+        let tables = Tables::new_in(arena, level)?;
+        Ok(Self { level, tables })
+    }
+
+    /// Starts a stream that is appended to `out`. It is complete once [`GzipStream::step`] says
+    /// so, and is the same whatever the steps were.
+    pub fn start<'s, 'b>(
+        &'s mut self,
+        src: &'s [u8],
+        out: &'s mut ByteBuf<'b>,
+    ) -> Result<GzipStream<'s, 'b>, CompressError> {
+        let mut bw = BitWriter::new_lsb(out);
+        // ID1=1f, ID2=8b, CM=8, FLG=0, MTIME=0, XFL=0, OS=255
+        bw.write_aligned_bytes(&[0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff])
+            .map_err(map_bit_err)?;
+        Ok(GzipStream {
+            deflater: Deflater {
+                src,
+                pos: 0,
+                level: self.level,
+                tables: self.tables.as_mut().map(Tables::reset),
+                bw,
+            },
+            crc: Crc32::new(),
+            done: false,
+        })
+    }
+}
+
+/// A Gzip stream in the making. See [`GzipEncoder`].
+pub struct GzipStream<'s, 'b> {
+    deflater: Deflater<'s, 'b>,
+    crc: Crc32,
+    done: bool,
+}
+
+impl fmt::Debug for GzipStream<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GzipStream")
+            .field("taken", &self.deflater.pos)
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GzipStream<'_, '_> {
+    /// Compresses about `bytes` more of the input. Returns whether the stream is complete. After
+    /// an error, it never will be.
+    pub fn step(&mut self, bytes: usize) -> Result<bool, CompressError> {
+        if self.done {
+            return Ok(true);
+        }
+
+        let before = self.deflater.pos;
+        let last = self.deflater.step(bytes)?;
+        let src = self.deflater.src;
+        self.crc
+            .update(src.get(before..self.deflater.pos).unwrap_or(&[]));
+        if last {
+            let mut trailer = [0; 8];
+            let (crc, len) = trailer.split_at_mut(4);
+            crc.copy_from_slice(&self.crc.finalize().to_le_bytes());
+            len.copy_from_slice(&(src.len() as u32).to_le_bytes());
+            self.deflater
+                .bw
+                .write_aligned_bytes(&trailer)
+                .map_err(map_bit_err)?;
+            self.done = true;
+        }
+
+        Ok(last)
+    }
 }
