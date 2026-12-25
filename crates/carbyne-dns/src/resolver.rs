@@ -1,8 +1,8 @@
 //! Async zero-allocation cached DNS stub resolver (UDP + TCP fallback on TC bit).
 //!
 //! Works identically over Linux `io_uring`, Darwin `kqueue`, and `carbyne-sim` (`SimEngine`), using
-//! explicit `Clock`, `Rng`, `IoPool`, and `DnsSocketFactory` — zero global state, zero implicit
-//! syscalls.
+//! explicit `Clock`, `SecureRng`, `IoPool`, and `DnsSocketFactory` — zero global state, zero
+//! implicit syscalls.
 
 use core::cell::{Cell, RefCell};
 use core::fmt;
@@ -22,7 +22,7 @@ use carbyne_net::{
     decode_dns_tcp_frame, encode_dns_query, encode_dns_tcp_frame, lookup_hosts,
 };
 use carbyne_ops::{Backoff, BackoffConfig, Counter, JitterMode};
-use carbyne_rand::Rng;
+use carbyne_rand::SecureRng;
 use carbyne_runtime::{ShardCtx, send_all_on_conn, with_deadline};
 use carbyne_sys::{ErrorKind, OsError};
 use carbyne_time::{Deadline, Duration, Instant};
@@ -261,7 +261,7 @@ type IpList = InlineVec<IpAddr, MAX_CACHED_IPS>;
 /// What the caller asked for. Lookups of both record types share it.
 struct Request<'q, 'rt, 'c, F: DnsSocketFactory + ?Sized> {
     io: &'q DnsIo<'rt, 'c, F>,
-    rng: RefCell<&'q mut Rng>,
+    rng: RefCell<&'q mut SecureRng>,
     hostname: &'q str,
     /// Which name to try, counting the search domains and the name as given.
     candidate: usize,
@@ -567,7 +567,7 @@ impl<'a> DnsResolver<'a> {
         cfg: ResolverConfig,
         hosts_bytes: &'a [u8],
         cache_cap: usize,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<Self, AllocError> {
         let tcp_cap = cfg
             .max_tcp_response_bytes
@@ -622,7 +622,7 @@ impl<'a> DnsResolver<'a> {
     pub async fn resolve_a<F: DnsSocketFactory + ?Sized>(
         &self,
         io: &DnsIo<'_, '_, F>,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         hostname: &str,
         out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
     ) -> Result<usize, DnsError> {
@@ -634,7 +634,7 @@ impl<'a> DnsResolver<'a> {
     pub async fn resolve_aaaa<F: DnsSocketFactory + ?Sized>(
         &self,
         io: &DnsIo<'_, '_, F>,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         hostname: &str,
         out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
     ) -> Result<usize, DnsError> {
@@ -650,7 +650,7 @@ impl<'a> DnsResolver<'a> {
     pub async fn resolve_ips<F: DnsSocketFactory + ?Sized>(
         &self,
         io: &DnsIo<'_, '_, F>,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         hostname: &str,
         out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
     ) -> Result<usize, DnsError> {
@@ -673,7 +673,7 @@ impl<'a> DnsResolver<'a> {
     pub async fn resolve_typed<F: DnsSocketFactory + ?Sized>(
         &self,
         io: &DnsIo<'_, '_, F>,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         hostname: &str,
         qtype: DnsRecordType,
         out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
@@ -740,7 +740,7 @@ impl<'a> DnsResolver<'a> {
     fn request<'q, 'rt, 'c, F: DnsSocketFactory + ?Sized>(
         &self,
         io: &'q DnsIo<'rt, 'c, F>,
-        rng: &'q mut Rng,
+        rng: &'q mut SecureRng,
         hostname: &'q str,
     ) -> Request<'q, 'rt, 'c, F> {
         let limit = self.cfg.total_timeout;
@@ -1167,7 +1167,7 @@ impl<'a> DnsResolver<'a> {
         let mut last_err = DnsError::Timeout;
         for turn in 0..self.max_turns() {
             if turn > 0 && turn.is_multiple_of(ns_count) {
-                let delay = scratch.backoff.next_delay(&mut req.rng.borrow_mut());
+                let delay = scratch.backoff.next_delay(&mut **req.rng.borrow_mut());
                 let delay = req.within(delay.unwrap_or(Duration::ZERO));
                 if !delay.is_zero() {
                     let _ = req.io.ctx.sleep(delay).await;
@@ -1617,7 +1617,7 @@ pub trait ArenaDnsExt<'a> {
         cfg: ResolverConfig,
         hosts_bytes: &'a [u8],
         cache_cap: usize,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<DnsResolver<'a>, AllocError>;
 }
 
@@ -1636,7 +1636,7 @@ impl<'a> ArenaDnsExt<'a> for Arena<'a> {
         cfg: ResolverConfig,
         hosts_bytes: &'a [u8],
         cache_cap: usize,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<DnsResolver<'a>, AllocError> {
         DnsResolver::new_in(self, cfg, hosts_bytes, cache_cap, rng)
     }

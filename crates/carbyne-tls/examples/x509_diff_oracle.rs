@@ -20,7 +20,7 @@ mod linux_only {
     use carbyne_alloc::{Align, MemoryMap};
     use carbyne_bytes::ByteBuf;
     use carbyne_crypto::ed25519::Ed25519SigningKey;
-    use carbyne_rand::Rng;
+    use carbyne_rand::{SecureRng, Seed};
     use carbyne_sys::os::fs::read as read_fd;
     use carbyne_sys::{Fd, ProcessArgs, invariant_eq, write_stderr_all, write_stdout_all};
     use carbyne_time::UnixTimestamp;
@@ -193,7 +193,7 @@ mod linux_only {
     }
 
     fn run_self_test() -> i32 {
-        let mut rng = Rng::from_u64(0x5835_3039_4F52_4143);
+        let mut rng = SecureRng::from_seed(Seed::from_u64(0x5835_3039_4F52_4143));
         let ca_key = TlsSigningKey::Ed25519(Ed25519SigningKey::from_bytes(&[0x11u8; 32]));
         let leaf_key = TlsSigningKey::Ed25519(Ed25519SigningKey::from_bytes(&[0x22u8; 32]));
         let now = UnixTimestamp::from_secs(1_750_000_000);

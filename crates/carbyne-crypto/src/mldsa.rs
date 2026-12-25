@@ -4,14 +4,14 @@
 //!   [`crate::pq::Ed25519MlDsa65`].
 //! - **CNSA 2.0 / Category 5:** [`MlDsa87`].
 //! - 100% `#![forbid(unsafe_code)]`, zero hidden heap allocations, supports both hedged
-//!   (recommended, explicit [`RngCore`]) and deterministic signing, full FIPS 204 pure ML-DSA
+//!   (recommended, explicit [`SecureRng`]) and deterministic signing, full FIPS 204 pure ML-DSA
 //!   context domain separation (`0x00 || len(ctx) || ctx || M`), and optional [`Scratch`]-backed
 //!   matrix caching (`sign_in`) for ~4x faster signing without large stack frames.
 
 use core::fmt;
 
 use carbyne_alloc::{AllocError, Scratch};
-use carbyne_rand::RngCore;
+use carbyne_rand::SecureRng;
 use carbyne_sys::CpuFeatures;
 
 use crate::secret::{SecretBytes, Zeroize};
@@ -2192,7 +2192,7 @@ macro_rules! define_mldsa_variant {
 
             /// Generates a fresh ML-DSA keypair using explicit randomness from `rng`.
             #[must_use]
-            pub fn generate<R: RngCore + ?Sized>(rng: &mut R) -> (Self, $pk_ty) {
+            pub fn generate(rng: &mut SecureRng) -> (Self, $pk_ty) {
                 let mut xi = [0u8; 32];
                 rng.fill_bytes(&mut xi);
                 let pair = Self::from_seed(&xi);
@@ -2215,18 +2215,14 @@ macro_rules! define_mldsa_variant {
 
             /// Signs `message` in hedged mode (recommended per FIPS 204 §5.2) using `rng`.
             /// Hedged ML-DSA signing with empty context `""` (`rnd` drawn from `rng`).
-            pub fn sign<R: RngCore + ?Sized>(
-                &self,
-                rng: &mut R,
-                message: &[u8],
-            ) -> Result<$sig_ty, MlDsaError> {
+            pub fn sign(&self, rng: &mut SecureRng, message: &[u8]) -> Result<$sig_ty, MlDsaError> {
                 self.sign_with_context(rng, message, &[])
             }
 
             /// Hedged ML-DSA signing under explicit `context` (`<= 255` bytes).
-            pub fn sign_with_context<R: RngCore + ?Sized>(
+            pub fn sign_with_context(
                 &self,
-                rng: &mut R,
+                rng: &mut SecureRng,
                 message: &[u8],
                 context: &[u8],
             ) -> Result<$sig_ty, MlDsaError> {
@@ -2238,20 +2234,20 @@ macro_rules! define_mldsa_variant {
             }
 
             /// Fast scratch-accelerated hedged signing with empty context `""`.
-            pub fn sign_in<R: RngCore + ?Sized>(
+            pub fn sign_in(
                 &self,
                 scratch: &mut Scratch<'_>,
-                rng: &mut R,
+                rng: &mut SecureRng,
                 message: &[u8],
             ) -> Result<$sig_ty, MlDsaError> {
                 self.sign_in_with_context(scratch, rng, message, &[])
             }
 
             /// Fast scratch-accelerated hedged signing under explicit `context` (`<= 255` bytes).
-            pub fn sign_in_with_context<R: RngCore + ?Sized>(
+            pub fn sign_in_with_context(
                 &self,
                 scratch: &mut Scratch<'_>,
-                rng: &mut R,
+                rng: &mut SecureRng,
                 message: &[u8],
                 context: &[u8],
             ) -> Result<$sig_ty, MlDsaError> {
@@ -2362,7 +2358,7 @@ macro_rules! define_mldsa_variant {
 
             #[must_use]
             #[inline]
-            pub fn generate<R: RngCore + ?Sized>(rng: &mut R) -> ($sk_ty, $pk_ty) {
+            pub fn generate(rng: &mut SecureRng) -> ($sk_ty, $pk_ty) {
                 $sk_ty::generate(rng)
             }
 

@@ -32,7 +32,7 @@ use carbyne_http::{
 #[cfg(not(miri))]
 use carbyne_io::ShardId;
 use carbyne_net::{Authority, Uri, normalize_path};
-use carbyne_rand::{Rng, Seed};
+use carbyne_rand::{Rng, SecureRng, Seed};
 #[cfg(not(miri))]
 use carbyne_sim::{SimConfig, SimEngine};
 use carbyne_sys::ProcessArgs;
@@ -1965,7 +1965,7 @@ fn test_ws_rfc6455_and_fuzz() -> Result<(), i32> {
     }
 
     // 2. Client/server upgrade request & response roundtrip.
-    let mut rng = Rng::from_seed(Seed::from_u64(0x6455_0001));
+    let mut rng = SecureRng::from_seed(Seed::from_u64(0x6455_0001));
     let key = generate_ws_key(&mut rng);
     let expected_accept = compute_ws_accept_key(key.as_str()).ok_or(703)?;
     let mut raw = [MaybeUninit::<u8>::uninit(); 512];
@@ -2158,7 +2158,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
     };
 
     use carbyne_net::{DnsName, IpAddr, Ipv4Addr, ResolvConfig};
-    use carbyne_rand::{Rng, Seed};
+    use carbyne_rand::{SecureRng, Seed};
     use carbyne_sim::{SimConfig, SimEngine, SwarmProfile};
     use carbyne_sys::ShardId;
     use carbyne_time::{Clock, Duration, Instant, UnixTimestamp};
@@ -2208,7 +2208,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
         let wss_sock = sim.open_tcp_socket(2).map_err(|_| 756)?;
 
         // Mint PQ ML-DSA-65 Root CA -> Leaf cert for `api.carbyne.internal`!
-        let mut krng = Rng::from_seed(Seed::from_u64(seed ^ 0xA11CE));
+        let mut krng = SecureRng::from_seed(Seed::from_u64(seed ^ 0xA11CE));
         let root_k = TlsSigningKey::MlDsa65(MlDsa65SigningKey::generate(&mut krng).0);
         let leaf_k = TlsSigningKey::MlDsa65(MlDsa65SigningKey::generate(&mut krng).0);
         let mut root_raw = [MaybeUninit::<u8>::uninit(); 8192];
@@ -2352,7 +2352,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
                     };
 
                     srv_mono_ns.set(ctx1.now().as_nanos());
-                    let mut srng = Rng::from_seed(Seed::from_u64(seed ^ 0x5E77 ^ idx));
+                    let mut srng = SecureRng::from_seed(Seed::from_u64(seed ^ 0x5E77 ^ idx));
                     let mut handler = |req: &Request<'_>, resp: &mut ResponseBuilder<'_>| {
                         if req.path == "/hello" {
                             resp.set_status(StatusCode::OK);
@@ -2384,7 +2384,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
             let _ = sim.spawn_on(1, ShardId::ZERO, async move {
                 let dl = ctx1.deadline_in(Duration::from_secs_saturating(3));
                 if let Ok(conn) = ctx1.accept(&wss_ln, Some(dl)).await {
-                    let mut srng = Rng::from_seed(Seed::from_u64(seed ^ 0x7755));
+                    let mut srng = SecureRng::from_seed(Seed::from_u64(seed ^ 0x7755));
                     if let Ok(tls) = TlsStream::accept(
                         ctx1,
                         pool1,
@@ -2452,7 +2452,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
             let _ = resolv.nameservers.try_push(dns_addr);
             let mut dcfg = ResolverConfig::from_resolv(resolv);
             dcfg.per_attempt_timeout = Duration::from_millis_saturating(200);
-            let mut drng = Rng::from_seed(Seed::from_u64(seed ^ 0xD15));
+            let mut drng = SecureRng::from_seed(Seed::from_u64(seed ^ 0xD15));
             let resolver_val = arena
                 .carve_dns_resolver(dcfg, b"", 8, &mut drng)
                 .map_err(|_| 783)?;
@@ -2481,7 +2481,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
             let w_backing = arena.alloc_uninit::<u8>(512).map_err(|_| 789)?;
 
             let _ = sim.spawn_on(2, ShardId::ZERO, async move {
-                let mut crng = Rng::from_seed(Seed::from_u64(seed ^ 0xC11E));
+                let mut crng = SecureRng::from_seed(Seed::from_u64(seed ^ 0xC11E));
                 let dns_io = DnsIo::new(ctx2, &sockets, pool2);
                 let pool_io = PoolIo::new(ctx2, pool2, &sockets, cli_clock)
                     .with_dns(resolver, &dns_io)
@@ -2538,7 +2538,7 @@ fn test_m6_ws_https_and_connpool_dst() -> Result<(), i32> {
 
             // Separate task for PQ-first `wss://` WebSocket client <-> server!
             let _ = sim.spawn_on(2, ShardId::ZERO, async move {
-                let mut crng = Rng::from_seed(Seed::from_u64(seed ^ 0x7756));
+                let mut crng = SecureRng::from_seed(Seed::from_u64(seed ^ 0x7756));
                 let dl = ctx2.deadline_in(Duration::from_secs_saturating(3));
                 if ctx2.connect(&wss_sock, wss_addr, Some(dl)).await.is_err() {
                     done_flag.set(true);
@@ -2721,7 +2721,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
     let sockets = sim.socket_factory(1);
 
     // Mint Ed25519 Root CA -> Leaf cert for `h1.carbyne.local`.
-    let mut krng = Rng::from_seed(Seed::from_u64(0xCAFE_1111));
+    let mut krng = SecureRng::from_seed(Seed::from_u64(0xCAFE_1111));
     let root_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
     let leaf_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
     let mut root_raw = [MaybeUninit::<u8>::uninit(); 2048];
@@ -2806,7 +2806,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
         let srv_clock: &_ = arena.alloc_val(SimClock { mono_ns }).map_err(|_| 826)?;
 
         let _ = sim.spawn_on(0, ShardId::ZERO, async move {
-            let mut srng = Rng::from_seed(Seed::from_u64(0x1001));
+            let mut srng = SecureRng::from_seed(Seed::from_u64(0x1001));
             for _ in 0..2 {
                 if let Ok(conn) = ctx0.accept(&h1_tls_ln, None).await {
                     let _ = srv
@@ -2864,7 +2864,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
 
         let ws_srv_buf = arena.alloc_uninit::<u8>(256).map_err(|_| 827)?;
         let _ = sim.spawn_on(0, ShardId::ZERO, async move {
-            let mut srng = Rng::from_seed(Seed::from_u64(0x1002));
+            let mut srng = SecureRng::from_seed(Seed::from_u64(0x1002));
             let dl = ctx0.deadline_in(Duration::from_secs_saturating(2));
             if let Ok(conn) = ctx0.accept(&ws_ln, Some(dl)).await
                 && let Ok((_path, mut ws)) = srv
@@ -2904,7 +2904,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
 
         // Task A: HTTPS HTTP/1.1 + h2c-over-TLS rejection.
         let _ = sim.spawn_on(1, ShardId::ZERO, async move {
-            let mut crng = Rng::from_seed(Seed::from_u64(0x2001));
+            let mut crng = SecureRng::from_seed(Seed::from_u64(0x2001));
             let dl = ctx1.deadline_in(Duration::from_secs_saturating(2));
             let mut body = ByteBuf::from_uninit_slice(body_a);
 
@@ -3000,7 +3000,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
 
         // Task B: `ConnPool` stale-connection retry on idempotent `GET`.
         let _ = sim.spawn_on(1, ShardId::ZERO, async move {
-            let mut crng = Rng::from_seed(Seed::from_u64(0x2002));
+            let mut crng = SecureRng::from_seed(Seed::from_u64(0x2002));
             let mut body = ByteBuf::from_uninit_slice(body_b);
             let mut host_s = carbyne_bytes::InlineStr::<32>::new();
             let _ = core::fmt::Write::write_fmt(&mut host_s, format_args!("{stale_ip}"));
@@ -3051,7 +3051,7 @@ fn test_m6_https_h1_stale_retry_and_plain_ws_dst() -> Result<(), i32> {
 
         // Task C: Plain `ws://` client <-> server binary echo.
         let _ = sim.spawn_on(1, ShardId::ZERO, async move {
-            let mut crng = Rng::from_seed(Seed::from_u64(0x2003));
+            let mut crng = SecureRng::from_seed(Seed::from_u64(0x2003));
             let dl = ctx1.deadline_in(Duration::from_secs_saturating(2));
             if ctx1.connect(&ws_cli_sock, ws_addr, Some(dl)).await.is_err() {
                 return;
@@ -3548,7 +3548,7 @@ fn test_m6_audit_async_ws_h2_and_server_dst(args: &ProcessArgs) -> Result<(), i3
         });
 
         let _ = sim.spawn_on(0, ShardId::ZERO, async move {
-            let mut srng = Rng::from_seed(Seed::from_u64(0x9001));
+            let mut srng = SecureRng::from_seed(Seed::from_u64(0x9001));
             let dl = ctx0.deadline_in(Duration::from_secs_saturating(3));
             if let Ok(c) = ctx0.accept(&ws_ln, Some(dl)).await
                 && let Ok((_, mut ws)) = srv
@@ -3607,7 +3607,7 @@ fn test_m6_audit_async_ws_h2_and_server_dst(args: &ProcessArgs) -> Result<(), i3
 
         // Concurrent `ConnPool::send(&self, ...)` from two tasks sharing `&ConnPool` on one shard.
         let _ = sim.spawn_on(1, ShardId::ZERO, async move {
-            let mut crng = Rng::from_seed(Seed::from_u64(0x9002));
+            let mut crng = SecureRng::from_seed(Seed::from_u64(0x9002));
             let mut out = ByteBuf::from_uninit_slice(b_pool);
             let mut ip_str = carbyne_bytes::InlineStr::<48>::new();
             let _ = core::fmt::Write::write_fmt(&mut ip_str, format_args!("{http_ip}"));
@@ -3645,7 +3645,7 @@ fn test_m6_audit_async_ws_h2_and_server_dst(args: &ProcessArgs) -> Result<(), i3
         });
 
         let _ = sim.spawn_on(1, ShardId::ZERO, async move {
-            let mut crng = Rng::from_seed(Seed::from_u64(0x9003));
+            let mut crng = SecureRng::from_seed(Seed::from_u64(0x9003));
             let mut out = ByteBuf::from_uninit_slice(b_pool2);
             let mut ip_str = carbyne_bytes::InlineStr::<48>::new();
             let _ = core::fmt::Write::write_fmt(&mut ip_str, format_args!("{http_ip}"));
@@ -3694,7 +3694,7 @@ fn test_m6_audit_async_ws_h2_and_server_dst(args: &ProcessArgs) -> Result<(), i3
         });
 
         let _ = sim.spawn_on(1, ShardId::ZERO, async move {
-            let mut crng = Rng::from_seed(Seed::from_u64(0x9003));
+            let mut crng = SecureRng::from_seed(Seed::from_u64(0x9003));
             let dl = ctx1.deadline_in(Duration::from_secs_saturating(3));
             if ctx1.connect(&ws_cli_sock, ws_addr, Some(dl)).await.is_ok()
                 && let Ok(mut ws) = WsStream::connect_plain(
@@ -3798,7 +3798,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
     let cli_sock_h1 = sim.open_tcp_socket(1).map_err(|_| 973)?;
     let cli_sock_ec = sim.open_tcp_socket(1).map_err(|_| 973)?;
 
-    let mut krng = Rng::from_seed(Seed::from_u64(0x4210_9999));
+    let mut krng = SecureRng::from_seed(Seed::from_u64(0x4210_9999));
     let root_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
     let mut pq_seed = [0u8; 32];
     krng.fill_bytes(&mut pq_seed);
@@ -3994,13 +3994,14 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
         let srv_clock: &_ = arena.alloc_val(SimClock).map_err(|_| 983)?;
 
         // Connections are served concurrently, so the three handshakes overlap.
+        let mut srng = SecureRng::from_seed(Seed::from_u64(0x4211));
         let _ = sim.spawn_on(0, ShardId::ZERO, async move {
             srv.serve_tls_listener(
                 ctx0,
                 &https_ln,
                 tls_srv_cfg,
                 srv_clock,
-                0x4211,
+                &mut srng,
                 None,
                 Some(3),
                 |req: &Request<'_>, res: &mut ResponseBuilder<'_>| {
@@ -4024,7 +4025,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
         let body_buf = arena.alloc_uninit::<u8>(256).map_err(|_| 985)?;
 
         let _ = sim.spawn_on(1, ShardId::ZERO, async move {
-            let mut crng = Rng::from_seed(Seed::from_u64(0x4212));
+            let mut crng = SecureRng::from_seed(Seed::from_u64(0x4212));
             let dl = ctx1.deadline_in(Duration::from_secs_saturating(3));
 
             // 1) PQ HTTP/2 client connects to `SNI = foo.example.test` (negotiates `ML-DSA-65`),
@@ -4168,7 +4169,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
         });
 
         let _ = sim.spawn_on(1, ShardId::ZERO, async move {
-            let mut crng = Rng::from_seed(Seed::from_u64(0x4213));
+            let mut crng = SecureRng::from_seed(Seed::from_u64(0x4213));
             let dl = ctx1.deadline_in(Duration::from_secs_saturating(3));
             let foo_sn = ServerName::parse("foo.example.test").unwrap();
 
@@ -4211,7 +4212,7 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
         });
 
         let _ = sim.spawn_on(1, ShardId::ZERO, async move {
-            let mut crng = Rng::from_seed(Seed::from_u64(0x4214));
+            let mut crng = SecureRng::from_seed(Seed::from_u64(0x4214));
             let dl = ctx1.deadline_in(Duration::from_secs_saturating(3));
             let mut body = ByteBuf::from_uninit_slice(body_buf);
 

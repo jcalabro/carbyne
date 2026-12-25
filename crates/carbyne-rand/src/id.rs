@@ -1,7 +1,7 @@
 //! Deterministic, explicit-capability `Uuid` (RFC 9562 v4 & v7) and `Ulid` identifiers.
 //!
 //! Neither type reads ambient clocks or entropy; callers pass explicit `UnixTimestamp` and
-//! `&mut impl RngCore` so every generated ID is 100% replayable under `carbyne-sim`.
+//! `&mut SecureRng` so every generated ID is 100% replayable under `carbyne-sim`.
 
 use core::fmt;
 
@@ -9,7 +9,7 @@ use carbyne_bytes::{ByteBuf, HEX_LOWER_LUT};
 use carbyne_collections::CapError;
 use carbyne_time::UnixTimestamp;
 
-use crate::RngCore;
+use crate::SecureRng;
 
 /// Error returned when parsing a [`Uuid`] or [`Ulid`] string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -101,7 +101,7 @@ impl Uuid {
     /// Generates an RFC 9562 version-4 random UUID from explicit `rng`.
     #[must_use]
     #[inline]
-    pub fn new_v4(rng: &mut impl RngCore) -> Self {
+    pub fn new_v4(rng: &mut SecureRng) -> Self {
         let mut bytes = [0u8; 16];
         rng.fill_bytes(&mut bytes);
         bytes[6] = (bytes[6] & 0x0F) | 0x40; // version 4
@@ -112,7 +112,7 @@ impl Uuid {
     /// Generates an RFC 9562 version-7 time-ordered UUID from explicit `(ts, rng)`.
     #[must_use]
     #[inline]
-    pub fn new_v7(ts: UnixTimestamp, rng: &mut impl RngCore) -> Self {
+    pub fn new_v7(ts: UnixTimestamp, rng: &mut SecureRng) -> Self {
         let ms = unix_ts_to_u48_ms(ts);
         let mut bytes = [0u8; 16];
         rng.fill_bytes(&mut bytes);
@@ -133,7 +133,7 @@ impl Uuid {
     /// Returns `None` if `prev` is not a version-7 UUID or if the 48-bit timestamp + 74-bit counter
     /// is completely exhausted.
     #[must_use]
-    pub fn new_v7_monotonic(ts: UnixTimestamp, prev: Self, rng: &mut impl RngCore) -> Option<Self> {
+    pub fn new_v7_monotonic(ts: UnixTimestamp, prev: Self, rng: &mut SecureRng) -> Option<Self> {
         if prev.version() != 7 {
             return None;
         }
@@ -380,7 +380,7 @@ impl Ulid {
     /// Generates a new ULID from explicit `(ts, rng)`.
     #[must_use]
     #[inline]
-    pub fn new(ts: UnixTimestamp, rng: &mut impl RngCore) -> Self {
+    pub fn new(ts: UnixTimestamp, rng: &mut SecureRng) -> Self {
         let ms = u128::from(unix_ts_to_u48_ms(ts));
         let mut r = [0u8; 16];
         rng.fill_bytes(&mut r);
@@ -391,7 +391,7 @@ impl Ulid {
     /// Generates a strictly monotonic ULID relative to `prev`.
     /// Returns `None` only if the 80-bit random payload overflows within the same millisecond.
     #[must_use]
-    pub fn new_monotonic(ts: UnixTimestamp, prev: Self, rng: &mut impl RngCore) -> Option<Self> {
+    pub fn new_monotonic(ts: UnixTimestamp, prev: Self, rng: &mut SecureRng) -> Option<Self> {
         let ms = unix_ts_to_u48_ms(ts);
         let prev_ms = prev.timestamp_ms();
         if ms > prev_ms {

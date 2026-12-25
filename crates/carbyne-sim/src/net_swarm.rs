@@ -21,7 +21,7 @@ use carbyne_io::ShardId;
 use carbyne_net::{
     DnsName, IpAddr, IpNet, IpPrefixTrie, Ipv4Addr, Ipv4Net, Ipv6Addr, Ipv6Net, ResolvConfig,
 };
-use carbyne_rand::{Rng, Seed};
+use carbyne_rand::{Rng, SecureRng, Seed};
 use carbyne_time::{Clock, Duration, Instant, UnixTimestamp};
 use carbyne_tls::{
     ArenaTlsExt, CertBuilderParams, ClientConfig as TlsClientConfig, KeyExchangePolicy,
@@ -123,7 +123,7 @@ pub fn run_m6_net_seed(
     let sockets = sim.socket_factory(2);
 
     // 3. Mint deterministic Ed25519 Root CA -> Leaf cert for `svc.carbyne.sim`.
-    let mut krng = Rng::from_seed(Seed::from_u64(seed_u64 ^ 0x000A_11CE_0006));
+    let mut krng = SecureRng::from_seed(Seed::from_u64(seed_u64 ^ 0x000A_11CE_0006));
     let root_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
     let leaf_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
 
@@ -295,7 +295,7 @@ pub fn run_m6_net_seed(
             .map_err(SwarmFailure::Alloc)?;
 
         let _ = sim.spawn_on(1, ShardId::ZERO, async move {
-            let mut srng = Rng::from_seed(Seed::from_u64(seed_u64 ^ 0x5E20));
+            let mut srng = SecureRng::from_seed(Seed::from_u64(seed_u64 ^ 0x5E20));
             let dl = ctx1.deadline_in(Duration::from_secs_saturating(4));
             if let Ok(conn) = ctx1.accept(&https_ln, Some(dl)).await {
                 let _ = srv
@@ -331,7 +331,7 @@ pub fn run_m6_net_seed(
         resolv.attempts = 6;
         let mut dcfg = ResolverConfig::from_resolv(resolv);
         dcfg.per_attempt_timeout = Duration::from_millis_saturating(150);
-        let mut drng = Rng::from_seed(Seed::from_u64(seed_u64 ^ 0xD15));
+        let mut drng = SecureRng::from_seed(Seed::from_u64(seed_u64 ^ 0xD15));
         let resolver_val = arena
             .carve_dns_resolver(dcfg, b"", 8, &mut drng)
             .map_err(SwarmFailure::Alloc)?;
@@ -351,7 +351,7 @@ pub fn run_m6_net_seed(
         let pool_ref: &ConnPool<'_> = conn_pool;
 
         let _ = sim.spawn_on(2, ShardId::ZERO, async move {
-            let mut crng = Rng::from_seed(Seed::from_u64(seed_u64 ^ 0xC11E));
+            let mut crng = SecureRng::from_seed(Seed::from_u64(seed_u64 ^ 0xC11E));
             let dns_io = DnsIo::new(ctx2, &sockets, pool2);
             let pool_io = PoolIo::new(ctx2, pool2, &sockets, cli_clock)
                 .with_dns(resolver_ref, &dns_io)
@@ -463,7 +463,7 @@ pub fn run_m6_tls_backpressure_seed(
         return Err(SwarmFailure::SafetyViolation { seed, code: 201 });
     };
 
-    let mut krng = Rng::from_seed(Seed::from_u64(seed_u64 ^ 0xBAC4_0001));
+    let mut krng = SecureRng::from_seed(Seed::from_u64(seed_u64 ^ 0xBAC4_0001));
     let root_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
     let leaf_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
 
@@ -599,7 +599,7 @@ pub fn run_m6_tls_backpressure_seed(
                         return;
                     };
 
-                    let mut srng = Rng::from_seed(Seed::from_u64(
+                    let mut srng = SecureRng::from_seed(Seed::from_u64(
                         seed_u64 ^ 0x5E20 ^ u64::from(completed.get()),
                     ));
 
@@ -664,7 +664,7 @@ pub fn run_m6_tls_backpressure_seed(
                         continue;
                     };
 
-                    let mut crng = Rng::from_seed(Seed::from_u64(
+                    let mut crng = SecureRng::from_seed(Seed::from_u64(
                         seed_u64 ^ 0xC11E ^ (u64::from(idx) << 8) ^ u64::from(attempt),
                     ));
 

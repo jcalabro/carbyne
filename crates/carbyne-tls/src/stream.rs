@@ -16,7 +16,7 @@ use carbyne_alloc::{Lease, Pool};
 use carbyne_crypto::NativeCrypto;
 use carbyne_crypto::provider::CryptoProvider;
 use carbyne_io::{IoBuf, IoPool, IoRole, StreamBuf, TcpConn};
-use carbyne_rand::Rng;
+use carbyne_rand::SecureRng;
 use carbyne_runtime::ShardCtx;
 use carbyne_sys::OsError;
 use carbyne_time::{Deadline, UnixTimestamp};
@@ -333,7 +333,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         cfg: &ClientConfig<'t>,
         server_name: &ServerName,
         now: UnixTimestamp,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         deadline: Option<Deadline>,
     ) -> Result<Self, TlsStreamError> {
         let mut guard = HandshakeGuard::new(
@@ -463,7 +463,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         pools: &'t TlsPoolsWith<'t, C>,
         cfg: &ServerConfigWith<'_, C>,
         now: UnixTimestamp,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         deadline: Option<Deadline>,
     ) -> Result<Self, TlsStreamError> {
         let mut stream = Self {
@@ -545,7 +545,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         cfg: &ClientConfig<'t>,
         server_name: &ServerName,
         now: UnixTimestamp,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         deadline: Option<Deadline>,
     ) -> Result<Self, TlsStreamError> {
         let mut guard = HandshakeGuard::new(ctx, init_client_borrowed(conn, tls, rx, cfg, now));
@@ -657,7 +657,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         rx: &'t mut TlsRxScratch,
         cfg: &ServerConfigWith<'_, C>,
         now: UnixTimestamp,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         deadline: Option<Deadline>,
     ) -> Result<Self, TlsStreamError> {
         rx.clear();
@@ -768,7 +768,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         buf: IoBuf<'_>,
         cfg: &ClientConfig<'_>,
         now: UnixTimestamp,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<(), TlsStreamError> {
         let n = match res {
             Ok(0) => return Err(TlsStreamError::UnexpectedEof),
@@ -823,7 +823,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         cfg: &ClientConfig<'_>,
         server_name: &ServerName,
         now: UnixTimestamp,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<(), TlsStreamError> {
         let rc = match offload_res {
             Ok(code) => code,
@@ -853,7 +853,7 @@ impl<'t, C: CryptoProvider> TlsStreamWith<'t, C> {
         buf: IoBuf<'_>,
         cfg: &ServerConfigWith<'_, C>,
         now: UnixTimestamp,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<(), TlsStreamError> {
         let n = match res {
             Ok(0) => return Err(TlsStreamError::UnexpectedEof),

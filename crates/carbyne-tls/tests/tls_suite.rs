@@ -19,7 +19,7 @@ use carbyne_crypto::ed25519::Ed25519SigningKey;
 use carbyne_crypto::mldsa::{MlDsa44SigningKey, MlDsa65SigningKey, MlDsa87SigningKey};
 use carbyne_encoding::base64;
 use carbyne_net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use carbyne_rand::{Rng, Seed};
+use carbyne_rand::{SecureRng, Seed};
 use carbyne_sys::{ProcessArgs, invariant, invariant_eq, write_stdout_all};
 use carbyne_time::UnixTimestamp;
 use carbyne_tls::{
@@ -45,8 +45,8 @@ const fn now_ts() -> UnixTimestamp {
     UnixTimestamp::from_secs(NOW_UNIX)
 }
 
-const fn rng_u64(s: u64) -> Rng {
-    Rng::from_seed(Seed::from_u64(s))
+const fn rng_u64(s: u64) -> SecureRng {
+    SecureRng::from_seed(Seed::from_u64(s))
 }
 
 fn hex_decode<const N: usize>(hex: &str) -> [u8; N] {
@@ -292,7 +292,7 @@ fn build_cert_into(
     params: &CertBuilderParams<'_>,
     subject_key: &TlsSigningKey,
     issuer_key: &TlsSigningKey,
-    rng: &mut Rng,
+    rng: &mut SecureRng,
     dst: &mut [u8; 8192],
 ) -> usize {
     let mut raw = [MaybeUninit::<u8>::uninit(); 8192];
@@ -306,7 +306,7 @@ fn build_nc_root_into(
     root_key: &TlsSigningKey,
     is_excluded: bool,
     constraint_dns: &str,
-    rng: &mut Rng,
+    rng: &mut SecureRng,
     dst: &mut [u8; 8192],
 ) -> usize {
     use carbyne_crypto::asn1::{
@@ -443,7 +443,7 @@ fn build_3tier_chain(
     san_ips: &[IpAddr],
     server_auth: bool,
     client_auth: bool,
-    rng: &mut Rng,
+    rng: &mut SecureRng,
     out: &mut CertChainBuf,
 ) {
     out.root_len = build_cert_into(
@@ -517,7 +517,7 @@ fn drive_sans_io_handshake(
     scfg: &ServerConfig<'_>,
     sni: &ServerName,
     now: UnixTimestamp,
-    rng: &mut Rng,
+    rng: &mut SecureRng,
     chunk_size: usize,
 ) -> Result<(), (bool, TlsError)> {
     cli.reset_client_at(cli_hs, ccfg, sni, now, rng)
@@ -3639,7 +3639,7 @@ fn test_custom_crypto_provider_and_signer(page_size: usize) {
 
         fn kx_keygen(
             group: KexGroup,
-            rng: &mut Rng,
+            rng: &mut SecureRng,
             pub_out: &mut [u8],
         ) -> Result<(Self::EphemeralKx, usize), ProviderError> {
             let _ = KX_KEYGEN.fetch_add(1, Ordering::Relaxed);
@@ -3653,7 +3653,7 @@ fn test_custom_crypto_provider_and_signer(page_size: usize) {
         fn kx_encapsulate(
             group: KexGroup,
             peer_pub: &[u8],
-            rng: &mut Rng,
+            rng: &mut SecureRng,
             ct_out: &mut [u8],
             ss_out: &mut [u8],
         ) -> Result<(usize, usize), ProviderError> {
@@ -3710,7 +3710,7 @@ fn test_custom_crypto_provider_and_signer(page_size: usize) {
 
         fn sign_into(
             &self,
-            rng: &mut Rng,
+            rng: &mut SecureRng,
             msg: &[u8],
             out: &mut ByteBuf<'_>,
         ) -> Result<usize, ProviderError> {
@@ -4054,7 +4054,7 @@ fn test_sni_virtual_hosting_and_dual_identities(arena: &mut Arena<'_>) {
 
     use carbyne_tls::{ClientHelloInfo, SniHostEntry};
 
-    let mut rng = Rng::from_seed(Seed::from_u64(0x5A11_4210));
+    let mut rng = SecureRng::from_seed(Seed::from_u64(0x5A11_4210));
     let t0 = UnixTimestamp::from_secs(1_770_000_000);
     let nb = UnixTimestamp::from_secs(t0.secs() - 3600);
     let na = UnixTimestamp::from_secs(t0.secs() + 86_400);
@@ -4570,7 +4570,7 @@ fn alloc_cert_in<'a>(
     params: &CertBuilderParams<'_>,
     subj_sk: &TlsSigningKey,
     iss_sk: &TlsSigningKey,
-    rng: &mut Rng,
+    rng: &mut SecureRng,
 ) -> &'a [u8] {
     let mut raw = [MaybeUninit::<u8>::uninit(); 10_240];
     let mut bb = ByteBuf::from_uninit_slice(&mut raw);
@@ -5987,7 +5987,7 @@ fn test_rfc8879_compressed_certificates_and_zip_bombs(page_size: usize) {
                               srv_hs: &mut TlsHandshakeScratch,
                               ccfg: &ClientConfig<'_>,
                               scfg: &ServerConfig<'_>,
-                              rng: &mut Rng|
+                              rng: &mut SecureRng|
      -> usize {
         cli.reset_client_at(cli_hs, ccfg, &sn, now, rng)
             .expect("cli reset");
@@ -6062,7 +6062,7 @@ fn test_rfc8879_compressed_certificates_and_zip_bombs(page_size: usize) {
                                           comp_alg_u16: u16,
                                           claimed_uncomp_len: usize,
                                           comp_payload: &[u8],
-                                          rng: &mut Rng|
+                                          rng: &mut SecureRng|
      -> (Result<usize, TlsError>, u64) {
         // Establish a synchronized encrypted handshake channel up to `ClientWaitCertOrCertReq`
         // by capturing `ServerHello` + `EncryptedExtensions` from a real `srv`!

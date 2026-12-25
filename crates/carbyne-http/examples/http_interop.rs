@@ -31,9 +31,8 @@ mod os_driver {
     };
     use carbyne_io::{IoPool, IoPoolConfig, open_tcp_socket};
     use carbyne_net::{IpAddr, Ipv4Addr, ResolvConfig, SocketAddr};
-    use carbyne_rand::{Rng, Seed};
+    use carbyne_rand::{SecureRng, Seed};
     use carbyne_runtime::{OsReactor, OsReactorConfig, ShardConfig, TimerPrecision};
-    use carbyne_sys::os::entropy::fill as getrandom_fill;
     use carbyne_sys::os::fs::{
         OpenFlags, ResolveMode, close as close_fd, open_at, read as read_fd,
     };
@@ -110,13 +109,8 @@ mod os_driver {
         if eof { Ok(total) } else { Err(()) }
     }
 
-    fn os_rng() -> Rng {
-        let mut seed = [0u8; 32];
-        if getrandom_fill(&mut seed).is_err() {
-            die("getrandom failed");
-        }
-
-        Rng::from_seed(Seed::from_bytes(seed))
+    fn os_rng() -> SecureRng {
+        SecureRng::from_os().unwrap_or_else(|_| die("no OS entropy"))
     }
 
     fn load_ca_der<'a>(arena: &mut carbyne_alloc::Arena<'a>, ca_path: &[u8]) -> &'a [u8] {

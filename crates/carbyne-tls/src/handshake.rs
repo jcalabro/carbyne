@@ -5,7 +5,7 @@
 //! optional split-record RX reassembly scratch ([`TlsRxScratch`], leased only while partial
 //! ciphertext or unread decrypted bytes remain buffered).
 //!
-//! 100% `#![forbid(unsafe_code)]`, zero heap allocations, explicit `Clock` & `Rng`, constant-time
+//! 100% `#![forbid(unsafe_code)]`, zero heap allocations, explicit `Clock` & `SecureRng`, constant-time
 //! `Finished` verification, immediate ephemeral-key zeroization, HRR, ALPN, SNI, mTLS, and `KeyUpdate`.
 
 use core::fmt;
@@ -22,7 +22,7 @@ use carbyne_crypto::NativeCrypto;
 use carbyne_crypto::provider::{CryptoProvider, KexGroup, StreamingHash, TlsSigner};
 use carbyne_crypto::secret::{Secret, Zeroize};
 use carbyne_net::{DnsName, IpAddr};
-use carbyne_rand::Rng;
+use carbyne_rand::SecureRng;
 use carbyne_sys::invariant;
 use carbyne_time::UnixTimestamp;
 
@@ -2154,7 +2154,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         hs: &mut TlsHandshakeScratchWith<C>,
         cfg: &ClientConfig<'_>,
         server_name: &ServerName,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<(), TlsError> {
         self.reset_client_at(hs, cfg, server_name, UnixTimestamp::from_secs(0), rng)
     }
@@ -2168,7 +2168,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         cfg: &ClientConfig<'_>,
         server_name: &ServerName,
         now: UnixTimestamp,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<(), TlsError> {
         self.clear_common(hs, Role::Client, Phase::ClientStart);
         hs.kex_policy = cfg.kex;
@@ -2334,7 +2334,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         hs: &mut TlsHandshakeScratchWith<C>,
         result: Result<(), X509Error>,
         cfg: &ClientConfig<'_>,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<(), TlsError> {
         if self.phase != Phase::ClientWaitSystemTrust {
             return Err(TlsError::Internal);
@@ -2364,7 +2364,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         wire_in: &[u8],
         cfg: &ClientConfig<'_>,
         now: UnixTimestamp,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<usize, TlsError> {
         invariant!(self.role == Role::Client);
         if self.phase == Phase::Failed {
@@ -2403,7 +2403,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         wire_in: &[u8],
         cfg: &ServerConfigWith<'_, C>,
         now: UnixTimestamp,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<usize, TlsError> {
         invariant!(self.role == Role::Server);
         if self.phase == Phase::Failed {
@@ -3588,7 +3588,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         hs: &mut TlsHandshakeScratchWith<C>,
         share_group: NamedGroup,
         cookie: Option<&[u8]>,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<(), TlsError> {
         let mut share_raw = [0u8; 1600];
         let (eph, share_len) = C::kx_keygen(named_group_to_kex(share_group), rng, &mut share_raw)
@@ -3820,7 +3820,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         cfg: &ClientConfig<'_>,
         server_name: &ServerName,
         now: UnixTimestamp,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<bool, TlsError> {
         let Some((ct, len, total_rec)) = self.decrypt_next_hs_record_in_place(hs)? else {
             return Ok(false);
@@ -3896,7 +3896,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         cfg: &ClientConfig<'_>,
         server_name: &ServerName,
         now: UnixTimestamp,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<(), TlsError> {
         let mut msg_raw = [MaybeUninit::<u8>::uninit(); MAX_HANDSHAKE_MSG_LEN];
         let mut msg_buf = ByteBuf::from_uninit_slice(&mut msg_raw);
@@ -3983,7 +3983,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         hs: &mut TlsHandshakeScratchWith<C>,
         full_msg: &[u8],
         body: &[u8],
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<(), TlsError> {
         let mut r = WireReader::new(body);
         let ver = r
@@ -4645,7 +4645,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         full_msg: &[u8],
         body: &[u8],
         cfg: &ClientConfig<'_>,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<(), TlsError> {
         let suite = self.suite.ok_or(TlsError::Internal)?;
         if body.len() != suite.hash_len() {
@@ -4675,7 +4675,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         &mut self,
         hs: &mut TlsHandshakeScratchWith<C>,
         cfg: &ClientConfig<'_>,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<(), TlsError> {
         let suite = self.suite.ok_or(TlsError::Internal)?;
         let th_srv_fin = hs.transcript.current_hash(suite);
@@ -4772,7 +4772,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         hs: &mut TlsHandshakeScratchWith<C>,
         cfg: &ServerConfigWith<'_, C>,
         now: UnixTimestamp,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<bool, TlsError> {
         let Some((ct, len, total_rec)) = self.decrypt_next_hs_record_in_place(hs)? else {
             return Ok(false);
@@ -4834,7 +4834,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         total: usize,
         cfg: &ServerConfigWith<'_, C>,
         now: UnixTimestamp,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<(), TlsError> {
         let mut msg_raw = [MaybeUninit::<u8>::uninit(); MAX_HANDSHAKE_MSG_LEN];
         let mut msg_buf = ByteBuf::from_uninit_slice(&mut msg_raw);
@@ -4909,7 +4909,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         body: &[u8],
         cfg: &ServerConfigWith<'_, C>,
         now: UnixTimestamp,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<(), TlsError> {
         let mut r = WireReader::new(body);
         let ver = r
@@ -5665,7 +5665,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         sid: &[u8],
         server_share: Option<&[u8]>,
         selected_psk: Option<u16>,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<(), TlsError> {
         let mut msg_raw = [MaybeUninit::<u8>::uninit(); 2048];
         let mut buf = ByteBuf::from_uninit_slice(&mut msg_raw);
@@ -5931,7 +5931,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         hs: &mut TlsHandshakeScratchWith<C>,
         is_server: bool,
         signing_key: &dyn TlsSigner,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<(), TlsError> {
         let suite = self.suite.ok_or(TlsError::Internal)?;
         let th = hs.transcript.current_hash(suite);
@@ -5980,7 +5980,7 @@ impl<C: CryptoProvider> TlsConnWith<C> {
         body: &[u8],
         cfg: &ServerConfigWith<'_, C>,
         now: UnixTimestamp,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
     ) -> Result<(), TlsError> {
         let suite = self.suite.ok_or(TlsError::Internal)?;
         if body.len() != suite.hash_len() {

@@ -8,7 +8,7 @@
     clippy::large_types_passed_by_value
 )]
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::future::{Future, poll_fn};
 use core::mem::MaybeUninit;
 use core::pin::pin;
@@ -27,7 +27,7 @@ use carbyne_net::{
     encode_dns_message, encode_dns_tcp_frame,
 };
 use carbyne_prop::{PropRng, PropRunner};
-use carbyne_rand::{Rng, Seed};
+use carbyne_rand::{SecureRng, Seed};
 use carbyne_runtime::{ArenaRuntimeExt, Either, race};
 use carbyne_sim::{SimConfig, SimEngine, SimNet, SimSocketFactory, SwarmProfile, map_sim_memory};
 use carbyne_time::{Duration, Instant};
@@ -71,12 +71,12 @@ impl Query<'_> {
 struct Client<'r, 'a> {
     resolver: &'r DnsResolver<'a>,
     io: &'r DnsIo<'a, 'r, SimSocketFactory<'a>>,
-    rng: Rng,
+    rng: RefCell<SecureRng>,
 }
 
 impl Client<'_, '_> {
     async fn a(&self, host: &str) -> Result<Ips, DnsError> {
-        let mut rng = self.rng.clone();
+        let mut rng = self.rng.borrow_mut().fork();
         let mut out = Ips::new();
         self.resolver
             .resolve_a(self.io, &mut rng, host, &mut out)
@@ -85,7 +85,7 @@ impl Client<'_, '_> {
     }
 
     async fn aaaa(&self, host: &str) -> Result<Ips, DnsError> {
-        let mut rng = self.rng.clone();
+        let mut rng = self.rng.borrow_mut().fork();
         let mut out = Ips::new();
         self.resolver
             .resolve_aaaa(self.io, &mut rng, host, &mut out)
@@ -102,7 +102,7 @@ impl Client<'_, '_> {
     }
 
     async fn both(&self, host: &str) -> Result<Ips, DnsError> {
-        let mut rng = self.rng.clone();
+        let mut rng = self.rng.borrow_mut().fork();
         let mut out = Ips::new();
         self.resolver
             .resolve_ips(self.io, &mut rng, host, &mut out)
@@ -381,7 +381,7 @@ where
     let mut rcfg = ResolverConfig::from_resolv(resolv);
     rcfg.per_attempt_timeout = Duration::from_millis_saturating(200);
     tune(&mut rcfg);
-    let mut rng = Rng::from_seed(Seed::from_u64(prop.next_u64()));
+    let mut rng = SecureRng::from_seed(Seed::from_u64(prop.next_u64()));
     let resolver = arena
         .carve_dns_resolver(rcfg, b"", 32, &mut rng)
         .map_err(|_| "resolver")?;
@@ -397,7 +397,7 @@ where
         let res = client(Client {
             resolver,
             io: &io,
-            rng,
+            rng: RefCell::new(rng),
         })
         .await;
         done.set(Some(res));
@@ -923,7 +923,7 @@ fn other_types_are_rejected(prop: &mut PropRng) -> Outcome {
         |_| {},
         |q, out| reply(q, DnsRcode::NoError, &[], &[soa("test", 60)], out),
         async |c| {
-            let mut rng = c.rng.clone();
+            let mut rng = c.rng.borrow_mut().fork();
             let mut out = Ips::new();
             let res = c
                 .resolver

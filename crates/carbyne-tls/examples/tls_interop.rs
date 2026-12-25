@@ -31,7 +31,7 @@ mod os_driver {
     use carbyne_encoding::base64;
     use carbyne_io::{IoPool, IoPoolConfig, bind_tcp_listener, open_tcp_socket};
     use carbyne_net::{IpAddr, Ipv4Addr, SocketAddr};
-    use carbyne_rand::{Rng, Seed};
+    use carbyne_rand::{SecureRng, Seed};
     use carbyne_runtime::{OsReactor, OsReactorConfig, ShardConfig, TimerPrecision};
     use carbyne_sys::os::fs::{
         OpenFlags, ResolveMode, close as close_fd, open_at, read as read_fd, write as write_fd,
@@ -251,7 +251,7 @@ mod os_driver {
             valgrind_make_mem_undefined(&stek_raw_key);
             valgrind_make_mem_undefined(&stek_nonce_base);
             let ts = UnixTimestamp::from_secs(1_775_000_000);
-            let mut stek_rng = Rng::from_seed(Seed::from_u64(0x57EC_0001));
+            let mut stek_rng = SecureRng::from_seed(Seed::from_u64(0x57EC_0001));
 
             let mut stek_ring = TicketKeyRing::from_single_key(
                 TicketKey::from_raw_parts(stek_name, &stek_raw_key, stek_nonce_base, ts),
@@ -398,7 +398,7 @@ mod os_driver {
     }
 
     fn gen_key(alg: &[u8], seed: u64) -> Result<TlsSigningKey, ()> {
-        let mut rng = Rng::from_seed(Seed::from_u64(seed));
+        let mut rng = SecureRng::from_seed(Seed::from_u64(seed));
         match alg {
             b"ed25519" => Ok(TlsSigningKey::Ed25519(Ed25519SigningKey::generate(
                 &mut rng,
@@ -543,7 +543,7 @@ mod os_driver {
     ) -> Result<(&'a [u8], &'a [u8], &'a TlsSigningKey), ()> {
         let root_k = gen_key(alg, seed)?;
         let leaf_k = gen_key(alg, seed ^ 0x5555_AAAA)?;
-        let mut rng = Rng::from_seed(Seed::from_u64(seed ^ 0x1234_5678));
+        let mut rng = SecureRng::from_seed(Seed::from_u64(seed ^ 0x1234_5678));
         let nb = UnixTimestamp::from_secs(now.secs() - 3600);
         let na = UnixTimestamp::from_secs(now.secs() + 86_400 * 7);
 
@@ -819,9 +819,7 @@ mod os_driver {
                         return;
                     }
 
-                    let mut rng = Rng::from_seed(Seed::from_u64(
-                        0xC11E_7150 ^ now.secs().cast_unsigned() ^ (attempt as u64),
-                    ));
+                    let mut rng = SecureRng::from_os().expect("entropy");
 
                     let mut tls = match TlsStream::connect(
                         ctx,
@@ -1049,8 +1047,7 @@ mod os_driver {
                 .expect("precompress srv_id");
 
             let srv_id: &_ = arena.alloc_val(id_val).expect("sid");
-            let mut stek_rng =
-                Rng::from_seed(Seed::from_u64(0x57EC_9999 ^ now.secs().cast_unsigned()));
+            let mut stek_rng = SecureRng::from_os().expect("entropy");
             let stek_ring: &_ = arena
                 .alloc_val(RefCell::new(TicketKeyRing::new(now, &mut stek_rng)))
                 .expect("stek");
@@ -1096,16 +1093,14 @@ mod os_driver {
 
             let ctx = reactor.ctx();
             let _ = ctx.spawn(async move {
-                for idx in 0..accept_count {
+                for _ in 0..accept_count {
                     let dl = ctx.deadline_in(Duration::from_secs_saturating(15));
                     let Ok(conn) = ctx.accept(&listener, Some(dl)).await else {
                         let _ = write_stderr_all(b"accept failed\n");
                         return;
                     };
 
-                    let mut rng = Rng::from_seed(Seed::from_u64(
-                        0x5E77_7150 ^ now.secs().cast_unsigned() ^ (idx as u64),
-                    ));
+                    let mut rng = SecureRng::from_os().expect("entropy");
 
                     let mut tls = match TlsStream::accept(
                         ctx,

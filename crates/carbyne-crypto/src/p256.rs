@@ -17,7 +17,7 @@ use core::mem::MaybeUninit;
 
 use carbyne_bytes::ByteBuf;
 use carbyne_math::U256;
-use carbyne_rand::Rng;
+use carbyne_rand::SecureRng;
 
 use crate::asn1::{
     DerError, DerReader, der_tlv_size, tag, write_der_positive_integer, write_der_tlv,
@@ -1519,7 +1519,7 @@ impl Drop for EcdsaP256SigningKey {
 impl EcdsaP256SigningKey {
     /// Generates a uniform random P-256 signing key (`1 <= d < n`) from `rng`.
     #[must_use]
-    pub fn generate(rng: &mut Rng) -> Self {
+    pub fn generate(rng: &mut SecureRng) -> Self {
         let mut raw = [0u8; 32];
         loop {
             rng.fill_bytes(&mut raw);
@@ -1566,14 +1566,14 @@ impl EcdsaP256SigningKey {
 
     /// Signs `message` (hashed with SHA-256) using hedged RFC 6979 (`HMAC-SHA256` + 32B `rng` entropy).
     #[must_use]
-    pub fn sign(&self, message: &[u8], rng: &mut Rng) -> EcdsaP256Signature {
+    pub fn sign(&self, message: &[u8], rng: &mut SecureRng) -> EcdsaP256Signature {
         let digest = sha256(message);
         self.sign_prehash(&digest, rng)
     }
 
     /// Signs a pre-computed 32-byte SHA-256 `digest` using hedged RFC 6979 (`HMAC-SHA256` + 32B `rng`).
     #[must_use]
-    pub fn sign_prehash(&self, digest: &[u8; 32], rng: &mut Rng) -> EcdsaP256Signature {
+    pub fn sign_prehash(&self, digest: &[u8; 32], rng: &mut SecureRng) -> EcdsaP256Signature {
         let mut hedge = [0u8; 32];
         rng.fill_bytes(&mut hedge);
         let sig = self.sign_rfc6979_inner(digest, Some(&hedge));
@@ -1938,7 +1938,7 @@ impl Drop for P256SecretKey {
 impl P256SecretKey {
     /// Generates a uniform random P-256 ECDHE secret key (`1 <= d < n`) from `rng`.
     #[must_use]
-    pub fn generate(rng: &mut Rng) -> Self {
+    pub fn generate(rng: &mut SecureRng) -> Self {
         let mut raw = [0u8; 32];
         loop {
             rng.fill_bytes(&mut raw);

@@ -19,7 +19,7 @@
 //! - [`hist`]: Sub-bucketed, mergeable [`HdrHist`] (`O(1)` integer recording, exact quantiles).
 //! - [`metrics`]: [`Counter`], [`Gauge`], [`Ewma`], and OpenMetrics/Prometheus text formatter.
 //! - [`ratelimit`]: Deterministic [`Gcra`] and [`TokenBucket`] rate limiters (explicit `Instant`).
-//! - [`backoff`]: Deterministic jittered exponential [`Backoff`] (explicit `Rng`).
+//! - [`backoff`]: Deterministic jittered exponential [`Backoff`] (explicit generator).
 //! - [`circuit`]: Deterministic 3-state [`CircuitBreaker`] (explicit `Instant`).
 
 pub mod backoff;

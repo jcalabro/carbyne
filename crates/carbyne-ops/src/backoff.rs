@@ -1,9 +1,9 @@
-//! Deterministic jittered exponential [`Backoff`] (explicit [`carbyne_rand::Rng`]).
+//! Deterministic jittered exponential [`Backoff`] (explicit generator).
 //!
 //! Implements the exact AWS Architecture Blog jitter strategies (`None`, `Full`, `Equal`,
 //! `Decorrelated`) using integer arithmetic — 100% seed-replayable in `carbyne-sim`.
 
-use carbyne_rand::Rng;
+use carbyne_rand::{RngCore, range_inclusive_u64};
 use carbyne_sys::invariant;
 use carbyne_time::Duration;
 
@@ -103,7 +103,7 @@ impl Backoff {
 
     /// Computes the next backoff delay using explicit `rng`, returning `None` if `max_attempts` is reached.
     #[allow(clippy::cast_possible_truncation)]
-    pub fn next_delay(&mut self, rng: &mut Rng) -> Option<Duration> {
+    pub fn next_delay<R: RngCore + ?Sized>(&mut self, rng: &mut R) -> Option<Duration> {
         if let Some(limit) = self.cfg.max_attempts
             && self.attempt >= limit
         {
@@ -116,15 +116,15 @@ impl Backoff {
 
         let delay_ns = match self.cfg.jitter {
             JitterMode::None => cap,
-            JitterMode::Full => rng.range_inclusive_u64(0, cap).unwrap_or(0),
+            JitterMode::Full => range_inclusive_u64(rng, 0, cap).unwrap_or(0),
             JitterMode::Equal => {
                 let half = cap / 2;
-                let extra = rng.range_inclusive_u64(0, cap - half).unwrap_or(0);
+                let extra = range_inclusive_u64(rng, 0, cap - half).unwrap_or(0);
                 half.saturating_add(extra)
             }
             JitterMode::Decorrelated => {
                 let upper = self.prev_delay_ns.saturating_mul(3).max(init_ns);
-                let raw = rng.range_inclusive_u64(init_ns, upper).unwrap_or(init_ns);
+                let raw = range_inclusive_u64(rng, init_ns, upper).unwrap_or(init_ns);
                 raw.min(max_ns)
             }
         };

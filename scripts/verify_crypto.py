@@ -1936,6 +1936,7 @@ def _gate5_zeroize(x86_oracle: Path, arm64_oracle: Path) -> None:
     for sym in (
         "carbyne_audit_zeroize_64",
         "carbyne_audit_secret_drop_32",
+        "carbyne_audit_secure_rng_drop",
         "carbyne_audit_ecdsa_p256_zeroize",
     ):
         insns_x86 = _disassemble_symbol(objdump, x86_oracle, sym)
@@ -1967,7 +1968,7 @@ def _gate5_zeroize(x86_oracle: Path, arm64_oracle: Path) -> None:
         arm_stores += len(stores_arm)
 
     print(
-        f"  PASS: volatile zeroize + SecretBytes::drop verified on x86_64 ({x86_stores} ops) "
+        f"  PASS: zeroize + SecretBytes/SecureRng drop verified on x86_64 ({x86_stores} ops) "
         f"and aarch64 ({arm_stores} ops)"
     )
 
@@ -2034,6 +2035,7 @@ def _gate5_zeroize_darwin(darwin_oracle: Path) -> None:
     for sym in (
         "carbyne_audit_zeroize_64",
         "carbyne_audit_secret_drop_32",
+        "carbyne_audit_secure_rng_drop",
         "carbyne_audit_ecdsa_p256_zeroize",
     ):
         insns_arm = _disassemble_symbol(objdump, darwin_oracle, sym)
@@ -2045,7 +2047,7 @@ def _gate5_zeroize_darwin(darwin_oracle: Path) -> None:
         )
         arm_stores += len(stores_arm)
 
-    print(f"  PASS: volatile zeroize + SecretBytes::drop verified on aarch64 ({arm_stores} ops)")
+    print(f"  PASS: zeroize + SecretBytes/SecureRng drop verified on aarch64 ({arm_stores} ops)")
 
 
 def main() -> int:

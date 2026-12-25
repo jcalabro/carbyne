@@ -27,7 +27,7 @@ mod os_driver {
     use carbyne_net::{
         DnsName, DnsRecordType, IpAddr, Ipv4Addr, Ipv6Addr, ResolvConfig, SocketAddr,
     };
-    use carbyne_rand::{Rng, Seed};
+    use carbyne_rand::{SecureRng, Seed};
     use carbyne_runtime::{OsReactor, OsReactorConfig, ShardConfig, TimerPrecision};
     use carbyne_sys::{ProcessArgs, ShardId, write_stderr_all, write_stdout_all};
     use carbyne_time::{Duration, OsClock};
@@ -170,7 +170,7 @@ mod os_driver {
             ResolverConfig::from_resolv(resolv)
         });
         rcfg.per_attempt_timeout = Duration::from_secs_saturating(2);
-        let mut rng = Rng::from_seed(Seed::from_u64(0xD15E_0001));
+        let mut rng = SecureRng::from_os().unwrap();
         let resolver_val = DnsResolver::new_in(&mut arena, rcfg, &[], 32, &mut rng).unwrap();
         let resolver = arena.alloc_val(resolver_val).unwrap();
 

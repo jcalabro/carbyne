@@ -3,7 +3,7 @@
 # requires-python = "==3.14.*"
 # dependencies = []
 # ///
-"""Compile-fail verification for §4.14 target-omitted APIs and M1 portability contracts."""
+"""Compile-fail verification for §4.14 target-omitted APIs and type-level safety contracts."""
 
 from __future__ import annotations
 
@@ -237,6 +237,31 @@ CASES: tuple[CompileFailCase, ...] = (
             "#![no_std]\n"
             "fn assert_z<T: carbyne::alloc::Zeroable>() {}\n"
             "pub fn f() { assert_z::<carbyne::Fd>(); }\n"
+        ),
+        expected_codes=("E0277",),
+    ),
+    CompileFailCase(
+        name="keys_reject_fast_rng",
+        crate="carbyne",
+        target="aarch64-apple-darwin",
+        features=(),
+        source=(
+            "#![no_std]\n"
+            "pub fn f(rng: &mut carbyne::rand::Rng) {\n"
+            "    let _ = carbyne::crypto::X25519SecretKey::generate(rng);\n"
+            "}\n"
+        ),
+        expected_codes=("E0308",),
+    ),
+    CompileFailCase(
+        name="secure_rng_not_clone",
+        crate="carbyne",
+        target="aarch64-apple-darwin",
+        features=(),
+        source=(
+            "#![no_std]\n"
+            "fn assert_clone<T: Clone>() {}\n"
+            "pub fn f() { assert_clone::<carbyne::rand::SecureRng>(); }\n"
         ),
         expected_codes=("E0277",),
     ),

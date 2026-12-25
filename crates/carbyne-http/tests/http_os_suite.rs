@@ -21,7 +21,7 @@ mod os_reactor_tests {
     };
     use carbyne_io::{IoPoolConfig, bind_tcp_listener, open_tcp_socket};
     use carbyne_net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-    use carbyne_rand::{Rng, Seed};
+    use carbyne_rand::{SecureRng, Seed};
     use carbyne_runtime::{InlineSlabConfig, ShardedConfig, ShardedRuntime, TimerPrecision};
     use carbyne_sys::{OsError, ProcessArgs};
     use carbyne_time::{Clock, Duration, Instant, OsClock, UnixTimestamp};
@@ -252,7 +252,7 @@ mod os_reactor_tests {
             let (listener, bound) = bind_tcp_listener(bind_addr, 32, true)?;
             let local_port = bound.port();
 
-            let mut krng = Rng::from_seed(Seed::from_u64(0xE2E0_8443));
+            let mut krng = SecureRng::from_seed(Seed::from_u64(0xE2E0_8443));
             let root_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
             let leaf_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
             let mut root_raw = [MaybeUninit::<u8>::uninit(); 2048];
@@ -384,7 +384,7 @@ mod os_reactor_tests {
             let ctx = shard.reactor().ctx();
 
             let _ = shard.spawn(async move {
-                let mut srng = Rng::from_seed(Seed::from_u64(0xE2E1));
+                let mut srng = SecureRng::from_seed(Seed::from_u64(0xE2E1));
                 let dl = ctx.deadline_in(Duration::from_secs_saturating(3));
                 if let Ok(conn) = ctx.accept(&listener, Some(dl)).await {
                     let _ = srv
@@ -413,7 +413,7 @@ mod os_reactor_tests {
             });
 
             let _ = shard.spawn(async move {
-                let mut crng = Rng::from_seed(Seed::from_u64(0xE2E2));
+                let mut crng = SecureRng::from_seed(Seed::from_u64(0xE2E2));
                 let mut body = ByteBuf::from_uninit_slice(body_backing);
                 let pool_io =
                     PoolIo::new(ctx, io_pool, &OsSocketFactory, clock_ref).with_tls(tls_cli_cfg);

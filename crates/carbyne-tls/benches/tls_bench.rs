@@ -15,7 +15,7 @@ use carbyne_alloc::{GuardPolicy, HugePagePolicy, MapConfig, MemoryMap};
 use carbyne_bytes::ByteBuf;
 use carbyne_crypto::ed25519::Ed25519SigningKey;
 use carbyne_crypto::mldsa::MlDsa65SigningKey;
-use carbyne_rand::{Rng, Seed};
+use carbyne_rand::{SecureRng, Seed};
 use carbyne_sys::{ProcessArgs, monotonic_nanos, write_stdout_all};
 use carbyne_time::UnixTimestamp;
 use carbyne_tls::{
@@ -91,7 +91,7 @@ fn drive_hs(
     scfg: &ServerConfig<'_>,
     sni: &ServerName,
     now: UnixTimestamp,
-    rng: &mut Rng,
+    rng: &mut SecureRng,
 ) {
     let _ = cli.reset_client(cli_hs, ccfg, sni, rng);
     srv.reset_server(srv_hs, scfg);
@@ -209,7 +209,7 @@ fn main(args: ProcessArgs) -> i32 {
     );
 
     // 2. Handshakes & X.509 verification
-    let mut rng = Rng::from_seed(Seed::from_u64(0xBE4C_7150));
+    let mut rng = SecureRng::from_seed(Seed::from_u64(0xBE4C_7150));
     let now = UnixTimestamp::from_secs(NOW_UNIX);
     let sni = ServerName::parse("bench.carbyne.internal").unwrap();
 

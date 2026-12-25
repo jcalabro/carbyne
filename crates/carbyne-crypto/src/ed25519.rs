@@ -10,7 +10,7 @@
 use core::fmt;
 use core::hash::{Hash, Hasher};
 
-use carbyne_rand::RngCore;
+use carbyne_rand::SecureRng;
 
 use crate::curve25519::{EdwardsPoint, scalar_is_canonical, scalar_mul_add, scalar_reduce_wide};
 use crate::secret::{SecretBytes, Zeroize};
@@ -226,9 +226,9 @@ impl Drop for Ed25519SigningKey {
 impl Ed25519SigningKey {
     pub const LEN: usize = 32;
 
-    /// Generates an Ed25519 signing key from an explicit [`RngCore`].
+    /// Generates an Ed25519 signing key from an explicit [`SecureRng`].
     #[must_use]
-    pub fn generate<R: RngCore + ?Sized>(rng: &mut R) -> Self {
+    pub fn generate(rng: &mut SecureRng) -> Self {
         let mut raw = [0u8; 32];
         rng.fill_bytes(&mut raw);
         let sk = Self::from_bytes(&raw);

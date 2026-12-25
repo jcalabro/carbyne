@@ -36,7 +36,7 @@ mod oracle_impl {
         XChaCha20Poly1305, argon2id_in, chacha20_xor_in_place, ct_cmov_bytes, ct_eq, ct_lookup,
         ct_select, hchacha20, zeroize_bytes,
     };
-    use carbyne_rand::Rng;
+    use carbyne_rand::{SecureRng, Seed};
     #[cfg(not(target_arch = "x86_64"))]
     use carbyne_sys::monotonic_nanos;
     use carbyne_sys::os::fs::read as read_fd;
@@ -76,6 +76,11 @@ mod oracle_impl {
     #[inline(never)]
     fn carbyne_audit_secret_drop_32(secret: SecretBytes<32>) {
         drop(secret);
+    }
+
+    #[inline(never)]
+    fn carbyne_audit_secure_rng_drop(rng: SecureRng) {
+        drop(rng);
     }
 
     #[inline(never)]
@@ -338,7 +343,7 @@ mod oracle_impl {
         // 6. ML-KEM-768 decapsulation (both matching AND tampered ciphertext) with tainted dk!
         //    Note: `ek` and `ct` are public; the secret parts of `dk` (`s`, `z`) are tainted!
         let (dk768, ek768) = MlKem768::from_seed(&[0x12u8; 32], &[0x34u8; 32]);
-        let mut rng = Rng::from_u64(0xC760_0001);
+        let mut rng = SecureRng::from_seed(Seed::from_u64(0xC760_0001));
         let (ct_ok, _ss_ok) = ek768.encapsulate(&mut rng);
         let mut ct_bad_bytes = *ct_ok.as_bytes();
         ct_bad_bytes[0] ^= 0xFF;
@@ -408,7 +413,7 @@ mod oracle_impl {
 
         // 10. ECDSA-P256 & ECDSA-P384 candidate signing + P-256/P-384 ECDHE with tainted private scalars & nonces!
         {
-            let mut rng_ec = Rng::from_u64(0xEC00_C761);
+            let mut rng_ec = SecureRng::from_seed(Seed::from_u64(0xEC00_C761));
             let peer256 = P256SecretKey::generate(&mut rng_ec).public_key();
             let peer384 = P384SecretKey::generate(&mut rng_ec).public_key();
 
@@ -459,6 +464,17 @@ mod oracle_impl {
             valgrind_make_mem_defined(dh384_ss.expose_secret());
             valgrind_make_mem_defined(ecdh384_raw);
             let _ = black_box((ok384_u8, rs384[0], dh384_u8, dh384_ss.expose_secret()[0]));
+        }
+
+        // 11. SecureRng output, rekeying, and forking under a tainted key
+        {
+            let rng_key = [0x5Eu8; 32];
+            valgrind_make_mem_undefined(&rng_key);
+            let mut rng = SecureRng::from_seed(Seed::from_bytes(rng_key));
+            let mut out = [0u8; 100];
+            rng.fork().fill_bytes(&mut out);
+            valgrind_make_mem_defined(&out);
+            let _ = black_box(out[0]);
         }
 
         let _ = write_stdout_all(b"ctgrind ok\n");
@@ -598,13 +614,13 @@ mod oracle_impl {
     fn run_dudect_check<S, P, M>(
         name: &[u8],
         samples: usize,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         state: &mut S,
         mut prepare: P,
         mut measure: M,
     ) -> bool
     where
-        P: FnMut(bool, &mut S, &mut Rng),
+        P: FnMut(bool, &mut S, &mut SecureRng),
         M: FnMut(&mut S),
     {
         // Untimed warmup so I-cache, BTB, and CPU P-state settle before estimating the outlier cutoff.
@@ -661,7 +677,7 @@ mod oracle_impl {
     }
 
     fn run_dudect_suite() -> i32 {
-        let mut rng = Rng::from_u64(0xD0DE_C701);
+        let mut rng = SecureRng::from_seed(Seed::from_u64(0xD0DE_C701));
         let mut all_ok = true;
 
         // 1. ct_eq: identical 32B vs differs-at-byte-0 32B (written into one fixed slot)
@@ -923,6 +939,7 @@ mod oracle_impl {
         }
 
         carbyne_audit_secret_drop_32(SecretBytes::new([0xCDu8; 32]));
+        carbyne_audit_secure_rng_drop(SecureRng::from_seed(Seed::from_bytes([0xCDu8; 32])));
         let mut ec_sk = EcdsaP256SigningKey::from_bytes(&[0x42u8; 32]).unwrap();
         carbyne_audit_ecdsa_p256_zeroize(&mut ec_sk);
         let _ = write_stdout_all(b"zeroize ok\n");
@@ -1480,7 +1497,7 @@ mod oracle_impl {
             25 => {
                 // X25519MLKEM768 encapsulate to external 1216B wire PK (req = 8B rng_seed || 1216B pk)
                 let seed = u64::from_le_bytes(req[0..8].try_into().unwrap());
-                let mut rng = Rng::from_u64(seed);
+                let mut rng = SecureRng::from_seed(Seed::from_u64(seed));
                 let pk = X25519MlKem768PublicKey::from_bytes(&req[8..]).unwrap();
                 let (ct, ss) = pk.encapsulate(&mut rng).unwrap();
                 let ct_b = ct.to_bytes();
@@ -1536,7 +1553,7 @@ mod oracle_impl {
                 let dh_sk = P256SecretKey::from_bytes(sk_b).unwrap();
                 let peer_pk = P256PublicKey::from_sec1_uncompressed(peer_b).unwrap();
                 let shared = dh_sk.diffie_hellman(&peer_pk).unwrap();
-                let mut rng = Rng::from_u64(seed);
+                let mut rng = SecureRng::from_seed(Seed::from_u64(seed));
                 let sig = sk.sign(msg, &mut rng);
                 let (der_sig, der_len) = sig.to_der_bytes();
                 let mut spki_raw = [MaybeUninit::<u8>::uninit(); 160];
@@ -1572,7 +1589,7 @@ mod oracle_impl {
                 let dh_sk = P384SecretKey::from_bytes(sk_b).unwrap();
                 let peer_pk = P384PublicKey::from_sec1_uncompressed(peer_b).unwrap();
                 let shared = dh_sk.diffie_hellman(&peer_pk).unwrap();
-                let mut rng = Rng::from_u64(seed);
+                let mut rng = SecureRng::from_seed(Seed::from_u64(seed));
                 let sig = sk.sign(msg, &mut rng);
                 let (der_sig, der_len) = sig.to_der_bytes();
                 let mut spki_raw = [MaybeUninit::<u8>::uninit(); 192];
@@ -1671,6 +1688,7 @@ mod oracle_impl {
             carbyne_audit_ct_lookup_16 as *const () as usize,
             carbyne_audit_zeroize_64 as *const () as usize,
             carbyne_audit_secret_drop_32 as *const () as usize,
+            carbyne_audit_secure_rng_drop as *const () as usize,
             carbyne_audit_ecdsa_p256_zeroize as *const () as usize,
             carbyne_audit_mlkem_poly as *const () as usize,
             carbyne_audit_mldsa_poly as *const () as usize,

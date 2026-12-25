@@ -22,7 +22,7 @@ use carbyne::io::{
 };
 use carbyne::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use carbyne::path::{DirFd, FileMode, LeafName, ResolveFlags, UnlinkFlags};
-use carbyne::rand::{Rng, Seed};
+use carbyne::rand::{SecureRng, Seed};
 use carbyne::runtime::{
     InlineSlabConfig, OsReactor, OsReactorConfig, RuntimeError, ShardConfig, ShardRuntime,
     ShardedConfig, ShardedRuntime, TimerPrecision,
@@ -172,7 +172,7 @@ fn run_https_shard(shard: &mut ShardRuntime<'_, u64>, os_clock: OsClock) -> Resu
     let (listener, bound) = bind_tcp_listener(bind_addr, 16, true)?;
     let local_port = bound.port();
 
-    let mut krng = Rng::from_seed(Seed::from_u64(0xE4BE_D443));
+    let mut krng = SecureRng::from_os()?;
     let root_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
     let leaf_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
 
@@ -290,8 +290,8 @@ fn run_https_shard(shard: &mut ShardRuntime<'_, u64>, os_clock: OsClock) -> Resu
 
     let ctx = shard.reactor().ctx();
 
+    let mut srng = krng.fork();
     let _ = shard.spawn(async move {
-        let mut srng = Rng::from_seed(Seed::from_u64(0xE4BE_D001));
         let dl = ctx.deadline_in(Duration::from_secs_saturating(5));
         if let Ok(conn) = ctx.accept(&listener, Some(dl)).await {
             let _ = srv
@@ -315,8 +315,8 @@ fn run_https_shard(shard: &mut ShardRuntime<'_, u64>, os_clock: OsClock) -> Resu
         let _ = ctx.close_raw(listener.into_raw(), None).await;
     });
 
+    let mut crng = krng.fork();
     let _ = shard.spawn(async move {
-        let mut crng = Rng::from_seed(Seed::from_u64(0xE4BE_D002));
         let mut body = ByteBuf::from_uninit_slice(body_backing);
         let pool_io = PoolIo::new(ctx, io_pool, &OsSocketFactory, clock_ref).with_tls(tls_cli_cfg);
         let origin = Origin::https("127.0.0.1", local_port);

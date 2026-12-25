@@ -9,7 +9,7 @@
 use core::fmt;
 
 use carbyne_bytes::ByteBuf;
-use carbyne_rand::Rng;
+use carbyne_rand::SecureRng;
 
 use crate::secret::Zeroize;
 
@@ -293,7 +293,7 @@ pub trait TlsSigner: fmt::Debug + Send + Sync {
     /// Signs `msg`, writing the wire/DER signature into `out` and returning the byte length.
     fn sign_into(
         &self,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         msg: &[u8],
         out: &mut ByteBuf<'_>,
     ) -> Result<usize, ProviderError>;
@@ -306,7 +306,7 @@ pub trait TlsSigner: fmt::Debug + Send + Sync {
 /// for an externally audited / FIPS-validated library (e.g. `aws-lc-rs`, `BoringSSL`, OpenSSL).
 pub trait CryptoProvider: 'static {
     /// `true` when keygen/encapsulation/signing deterministically consume the caller-supplied
-    /// [`Rng`] (required for seed-deterministic `carbyne-sim` testing).
+    /// [`SecureRng`] (required for seed-deterministic `carbyne-sim` testing).
     const IS_DETERMINISTIC: bool = false;
 
     type Sha256: StreamingHash<32>;
@@ -325,7 +325,7 @@ pub trait CryptoProvider: 'static {
     /// Generates an ephemeral key-share for `group`, writing the client public key into `pub_out`.
     fn kx_keygen(
         group: KexGroup,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         pub_out: &mut [u8],
     ) -> Result<(Self::EphemeralKx, usize), ProviderError>;
 
@@ -337,7 +337,7 @@ pub trait CryptoProvider: 'static {
     fn kx_encapsulate(
         group: KexGroup,
         peer_pub: &[u8],
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         ct_out: &mut [u8],
         ss_out: &mut [u8],
     ) -> Result<(usize, usize), ProviderError>;
@@ -531,7 +531,7 @@ fn hkdf_expand_generic<H: StreamingHash<N>, const N: usize, const BLOCK: usize>(
 mod native_impl {
     use core::fmt;
 
-    use carbyne_rand::Rng;
+    use carbyne_rand::SecureRng;
 
     use super::{
         AeadCipher, CryptoProvider, KexGroup, ProviderError, ProviderRsaHash, StreamingHash,
@@ -782,7 +782,7 @@ mod native_impl {
 
         fn kx_keygen(
             group: KexGroup,
-            rng: &mut Rng,
+            rng: &mut SecureRng,
             pub_out: &mut [u8],
         ) -> Result<(Self::EphemeralKx, usize), ProviderError> {
             let need = group.public_key_len();
@@ -835,7 +835,7 @@ mod native_impl {
         fn kx_encapsulate(
             group: KexGroup,
             peer_pub: &[u8],
-            rng: &mut Rng,
+            rng: &mut SecureRng,
             ct_out: &mut [u8],
             ss_out: &mut [u8],
         ) -> Result<(usize, usize), ProviderError> {

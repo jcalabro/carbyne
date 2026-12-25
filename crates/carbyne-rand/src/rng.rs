@@ -20,7 +20,12 @@ impl<R: RngCore + ?Sized> RngCore for &mut R {
     }
 }
 
-/// Fast, high-quality deterministic PRNG backed by `Xoshiro256++`.
+/// Fast, high-quality deterministic PRNG backed by `Xoshiro256++`, for simulation, tests, and load
+/// spreading.
+///
+/// Not cryptographic: nothing stops an observer of its output from working out its state and
+/// every later output. Use [`SecureRng`](super::SecureRng) for anything another party must not
+/// predict.
 ///
 /// Features 256 bits of state, `2^256 - 1` period, `O(1)` non-overlapping stream forking via
 /// the `2^128` jump polynomial, Lemire unbiased bounded integers, Fisher-Yates shuffle, and
@@ -508,7 +513,7 @@ impl ChaCha8Rng {
             {
                 let (blocks, _) = full_dst.as_chunks_mut::<64>();
                 for block in blocks {
-                    *block = chacha8_block(&self.key, self.counter, self.stream);
+                    *block = chacha_block::<4>(&self.key, self.counter, self.stream);
                     self.counter = self.counter.wrapping_add(1);
                 }
             }
@@ -530,7 +535,7 @@ impl ChaCha8Rng {
 
             #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             {
-                self.buf = chacha8_block(&self.key, self.counter, self.stream);
+                self.buf = chacha_block::<4>(&self.key, self.counter, self.stream);
                 self.counter = self.counter.wrapping_add(1);
             }
 
@@ -597,11 +602,15 @@ const fn quarter_round(mut a: u32, mut b: u32, mut c: u32, mut d: u32) -> (u32, 
     (a, b, c, d)
 }
 
-/// Computes one 64-byte `ChaCha8` block (4 double-rounds = 8 rounds) per RFC 8439 layout
-/// with a 64-bit block counter and 64-bit stream/nonce.
+/// Computes one 64-byte `ChaCha` block (4 double rounds for `ChaCha8`, 10 for `ChaCha20`) per
+/// RFC 8439 layout with a 64-bit block counter and 64-bit stream/nonce.
 #[must_use]
 #[allow(clippy::cast_possible_truncation)]
-pub(super) const fn chacha8_block(key: &[u32; 8], counter: u64, stream: u64) -> [u8; 64] {
+pub(super) const fn chacha_block<const DOUBLE_ROUNDS: usize>(
+    key: &[u32; 8],
+    counter: u64,
+    stream: u64,
+) -> [u8; 64] {
     const CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
 
     let [i0, i1, i2, i3] = CONSTANTS;
@@ -617,7 +626,7 @@ pub(super) const fn chacha8_block(key: &[u32; 8], counter: u64, stream: u64) -> 
     let (mut s12, mut s13, mut s14, mut s15) = (i12, i13, i14, i15);
 
     let mut round = 0usize;
-    while round < 4 {
+    while round < DOUBLE_ROUNDS {
         // Column rounds
         (s0, s4, s8, s12) = quarter_round(s0, s4, s8, s12);
         (s1, s5, s9, s13) = quarter_round(s1, s5, s9, s13);

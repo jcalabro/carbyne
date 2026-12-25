@@ -22,7 +22,7 @@ use carbyne_net::{DnsMessage, DnsName, DnsRecordType, IpAddr, Ipv4Addr, encode_d
 use carbyne_net::{Ipv6Addr, ResolvConfig};
 use carbyne_prop::PropRunner;
 #[cfg(not(miri))]
-use carbyne_rand::{Rng, Seed};
+use carbyne_rand::{SecureRng, Seed};
 #[cfg(not(miri))]
 use carbyne_sim::{LinkState, SimConfig, SimEngine, SwarmProfile, map_sim_memory};
 use carbyne_sys::ProcessArgs;
@@ -348,7 +348,7 @@ fn run_dns_sim_scenario(seed_val: u64, chaotic: bool) -> (u64, u64, u64) {
     rcfg.min_ttl = Duration::from_secs_saturating(1);
 
     let hosts: &'static [u8] = b"127.0.0.1 local.hosts\n";
-    let mut cli_rng = Rng::from_seed(Seed::from_u64(seed_val ^ 0xD150_C11E));
+    let mut cli_rng = SecureRng::from_seed(Seed::from_u64(seed_val ^ 0xD150_C11E));
     let resolver_val = arena
         .carve_dns_resolver(rcfg, hosts, 32, &mut cli_rng)
         .unwrap();

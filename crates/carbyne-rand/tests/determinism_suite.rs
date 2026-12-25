@@ -7,7 +7,7 @@ use core::num::NonZeroU64;
 use carbyne_alloc::{Align, AllocError, Lease, MemoryMap};
 use carbyne_collections::CapError;
 use carbyne_rand::{
-    ChaCha8Rng, Rng, RngCore, Seed, Zipf, ZipfError, swarm_weights, weighted_index,
+    ChaCha8Rng, Rng, RngCore, SecureRng, Seed, Zipf, ZipfError, swarm_weights, weighted_index,
 };
 use carbyne_sys::os;
 use carbyne_sys::{PageFaults, ProcessArgs};
@@ -1016,6 +1016,7 @@ fn main(args: ProcessArgs) -> i32 {
         .and_then(|()| test_timer_wheel_differential_swarm(args))
         .and_then(|()| test_rand_determinism_and_os_entropy(args))
         .and_then(|()| test_chacha8_vectors_and_counter_wrap())
+        .and_then(|()| test_secure_rng())
         .and_then(|()| test_rand_statistics_and_distributions())
         .and_then(|()| test_zipf_continuity_and_extremes())
         .and_then(|()| test_civil_and_ids())
@@ -1223,6 +1224,66 @@ fn test_timer_wheel_regressions_and_fastdiv(args: ProcessArgs) -> Result<(), i32
     }
 
     Ok(())
+}
+
+fn test_secure_rng() -> Result<(), i32> {
+    // Expected bytes come from `openssl enc -chacha20` with a zero IV. Each call after the first
+    // is keyed with the first 32 bytes of the call before it.
+    const FIRST: [u8; 5] = [0x2b, 0x23, 0xcc, 0xe7, 0xa2];
+    const SECOND: [u8; 100] = [
+        0x2d, 0x41, 0xa5, 0x9c, 0x90, 0xe4, 0x1a, 0x8e, 0x7a, 0x4d, 0xcc, 0xaa, 0x1c, 0x46, 0x06,
+        0x99, 0x83, 0xb1, 0xa3, 0x33, 0xce, 0x25, 0x71, 0x9e, 0xc3, 0x43, 0x77, 0x68, 0xab, 0x57,
+        0xfa, 0x42, 0xba, 0x3d, 0x01, 0x21, 0x89, 0x30, 0xe5, 0x5e, 0x8a, 0xc9, 0x59, 0xc0, 0xb4,
+        0x47, 0x72, 0xf7, 0x05, 0x76, 0x21, 0xc3, 0x09, 0xf5, 0x05, 0x35, 0x49, 0x68, 0x28, 0xea,
+        0x3b, 0x8c, 0xba, 0x1b, 0x68, 0x82, 0xde, 0xff, 0xb7, 0xec, 0x6a, 0x53, 0xc7, 0xe5, 0x82,
+        0xa7, 0xf9, 0x62, 0x7d, 0x57, 0x6b, 0xd6, 0x94, 0xa4, 0xed, 0x5f, 0xe5, 0x47, 0x91, 0x6b,
+        0xe8, 0xd5, 0xf7, 0x28, 0x4c, 0xeb, 0xf3, 0xa6, 0x3f, 0x6d,
+    ];
+
+    let mut seq_key = [0u8; 32];
+    for (b, i) in seq_key.iter_mut().zip(0u8..) {
+        *b = i;
+    }
+
+    let mut rng = SecureRng::from_seed(Seed::from_bytes(seq_key));
+    let mut first = [0u8; 5];
+    rng.fill_bytes(&mut first);
+    check(first == FIRST, 520)?;
+    let mut second = [0u8; 100];
+    rng.fill_bytes(&mut second);
+    check(second == SECOND, 521)?;
+    let mut child = rng.fork();
+    check(child.next_u64() == 0x3664_2e7a_3141_e814, 522)?;
+    check(rng.next_u32() == 0x0fa2_eb64, 523)?;
+
+    // Code generic over `RngCore`, such as retry backoff, draws the same bytes.
+    let mut direct = SecureRng::from_seed(Seed::from_bytes(seq_key));
+    let mut generic = SecureRng::from_seed(Seed::from_bytes(seq_key));
+    let generic: &mut dyn RngCore = &mut generic;
+    check(generic.next_u64() == direct.next_u64(), 529)?;
+    generic.fill_bytes(&mut first);
+    let mut want = [0u8; 5];
+    direct.fill_bytes(&mut want);
+    check(first == want, 530)?;
+
+    // Every length is a prefix of the longest one and leaves the generator in the same state.
+    let seed = Seed::from_u64(0x5EC0_4E00);
+    let mut longest = [0u8; 200];
+    let mut whole = SecureRng::from_seed(seed);
+    whole.fill_bytes(&mut longest);
+    let after = whole.next_u64();
+    for len in 0..=longest.len() {
+        let mut out = [0u8; 200];
+        let mut part = SecureRng::from_seed(seed);
+        part.fill_bytes(&mut out[..len]);
+        check(out[..len] == longest[..len], 524)?;
+        check(out[len..].iter().all(|&b| b == 0), 525)?;
+        check(part.next_u64() == after, 526)?;
+    }
+
+    let mut os_a = SecureRng::from_os().map_err(|_| 527)?;
+    let mut os_b = SecureRng::from_os().map_err(|_| 527)?;
+    check(os_a.next_u64() != os_b.next_u64(), 528)
 }
 
 fn test_chacha8_vectors_and_counter_wrap() -> Result<(), i32> {
@@ -1699,7 +1760,7 @@ fn test_civil_and_ids() -> Result<(), i32> {
     )?;
 
     // 5. UUID v4, v7, monotonic v7 & parsing
-    let mut rng = Rng::from_u64(0xCAFE_BABE_1234_5678);
+    let mut rng = SecureRng::from_seed(Seed::from_u64(0xCAFE_BABE_1234_5678));
     let u4 = Uuid::new_v4(&mut rng);
     check(u4.version() == 4 && (u4.as_bytes()[8] & 0xC0) == 0x80, 640)?;
     let u4_str = u4.format_hyphenated();

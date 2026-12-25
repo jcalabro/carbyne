@@ -2,7 +2,7 @@
 //!
 //! Uses `aes-gcm`, `chacha20poly1305`, `sha2`, `hmac`, `hkdf`, `p256`, `p384`,
 //! `ed25519-dalek`, `x25519-dalek`, `ml-kem`, `ml-dsa`, and `rsa`.
-//! Honors the caller-supplied [`carbyne_rand::Rng`] (`IS_DETERMINISTIC = true`).
+//! Honors the caller-supplied [`carbyne_rand::SecureRng`] (`IS_DETERMINISTIC = true`).
 
 use core::fmt;
 
@@ -15,7 +15,7 @@ use carbyne_crypto::provider::{
     TlsVerifyScheme, X509VerifyAlg,
 };
 use carbyne_crypto::secret::Zeroize;
-use carbyne_rand::Rng;
+use carbyne_rand::SecureRng;
 use chacha20poly1305::ChaCha20Poly1305;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -36,7 +36,7 @@ use crate::split_spki_der;
 // Rng adapters for `rand_core` 0.6 and 0.9
 // ---------------------------------------------------------------------------
 
-struct Rng06<'a>(&'a mut Rng);
+struct Rng06<'a>(&'a mut SecureRng);
 
 impl rand_core::RngCore for Rng06<'_> {
     fn next_u32(&mut self) -> u32 {
@@ -241,7 +241,7 @@ impl CryptoProvider for RustCryptoProvider {
 
     fn kx_keygen(
         group: KexGroup,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         pub_out: &mut [u8],
     ) -> Result<(Self::EphemeralKx, usize), ProviderError> {
         let need = group.public_key_len();
@@ -317,7 +317,7 @@ impl CryptoProvider for RustCryptoProvider {
     fn kx_encapsulate(
         group: KexGroup,
         peer_pub: &[u8],
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         ct_out: &mut [u8],
         ss_out: &mut [u8],
     ) -> Result<(usize, usize), ProviderError> {
@@ -885,7 +885,7 @@ impl TlsSigner for RustCryptoSigner {
 
     fn sign_into(
         &self,
-        _rng: &mut Rng,
+        _rng: &mut SecureRng,
         msg: &[u8],
         out: &mut ByteBuf<'_>,
     ) -> Result<usize, ProviderError> {

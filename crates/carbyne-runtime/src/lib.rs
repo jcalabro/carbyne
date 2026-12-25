@@ -832,6 +832,8 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Draws deterministic pseudo-random `u64` from the shard's explicit `Seed`-initialized `Rng`.
+    ///
+    /// The value is predictable. Draw keys, tokens, and IDs from a `carbyne_rand::SecureRng`.
     #[must_use]
     #[inline]
     pub fn rand_u64(self) -> u64 {
@@ -839,6 +841,7 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Draws an unbiased deterministic integer in `0..upper_bound` (`0` if `upper_bound == 0`).
+    /// Predictable, like [`Self::rand_u64`].
     #[must_use]
     #[inline]
     pub fn rand_below(self, upper_bound: u64) -> u64 {

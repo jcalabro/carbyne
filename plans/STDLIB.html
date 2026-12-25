@@ -1063,7 +1063,7 @@
           <p class="crate-desc">
             Existing explicit <code>Seed</code>, <code>Rng</code> (Xoshiro256++), <code>ChaCha8Rng</code> (SIMD), <code>Zipf</code>,
             <code>swarm_weights</code> + <strong>NEW:</strong> <code>id</code> module with <strong><code>Uuid</code></strong> (v4, v5, v7)
-            and <strong><code>Ulid</code></strong> constructed strictly from explicit <code>(&amp;Clock, &amp;mut Rng)</code>.
+            and <strong><code>Ulid</code></strong> constructed strictly from an explicit timestamp and <code>&amp;mut SecureRng</code>. <code>SecureRng</code> (ChaCha20 that replaces its key on every call) is the only generator that key generation, TLS, DNS, WebSocket, and ID code accepts.
           </p>
           <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-sys</code>, <code>carbyne-alloc</code>, <code>carbyne-bytes</code>, <code>carbyne-time</code>, <code>carbyne-math</code></span><span><strong>Determinism:</strong> 100% seed-replayable</span></div>
         </article>
@@ -1077,7 +1077,7 @@
             Observability &amp; reliability primitives: fixed-memory sub-bucketed <strong><code>HdrHist</code></strong> (mergeable across
             shards, exact p50/p95/p99/p99.9), <code>Counter</code>, <code>Gauge</code>, <code>Ewma</code>, OpenMetrics/Prometheus
             text formatter into <code>ByteBuf</code>; plus deterministic <strong><code>Gcra</code> / <code>TokenBucket</code></strong> rate
-            limiters (explicit <code>Instant</code>), jittered <strong><code>Backoff</code></strong> (explicit <code>Rng</code>), and
+            limiters (explicit <code>Instant</code>), jittered <strong><code>Backoff</code></strong> (explicit generator), and
             <strong><code>CircuitBreaker</code></strong>.
           </p>
           <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-alloc</code>, <code>carbyne-bytes</code>, <code>carbyne-time</code>, <code>carbyne-rand</code></span><span><strong>Zero ambient timers</strong></span></div>
@@ -1238,7 +1238,7 @@
           <p class="crate-desc">
             Async zero-allocation DNS stub resolver (<code>#![forbid(unsafe_code)]</code>) over <code>carbyne-io::UdpSock</code> (with automatic TCP fallback on TC=1),
             RFC 5452 spoofed-packet rejection with a source port per query, A and AAAA queries at once, merging of identical lookups, RFC 2308 negative caching, <code>/etc/hosts</code> &amp; search-domain support, explicit <code>Clock</code> timeouts/TTLs,
-            explicit <code>Rng</code> TXIDs, SipHash-1-3 bounded <code>LruCache</code> (<strong>20.2 ns</strong> cache hit, <strong>150.3 ns</strong> zone answer),
+            explicit <code>SecureRng</code> TXIDs, SipHash-1-3 bounded <code>LruCache</code> (<strong>20.2 ns</strong> cache hit, <strong>150.3 ns</strong> zone answer),
             and <code>StaticDnsZone</code>—over Linux <code>io_uring</code>, Darwin <code>kqueue</code>, and 100% deterministic under <code>carbyne-sim</code>.
           </p>
           <div class="crate-meta"><span><strong>Deps:</strong> <code>carbyne-collections</code>, <code>carbyne-hash</code>, <code>carbyne-ops</code>, <code>carbyne-time</code>, <code>carbyne-rand</code>, <code>carbyne-net</code>, <code>carbyne-io</code>, <code>carbyne-runtime</code></span><span><strong>20.2 ns hit · Sim-ready</strong></span></div>
@@ -1378,7 +1378,7 @@
       <h2>7. In-House Cryptography Verification Bar (<code>carbyne-crypto</code> &amp; <code>carbyne-tls</code>)</h2>
       <p>
         Writing zero-dependency cryptography in-house removes 30+ transitive crates and lets every cipher operate natively on
-        <code>IoBuf</code>, <code>Arena</code>, <code>Secret&lt;T&gt;</code>, and deterministic <code>Rng</code>. To make it
+        <code>IoBuf</code>, <code>Arena</code>, <code>Secret&lt;T&gt;</code>, and explicit <code>SecureRng</code>. To make it
         production-trustworthy, <code>carbyne-crypto</code> enforces a <strong>5-gate cryptographic verification bar</strong>:
       </p>
       <table>

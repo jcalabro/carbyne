@@ -9,7 +9,7 @@
 
 use core::fmt;
 
-use carbyne_rand::RngCore;
+use carbyne_rand::SecureRng;
 
 use crate::asn1::DerError;
 use crate::curve25519::{EdwardsPoint, Fe};
@@ -135,9 +135,9 @@ impl Drop for X25519SecretKey {
 impl X25519SecretKey {
     pub const LEN: usize = 32;
 
-    /// Generates an X25519 secret key from an explicit [`RngCore`].
+    /// Generates an X25519 secret key from an explicit [`SecureRng`].
     #[must_use]
-    pub fn generate<R: RngCore + ?Sized>(rng: &mut R) -> Self {
+    pub fn generate(rng: &mut SecureRng) -> Self {
         let mut secret = SecretBytes::<32>::zeroed();
         rng.fill_bytes(secret.expose_secret_mut());
         Self(secret)

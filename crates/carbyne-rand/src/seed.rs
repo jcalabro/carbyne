@@ -2,7 +2,7 @@ use core::fmt;
 
 use carbyne_sys::{OsError, ProcessArgs};
 
-use super::rng::chacha8_block;
+use super::rng::chacha_block;
 
 /// 256-bit explicit root seed for deterministic PRNGs and simulation runs.
 ///
@@ -58,7 +58,9 @@ impl Seed {
 
     /// Bootstraps a cryptographic root seed from the operating system via `getrandom(2)`.
     ///
-    /// Call this only at the explicit process edge; pass derived `Seed`s or `Rng`s inward.
+    /// Call this only at the explicit process edge; pass derived `Seed`s or `Rng`s inward. For
+    /// keys and other secrets use [`SecureRng::from_os`](super::SecureRng::from_os), because a
+    /// `Seed` can be copied and prints its bytes.
     pub fn from_os() -> Result<Self, OsError> {
         let mut bytes = [0u8; 32];
         carbyne_sys::os::entropy::fill(&mut bytes)?;
@@ -104,7 +106,7 @@ impl Seed {
             w3 ^ 0x9e37_79b9,
         ];
 
-        let block = chacha8_block(&key, 0, 0x5243_4f52_455f_4155);
+        let block = chacha_block::<4>(&key, 0, 0x5243_4f52_455f_4155);
         let mut out = [0u8; 32];
         out.copy_from_slice(&block[..32]);
         Some(Self(out))
@@ -122,7 +124,7 @@ impl Seed {
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
 
-        let block = chacha8_block(&key, index, h);
+        let block = chacha_block::<4>(&key, index, h);
         let mut out = [0u8; 32];
         out.copy_from_slice(&block[..32]);
         Self(out)

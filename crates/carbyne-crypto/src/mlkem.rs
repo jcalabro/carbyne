@@ -10,7 +10,7 @@
 
 use core::fmt;
 
-use carbyne_rand::RngCore;
+use carbyne_rand::SecureRng;
 use carbyne_sys::CpuFeatures;
 
 use crate::secret::{SecretBytes, Zeroize};
@@ -1361,10 +1361,7 @@ macro_rules! define_mlkem_variant {
 
             /// Encapsulates a fresh 32-byte shared secret using randomness from `rng`.
             #[must_use]
-            pub fn encapsulate<R: RngCore + ?Sized>(
-                &self,
-                rng: &mut R,
-            ) -> ($ct_ty, MlKemSharedSecret) {
+            pub fn encapsulate(&self, rng: &mut SecureRng) -> ($ct_ty, MlKemSharedSecret) {
                 let mut m = [0u8; 32];
                 rng.fill_bytes(&mut m);
                 let res = self.encapsulate_deterministic(&m);
@@ -1494,7 +1491,7 @@ macro_rules! define_mlkem_variant {
 
             /// Generates a fresh keypair using randomness from `rng`.
             #[must_use]
-            pub fn generate<R: RngCore + ?Sized>(rng: &mut R) -> (Self, $ek_ty) {
+            pub fn generate(rng: &mut SecureRng) -> (Self, $ek_ty) {
                 let mut d = [0u8; 32];
                 let mut z = [0u8; 32];
                 rng.fill_bytes(&mut d);
@@ -1559,7 +1556,7 @@ macro_rules! define_mlkem_variant {
 
             #[must_use]
             #[inline]
-            pub fn generate<R: RngCore + ?Sized>(rng: &mut R) -> ($dk_ty, $ek_ty) {
+            pub fn generate(rng: &mut SecureRng) -> ($dk_ty, $ek_ty) {
                 $dk_ty::generate(rng)
             }
 

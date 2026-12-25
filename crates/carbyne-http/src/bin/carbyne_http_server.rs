@@ -41,7 +41,7 @@ mod os_server {
     };
     use carbyne_io::{IoPoolConfig, tcp_peer_addr};
     use carbyne_net::{IpAddr, IpNet, IpPrefixTrie, Ipv4Addr, SocketAddr, SocketAddrV4};
-    use carbyne_rand::{Rng, Seed};
+    use carbyne_rand::{SecureRng, Seed};
     use carbyne_runtime::ops::{Counter, OpenMetricsWriter};
     #[cfg(not(target_os = "ios"))]
     use carbyne_runtime::signal::{Signal, SignalCap, SignalSet};
@@ -49,7 +49,6 @@ mod os_server {
         InlineSlabConfig, ShardedConfig, ShardedMaps, ShardedRuntime, SharedTcpListener,
         TimerPrecision,
     };
-    use carbyne_sys::os::entropy::fill as getrandom_fill;
     use carbyne_sys::os::fs::{
         OpenFlags, ResolveMode, close as close_fd, open_at, read as read_fd, write as write_fd,
     };
@@ -607,26 +606,8 @@ mod os_server {
         }
     }
 
-    fn os_seed(fallback: u64) -> Seed {
-        let mut bytes = [0u8; 32];
-        if getrandom_fill(&mut bytes).is_ok() {
-            Seed::from_bytes(bytes)
-        } else {
-            Seed::from_u64(fallback)
-        }
-    }
-
-    fn os_seed_u64(fallback: u64) -> u64 {
-        let mut bytes = [0u8; 8];
-        if getrandom_fill(&mut bytes).is_ok() {
-            u64::from_ne_bytes(bytes)
-        } else {
-            fallback
-        }
-    }
-
     fn generate_ephemeral_certs(now: UnixTimestamp) -> Result<EphemeralCerts, ()> {
-        let mut krng = Rng::from_seed(os_seed(0x7150_4854_5450_2026));
+        let mut krng = SecureRng::from_os().map_err(|_| ())?;
         let root_k = TlsSigningKey::Ed25519(Ed25519SigningKey::generate(&mut krng));
         let mut leaf_seed = [0u8; 32];
         krng.fill_bytes(&mut leaf_seed);
@@ -1162,7 +1143,6 @@ mod os_server {
                     });
                 }
 
-                let base_rng_seed = os_seed_u64(0x544C_535F_2026);
                 if ws_mode {
                     shard.arena_mut().section("app.ws");
                     let (ws_sessions, ws_handshakes, ws_rx) = plan.ws_pools();
@@ -1176,10 +1156,9 @@ mod os_server {
                         .carve_pool::<WsMsgBuf>(ws_sessions)
                         .and_then(|p| shard.arena_mut().alloc_val(p))
                         .map_err(|_| OsError::out_of_memory())?;
-                    let seed = base_rng_seed ^ u64::from(shard.shard_id().as_u16());
+                    let mut rng = SecureRng::from_os()?;
 
                     let _ = shard.spawn(async move {
-                        let mut accept_idx = 0u64;
                         let mut incoming = ctx.accept_stream(&listener);
                         loop {
                             if SHUTDOWN.load(Ordering::Relaxed) {
@@ -1199,13 +1178,10 @@ mod os_server {
                                 continue;
                             }
 
-                            accept_idx = accept_idx.wrapping_add(1);
-                            let conn_seed =
-                                seed.wrapping_add(accept_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                            let mut rng = rng.fork();
                             let raw_handle = conn.raw_handle();
 
                             let spawned = ctx.spawn(async move {
-                                let mut rng = Rng::from_seed(Seed::from_u64(conn_seed));
                                 let Some(mut msg_backing) =
                                     ws_msg_pool.acquire_one_with(WsMsgBuf::new)
                                 else {
@@ -1318,7 +1294,7 @@ mod os_server {
                         let _ = listener;
                     });
                 } else if let Some(tls_cfg) = tls_cfg_opt {
-                    let seed = base_rng_seed ^ u64::from(shard.shard_id().as_u16());
+                    let mut rng = SecureRng::from_os()?;
                     let _ = shard.spawn(async move {
                         server
                             .serve_tls_listener(
@@ -1326,7 +1302,7 @@ mod os_server {
                                 &listener,
                                 tls_cfg,
                                 clock_ref,
-                                seed,
+                                &mut rng,
                                 Some(&SHUTDOWN),
                                 None,
                                 move |req, res| {

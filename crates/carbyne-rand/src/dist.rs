@@ -28,8 +28,9 @@ fn range_u64_core<R: RngCore + ?Sized>(rng: &mut R, upper: u64) -> Option<u64> {
     Some((m >> 64) as u64)
 }
 
+/// Returns a uniform `u64` in `lo..=hi`, or `None` if `lo > hi`.
 #[inline]
-fn range_inclusive_u64_core<R: RngCore + ?Sized>(rng: &mut R, lo: u64, hi: u64) -> Option<u64> {
+pub fn range_inclusive_u64<R: RngCore + ?Sized>(rng: &mut R, lo: u64, hi: u64) -> Option<u64> {
     if lo > hi {
         return None;
     }
@@ -279,7 +280,7 @@ pub fn swarm_weights<const N: usize>(
 
     for slot in &mut weights {
         if (rng.next_u64() >> 63) != 0 {
-            *slot = range_inclusive_u64_core(rng, 1, max_weight).unwrap_or(1);
+            *slot = range_inclusive_u64(rng, 1, max_weight).unwrap_or(1);
             active += 1;
         }
     }
@@ -292,7 +293,7 @@ pub fn swarm_weights<const N: usize>(
         for slot in &mut weights {
             if *slot == 0 {
                 if range_usize_core(rng, zero_left).is_some_and(|r| r < need) {
-                    *slot = range_inclusive_u64_core(rng, 1, max_weight).unwrap_or(1);
+                    *slot = range_inclusive_u64(rng, 1, max_weight).unwrap_or(1);
                     need -= 1;
                     if need == 0 {
                         break;

@@ -15,7 +15,7 @@ use carbyne_crypto::provider::{
     TlsVerifyScheme, X509VerifyAlg,
 };
 use carbyne_crypto::secret::Zeroize;
-use carbyne_rand::Rng;
+use carbyne_rand::SecureRng;
 use foreign_types_shared::ForeignType;
 use openssl::bn::BigNumContext;
 use openssl::derive::Deriver;
@@ -389,7 +389,7 @@ impl CryptoProvider for OpenSslCrypto {
 
     fn kx_keygen(
         group: KexGroup,
-        _rng: &mut Rng,
+        _rng: &mut SecureRng,
         pub_out: &mut [u8],
     ) -> Result<(Self::EphemeralKx, usize), ProviderError> {
         let need = group.public_key_len();
@@ -458,7 +458,7 @@ impl CryptoProvider for OpenSslCrypto {
     fn kx_encapsulate(
         group: KexGroup,
         peer_pub: &[u8],
-        _rng: &mut Rng,
+        _rng: &mut SecureRng,
         ct_out: &mut [u8],
         ss_out: &mut [u8],
     ) -> Result<(usize, usize), ProviderError> {
@@ -798,7 +798,7 @@ impl TlsSigner for OpenSslSigner {
 
     fn sign_into(
         &self,
-        _rng: &mut Rng,
+        _rng: &mut SecureRng,
         msg: &[u8],
         out: &mut ByteBuf<'_>,
     ) -> Result<usize, ProviderError> {

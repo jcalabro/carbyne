@@ -18,7 +18,7 @@ use carbyne_crypto::{
     MlKem768, RsaHash, RsaPublicKey, Sha3_256, Sha256, Sha512, X25519MlKem768, X25519SecretKey,
     argon2id_in, blake2b_512,
 };
-use carbyne_rand::Rng;
+use carbyne_rand::{SecureRng, Seed};
 use carbyne_sys::{CpuFeatures, ProcessArgs, monotonic_nanos};
 
 carbyne_sys::entry!(main);
@@ -447,7 +447,7 @@ fn main(args: ProcessArgs) -> i32 {
     }
 
     // 4. Post-Quantum & Hybrid
-    let mut rng = Rng::from_u64(0xBE0C_4001);
+    let mut rng = SecureRng::from_seed(Seed::from_u64(0xBE0C_4001));
     if wants(filter, b"mlkem") {
         let d = [0x11u8; 32];
         let z = [0x22u8; 32];

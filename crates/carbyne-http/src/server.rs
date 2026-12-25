@@ -19,7 +19,7 @@ use carbyne_io::{
     StreamBuf, TcpConn, TcpListenerCap, socket_peer_addr,
 };
 use carbyne_net::{Authority, SocketAddr, Uri, normalize_path};
-use carbyne_rand::{Rng, Seed};
+use carbyne_rand::SecureRng;
 use carbyne_runtime::sync::Semaphore;
 use carbyne_runtime::{ArenaRuntimeExt, ShardCtx};
 use carbyne_sys::ErrorKind;
@@ -1194,6 +1194,8 @@ impl<'a> HttpServer<'a> {
     }
 
     /// Accepts and serves PQ-first HTTPS connections (TLS 1.3 + ALPN `h2` / `http/1.1`) on `listener`.
+    ///
+    /// Each connection gets its own generator, forked from `rng`.
     #[allow(clippy::too_many_arguments)]
     pub async fn serve_tls_listener<C, F>(
         &'a self,
@@ -1201,7 +1203,7 @@ impl<'a> HttpServer<'a> {
         listener: &TcpListenerCap,
         tls_cfg: &'a TlsServerConfig<'a>,
         clock: &'a C,
-        rng_seed: u64,
+        rng: &mut SecureRng,
         shutdown: Option<&AtomicBool>,
         max_conns: Option<u64>,
         handler: F,
@@ -1230,14 +1232,12 @@ impl<'a> HttpServer<'a> {
                 Ok(conn) => {
                     accepted = accepted.saturating_add(1);
                     let raw_handle = conn.raw_handle();
-                    let conn_seed =
-                        rng_seed.wrapping_add(accepted.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    let mut conn_rng = rng.fork();
 
                     let spawned = ctx.spawn(async move {
                         let mut h = handler;
-                        let mut rng = Rng::from_seed(Seed::from_u64(conn_seed));
                         let _ = self
-                            .serve_tls_connection(ctx, conn, tls_cfg, clock, &mut rng, &mut h)
+                            .serve_tls_connection(ctx, conn, tls_cfg, clock, &mut conn_rng, &mut h)
                             .await;
                     });
 
@@ -1288,7 +1288,7 @@ impl<'a> HttpServer<'a> {
         conn: TcpConn,
         tls_cfg: &TlsServerConfig<'_>,
         clock: &C,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         handler: &mut F,
     ) -> ConnStats
     where

@@ -28,7 +28,7 @@ use carbyne_collections::InlineVec;
 use carbyne_crypto::ed25519::Ed25519SigningKey;
 use carbyne_crypto::mldsa::MlDsa65;
 use carbyne_crypto::p256::EcdsaP256SigningKey;
-use carbyne_rand::Rng;
+use carbyne_rand::{SecureRng, Seed};
 use carbyne_sys::{ProcessArgs, invariant, invariant_eq, write_stderr_all, write_stdout_all};
 use carbyne_time::UnixTimestamp;
 use carbyne_tls::{
@@ -119,7 +119,7 @@ fn alloc_cert<'a>(
     params: &CertBuilderParams<'_>,
     subj_key: &TlsSigningKey,
     iss_key: &TlsSigningKey,
-    rng: &mut Rng,
+    rng: &mut SecureRng,
 ) -> &'a [u8] {
     let mut raw = [MaybeUninit::<u8>::uninit(); 12_288];
     let mut bb = ByteBuf::from_uninit_slice(&mut raw);
@@ -156,7 +156,7 @@ struct WorkerWorkspace<'a> {
     session_cache: RefCell<TlsSessionCache<'a>>,
 }
 
-fn build_fixtures<'a>(arena: &mut Arena<'a>, rng: &mut Rng) -> SharedFixtures<'a> {
+fn build_fixtures<'a>(arena: &mut Arena<'a>, rng: &mut SecureRng) -> SharedFixtures<'a> {
     let not_before = UnixTimestamp::from_secs(NOW_SECS - 86_400);
     let not_after = UnixTimestamp::from_secs(NOW_SECS + 86_400 * 30);
 
@@ -432,12 +432,12 @@ fn build_fixtures<'a>(arena: &mut Arena<'a>, rng: &mut Rng) -> SharedFixtures<'a
 /// `Ok(total_consumed)` or the first `Err(TlsError)`.
 fn feed_fragmented<F>(
     wire: &[u8],
-    rng: &mut Rng,
+    rng: &mut SecureRng,
     max_chunk: usize,
     mut feed_fn: F,
 ) -> Result<usize, TlsError>
 where
-    F: FnMut(&[u8], &mut Rng) -> Result<usize, TlsError>,
+    F: FnMut(&[u8], &mut SecureRng) -> Result<usize, TlsError>,
 {
     let mut off = 0usize;
     while off < wire.len() {
@@ -463,7 +463,7 @@ where
 /// Mutates a TLS wire buffer according to 12 structure-aware TLS 1.3 record/transcript operators.
 /// Returns `true` if the mutation invalidated authentication / transcript integrity (so a clean
 /// unauthenticated `is_connected()` MUST NOT occur on the peer receiving this mutated flight).
-fn mutate_wire_flight(buf: &mut InlineVec<u8, FLIGHT_CAP>, rng: &mut Rng, op: u32) -> bool {
+fn mutate_wire_flight(buf: &mut InlineVec<u8, FLIGHT_CAP>, rng: &mut SecureRng, op: u32) -> bool {
     if buf.len() < 6 {
         return false;
     }
@@ -670,7 +670,7 @@ fn run_one_fuzz_iteration(
     iter_idx: usize,
     fixtures: &SharedFixtures<'_>,
     ws: &mut WorkerWorkspace<'_>,
-    rng: &mut Rng,
+    rng: &mut SecureRng,
 ) {
     let WorkerWorkspace {
         pools,
@@ -1076,9 +1076,9 @@ fn run_worker_chunk(
     fixtures: &SharedFixtures<'_>,
     ws: &mut WorkerWorkspace<'_>,
 ) {
-    let mut rng = Rng::from_u64(
+    let mut rng = SecureRng::from_seed(Seed::from_u64(
         base_seed ^ (worker_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03,
-    );
+    ));
 
     for i in start_iter..end_iter {
         run_one_fuzz_iteration(i, fixtures, ws, &mut rng);
@@ -1156,7 +1156,7 @@ fn main(args: ProcessArgs) -> i32 {
 
     let page_size = map.page_size();
     let mut arena = map.arena();
-    let mut init_rng = Rng::from_u64(seed);
+    let mut init_rng = SecureRng::from_seed(Seed::from_u64(seed));
     let fixtures = build_fixtures(&mut arena, &mut init_rng);
 
     let mut workspaces: InlineVec<WorkerWorkspace<'_>, MAX_WORKERS> = InlineVec::new();

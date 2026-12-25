@@ -27,7 +27,7 @@ use carbyne_crypto::{
 };
 #[cfg(not(miri))]
 use carbyne_crypto::{Argon2Block, argon2_with_workspace};
-use carbyne_rand::Rng;
+use carbyne_rand::{SecureRng, Seed};
 use carbyne_sys::{CpuFeatures, ProcessArgs, invariant, invariant_eq};
 
 carbyne_sys::entry!(main);
@@ -1093,7 +1093,7 @@ fn test_post_quantum(args: &ProcessArgs, sub_part: u8) {
             "ML-KEM-512 EK must match OpenSSL 4.1.1 bit-for-bit"
         );
 
-        let mut rng = Rng::from_u64(0x5051_0001);
+        let mut rng = SecureRng::from_seed(Seed::from_u64(0x5051_0001));
         let (ct512, ss512_a) = ek512.encapsulate(&mut rng);
         let ss512_b = dk512.decapsulate(&ct512);
         invariant_eq!(ss512_a.as_bytes(), ss512_b.as_bytes());
@@ -1654,7 +1654,7 @@ fn test_wycheproof_adversarial_vectors(args: &ProcessArgs) {
         );
 
         // 9. Hybrid PQ single-component tamper resistance.
-        let mut rng = Rng::from_u64(0x9000_0001);
+        let mut rng = SecureRng::from_seed(Seed::from_u64(0x9000_0001));
         let (hyb_decaps, hyb_encaps) = X25519MlKem768::generate(&mut rng);
         let (hyb_ct, hyb_shared) = hyb_encaps.encapsulate(&mut rng).unwrap();
         // Flip 1 bit in ML-KEM-768 half (byte 0) -> derived shared secret MUST change.
@@ -2407,7 +2407,7 @@ fn test_ecdsa_signing_and_nist_ecdhe() {
         );
 
         // P-256 ECDHE symmetry & invalid share rejection.
-        let mut rng = Rng::from_u64(0xEC25_6001);
+        let mut rng = SecureRng::from_seed(Seed::from_u64(0xEC25_6001));
         let a256 = P256SecretKey::generate(&mut rng);
         let b256 = P256SecretKey::generate(&mut rng);
         let ss_a = a256.diffie_hellman(&b256.public_key()).unwrap();
@@ -2530,7 +2530,7 @@ fn test_task6_dual_isa_10k_differential(args: &ProcessArgs) {
         let work_sw = arena.alloc_zeroed::<u8>(8256).unwrap();
         let mut scratch = arena.carve_scratch(256 * 1024, Align::CACHE_LINE).unwrap();
 
-        let mut rng = Rng::from_u64(0x5441_534B_3630_3030);
+        let mut rng = SecureRng::from_seed(Seed::from_u64(0x5441_534B_3630_3030));
         rng.fill_bytes(src);
 
         // Choose a length covering `0..8193` B with heavy coverage of block/chunk/rate boundaries

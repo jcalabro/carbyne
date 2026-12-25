@@ -10,7 +10,7 @@ use carbyne_crypto::ed25519::Ed25519SigningKey;
 use carbyne_crypto::mldsa::MlDsa65SigningKey;
 use carbyne_crypto::provider::CryptoProvider;
 use carbyne_crypto::{NativeCrypto, TlsSigner};
-use carbyne_rand::{Rng, Seed};
+use carbyne_rand::{SecureRng, Seed};
 use carbyne_time::UnixTimestamp;
 use carbyne_tls::{
     ArenaTlsExt as _, CertBuilderParams, CipherPolicy, CipherSuite, ClientConfig, ConnectedRecord,
@@ -22,7 +22,7 @@ const NOT_BEFORE: i64 = 1_700_000_000;
 const NOW: i64 = 1_750_000_000;
 const NOT_AFTER: i64 = 1_900_000_000;
 
-fn build_cert_pair(use_pq: bool, rng: &mut Rng) -> (Vec<u8>, Vec<u8>, TlsSigningKey) {
+fn build_cert_pair(use_pq: bool, rng: &mut SecureRng) -> (Vec<u8>, Vec<u8>, TlsSigningKey) {
     let (root_k, srv_k) = if use_pq {
         (
             TlsSigningKey::MlDsa65(MlDsa65SigningKey::generate(rng).0),
@@ -105,7 +105,7 @@ fn run_handshake<C: CryptoProvider, S: CryptoProvider>(
     )
     .expect("2 MiB map");
     let mut arena = map.arena();
-    let mut rng = Rng::from_seed(Seed::from_u64(0x42));
+    let mut rng = SecureRng::from_seed(Seed::from_u64(0x42));
     let now = UnixTimestamp::from_secs(NOW);
 
     let mut roots = TrustStore::new();
@@ -213,7 +213,7 @@ fn run_handshake<C: CryptoProvider, S: CryptoProvider>(
 }
 
 fn exercise_provider_matrix<P: CryptoProvider>(name: &str) {
-    let mut rng = Rng::from_seed(Seed::from_u64(0x77));
+    let mut rng = SecureRng::from_seed(Seed::from_u64(0x77));
     let (pq_root, pq_leaf, pq_sk) = build_cert_pair(true, &mut rng);
     let (ed_root, ed_leaf, ed_sk) = build_cert_pair(false, &mut rng);
 

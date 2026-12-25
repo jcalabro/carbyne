@@ -17,7 +17,7 @@
 use core::fmt;
 
 use carbyne_alloc::Scratch;
-use carbyne_rand::RngCore;
+use carbyne_rand::SecureRng;
 
 use crate::ed25519::{Ed25519Error, Ed25519Signature, Ed25519SigningKey, Ed25519VerifyingKey};
 use crate::mldsa::{MlDsa65Signature, MlDsa65SigningKey, MlDsa65VerifyingKey, MlDsaError};
@@ -203,9 +203,9 @@ impl X25519MlKem768PublicKey {
     }
 
     /// Encapsulates a hybrid post-quantum + classical shared secret using explicit `rng`.
-    pub fn encapsulate<R: RngCore + ?Sized>(
+    pub fn encapsulate(
         &self,
-        rng: &mut R,
+        rng: &mut SecureRng,
     ) -> Result<(X25519MlKem768Ciphertext, X25519MlKem768SharedSecret), HybridKemError> {
         let mut mlkem_m = [0u8; 32];
         let mut eph_seed = [0u8; 32];
@@ -338,7 +338,7 @@ impl Drop for X25519MlKem768SecretKey {
 impl X25519MlKem768SecretKey {
     /// Generates a fresh hybrid `X25519MLKEM768` keypair from `rng`.
     #[must_use]
-    pub fn generate<R: RngCore + ?Sized>(rng: &mut R) -> (Self, X25519MlKem768PublicKey) {
+    pub fn generate(rng: &mut SecureRng) -> (Self, X25519MlKem768PublicKey) {
         let (dk_pq, ek_pq) = MlKem768DecapsulationKey::generate(rng);
         let sk_x = X25519SecretKey::generate(rng);
         let pk_x = sk_x.public_key();
@@ -419,9 +419,7 @@ impl X25519MlKem768 {
 
     #[must_use]
     #[inline]
-    pub fn generate<R: RngCore + ?Sized>(
-        rng: &mut R,
-    ) -> (X25519MlKem768SecretKey, X25519MlKem768PublicKey) {
+    pub fn generate(rng: &mut SecureRng) -> (X25519MlKem768SecretKey, X25519MlKem768PublicKey) {
         X25519MlKem768SecretKey::generate(rng)
     }
 
@@ -645,7 +643,7 @@ impl Drop for Ed25519MlDsa65SigningKey {
 impl Ed25519MlDsa65SigningKey {
     /// Generates a fresh composite hybrid keypair using explicit randomness from `rng`.
     #[must_use]
-    pub fn generate<R: RngCore + ?Sized>(rng: &mut R) -> (Self, Ed25519MlDsa65VerifyingKey) {
+    pub fn generate(rng: &mut SecureRng) -> (Self, Ed25519MlDsa65VerifyingKey) {
         let mut ed_seed = [0u8; 32];
         let mut mldsa_xi = [0u8; 32];
         rng.fill_bytes(&mut ed_seed);
@@ -689,20 +687,20 @@ impl Ed25519MlDsa65SigningKey {
     }
 
     /// Signs `message` with BOTH Ed25519 and ML-DSA-65 (hedged, scratch-accelerated, empty context).
-    pub fn sign_in<R: RngCore + ?Sized>(
+    pub fn sign_in(
         &self,
         scratch: &mut Scratch<'_>,
-        rng: &mut R,
+        rng: &mut SecureRng,
         message: &[u8],
     ) -> Result<Ed25519MlDsa65Signature, HybridSigError> {
         self.sign_in_with_context(scratch, rng, message, &[])
     }
 
     /// Signs `message` with BOTH Ed25519 and ML-DSA-65 under explicit `context` (`<= 255` bytes).
-    pub fn sign_in_with_context<R: RngCore + ?Sized>(
+    pub fn sign_in_with_context(
         &self,
         scratch: &mut Scratch<'_>,
-        rng: &mut R,
+        rng: &mut SecureRng,
         message: &[u8],
         context: &[u8],
     ) -> Result<Ed25519MlDsa65Signature, HybridSigError> {
@@ -769,9 +767,7 @@ impl Ed25519MlDsa65 {
 
     #[must_use]
     #[inline]
-    pub fn generate<R: RngCore + ?Sized>(
-        rng: &mut R,
-    ) -> (Ed25519MlDsa65SigningKey, Ed25519MlDsa65VerifyingKey) {
+    pub fn generate(rng: &mut SecureRng) -> (Ed25519MlDsa65SigningKey, Ed25519MlDsa65VerifyingKey) {
         Ed25519MlDsa65SigningKey::generate(rng)
     }
 

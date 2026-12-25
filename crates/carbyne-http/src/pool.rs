@@ -2,7 +2,7 @@
 //!
 //! Integrates directly with `carbyne-dns` (async stub resolver + `DnsSocketFactory`),
 //! `carbyne-tls` (PQ-first `X25519MLKEM768` + ALPN `h2`/`http/1.1`), `carbyne-ops` counters,
-//! and explicit `Clock` + `Rng` for 100% deterministic simulation under `carbyne-sim`.
+//! and explicit `Clock` + `SecureRng` for 100% deterministic simulation under `carbyne-sim`.
 
 use core::cell::RefCell;
 
@@ -13,7 +13,7 @@ use carbyne_dns::{DnsIo, DnsResolver, DnsSocketFactory, MAX_CACHED_IPS};
 use carbyne_io::{IoPool, ShutdownHow, TcpConn};
 use carbyne_net::{IpAddr, SocketAddr};
 use carbyne_ops::Counter;
-use carbyne_rand::Rng;
+use carbyne_rand::SecureRng;
 use carbyne_runtime::ShardCtx;
 use carbyne_sys::{ErrorKind, OsError};
 use carbyne_time::{Clock, Deadline, Duration, Instant, UnixTimestamp};
@@ -403,7 +403,7 @@ impl<'a> ConnPool<'a> {
     pub async fn send<F, C>(
         &self,
         io: &PoolIo<'_, '_, '_, F, C>,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         origin: Origin<'_>,
         req: &ClientRequest<'_>,
         resp_body_out: &mut ByteBuf<'_>,
@@ -504,7 +504,7 @@ impl<'a> ConnPool<'a> {
     pub async fn send_h2_batch<F, C>(
         &self,
         io: &PoolIo<'_, '_, '_, F, C>,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         origin: Origin<'_>,
         reqs: &[ClientRequest<'_>],
         statuses_out: &mut [StatusCode],
@@ -676,7 +676,7 @@ impl<'a> ConnPool<'a> {
     async fn resolve_and_dial<F, C>(
         &self,
         io: &PoolIo<'_, '_, '_, F, C>,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         origin: Origin<'_>,
     ) -> Result<PooledSlot<'a>, ClientError>
     where
@@ -712,7 +712,7 @@ impl<'a> ConnPool<'a> {
     async fn dial_ip<F, C>(
         &self,
         io: &PoolIo<'_, '_, '_, F, C>,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         origin: Origin<'_>,
         ip: IpAddr,
     ) -> Result<PooledSlot<'a>, ClientError>

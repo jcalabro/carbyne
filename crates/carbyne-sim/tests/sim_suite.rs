@@ -12,6 +12,8 @@ use carbyne_io::ShardId;
 use carbyne_io::{ArenaIoExt, CompletionFlags, DmaResource, RawIoHandle, ShutdownHow, Submission};
 #[cfg(not(miri))]
 use carbyne_path::{FileMode, OpenHow, ResolveFlags};
+#[cfg(not(miri))]
+use carbyne_rand::SecureRng;
 use carbyne_rand::{Rng, Seed};
 #[cfg(not(miri))]
 use carbyne_runtime::{ArenaRuntimeExt, ShardConfig};
@@ -1304,7 +1306,7 @@ async fn recv_exact_into<'b>(
 fn pq_verify_and_encrypt(
     verifying_key: &carbyne_crypto::Ed25519MlDsa65VerifyingKey,
     wire: &[u8],
-    rng: &mut Rng,
+    rng: &mut SecureRng,
     out: &mut [u8],
 ) {
     let (pk_bytes, sig_bytes) = wire.split_at(carbyne_crypto::X25519MlKem768PublicKey::LEN);
@@ -1373,8 +1375,8 @@ fn run_pq_sim_session(seed_val: u64) -> [u8; 32] {
     let (listener, saddr) = sim.bind_tcp_listener(0, 8443).unwrap();
     let client_sock = sim.open_tcp_socket(1).unwrap();
 
-    let mut rng_srv = Rng::from_seed(Seed::from_u64(seed_val).derive(b"pq-srv", 0));
-    let mut rng_cli = Rng::from_seed(Seed::from_u64(seed_val).derive(b"pq-cli", 0));
+    let mut rng_srv = SecureRng::from_seed(Seed::from_u64(seed_val).derive(b"pq-srv", 0));
+    let mut rng_cli = SecureRng::from_seed(Seed::from_u64(seed_val).derive(b"pq-cli", 0));
     let (signing_key, verifying_key_val) = Ed25519MlDsa65::generate(&mut rng_srv);
 
     let transcript = arena.alloc_val(Cell::new([0u8; 32])).unwrap();

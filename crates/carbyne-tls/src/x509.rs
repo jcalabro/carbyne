@@ -39,7 +39,7 @@ use carbyne_encoding::base64;
 use carbyne_hash::SipHasher13;
 use carbyne_net::{DnsName, IpAddr, Ipv4Addr, Ipv6Addr};
 #[cfg(feature = "native-crypto")]
-use carbyne_rand::Rng;
+use carbyne_rand::SecureRng;
 use carbyne_time::UnixTimestamp;
 #[cfg(feature = "native-crypto")]
 use carbyne_time::civil::DateTime;
@@ -3621,7 +3621,7 @@ impl carbyne_crypto::TlsSigner for TlsSigningKey {
 
     fn sign_into(
         &self,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         msg: &[u8],
         out: &mut ByteBuf<'_>,
     ) -> Result<usize, ProviderError> {
@@ -3709,7 +3709,7 @@ impl TlsSigningKey {
     /// writing the wire/DER signature into `out`.
     pub fn sign_into(
         &self,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         msg: &[u8],
         out: &mut ByteBuf<'_>,
     ) -> Result<usize, X509Error> {
@@ -3778,7 +3778,7 @@ pub fn build_cert_der(
     params: &CertBuilderParams<'_>,
     subject_key: &TlsSigningKey,
     issuer_key: &TlsSigningKey,
-    rng: &mut Rng,
+    rng: &mut SecureRng,
     out: &mut ByteBuf<'_>,
 ) -> Result<usize, X509Error> {
     let mut tbs_raw = [MaybeUninit::<u8>::uninit(); 4096];
@@ -4659,7 +4659,7 @@ pub fn build_ocsp_responder_cert_der(
     params: &OcspResponderCertParams<'_>,
     responder_key: &TlsSigningKey,
     issuer_key: &TlsSigningKey,
-    rng: &mut Rng,
+    rng: &mut SecureRng,
     out: &mut ByteBuf<'_>,
 ) -> Result<usize, X509Error> {
     let mut tbs_raw = [MaybeUninit::<u8>::uninit(); 4096];
@@ -4776,7 +4776,7 @@ pub struct OcspResponseBuilderParams<'a> {
 pub fn build_ocsp_response_der(
     params: &OcspResponseBuilderParams<'_>,
     signer_key: &TlsSigningKey,
-    rng: &mut Rng,
+    rng: &mut SecureRng,
     out: &mut ByteBuf<'_>,
 ) -> Result<usize, X509Error> {
     let leaf = parse_cert_der(params.leaf_der)?;
@@ -5381,7 +5381,7 @@ pub struct CrlBuilderParams<'a> {
 pub fn build_crl_der(
     params: &CrlBuilderParams<'_>,
     issuer_key: &TlsSigningKey,
-    rng: &mut Rng,
+    rng: &mut SecureRng,
     out: &mut ByteBuf<'_>,
 ) -> Result<usize, X509Error> {
     let mut tbs_raw = [MaybeUninit::<u8>::uninit(); 4096];

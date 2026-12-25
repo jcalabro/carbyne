@@ -1,5 +1,5 @@
 //! RFC 8446 §2.2 / §4.2.11 / §4.6.1 TLS 1.3 `psk_dhe_ke` Session Resumption:
-//! - Stateless AEAD Server Ticket Encryption Keys ([`TicketKeyRing`]) with explicit `Clock` + `Rng`
+//! - Stateless AEAD Server Ticket Encryption Keys ([`TicketKeyRing`]) with explicit `Clock` + `SecureRng`
 //!   rotation and immediate volatile zeroization of retired keys.
 //! - Arena-allocated bounded single-use client ticket cache ([`TlsSessionCache`], RFC 8446 App. C.4).
 
@@ -12,7 +12,7 @@ use carbyne_crypto::NativeCrypto;
 use carbyne_crypto::provider::{AeadCipher, CryptoProvider, StreamingHash};
 use carbyne_crypto::secret::{Secret, Zeroize};
 use carbyne_crypto::subtle::ct_eq_fixed;
-use carbyne_rand::Rng;
+use carbyne_rand::SecureRng;
 use carbyne_time::UnixTimestamp;
 
 use crate::handshake::CipherPolicy;
@@ -136,7 +136,7 @@ impl<C: CryptoProvider> Drop for TicketKeyWith<C> {
 impl<C: CryptoProvider> TicketKeyWith<C> {
     /// Generates a fresh 256-bit AES-GCM STEK with random `key_name` and `nonce_base`.
     #[must_use]
-    pub fn generate(now: UnixTimestamp, rng: &mut Rng) -> Self {
+    pub fn generate(now: UnixTimestamp, rng: &mut SecureRng) -> Self {
         let mut key_name = [0u8; STEK_KEY_NAME_LEN];
         let mut raw_key = Secret::<[u8; 32]>::zeroed();
         let mut nonce_base = Secret::<[u8; 12]>::zeroed();
@@ -203,7 +203,7 @@ impl fmt::Debug for OpenedTicket {
 /// parameterized by [`CryptoProvider`].
 ///
 /// Rotation is driven deterministically via [`Self::rotate_if_due`] with explicit `UnixTimestamp`
-/// and `&mut Rng`; retired keys are volatile-zeroized immediately upon rotation.
+/// and `&mut SecureRng`; retired keys are volatile-zeroized immediately upon rotation.
 #[derive(Debug)]
 pub struct TicketKeyRingWith<C: CryptoProvider> {
     current: TicketKeyWith<C>,
@@ -236,7 +236,7 @@ impl<C: CryptoProvider> Drop for TicketKeyRingWith<C> {
 impl<C: CryptoProvider> TicketKeyRingWith<C> {
     /// Creates a new STEK ring with default 1-hour rotation and 12-hour ticket lifetime.
     #[must_use]
-    pub fn new(now: UnixTimestamp, rng: &mut Rng) -> Self {
+    pub fn new(now: UnixTimestamp, rng: &mut SecureRng) -> Self {
         Self::with_intervals(
             now,
             rng,
@@ -249,7 +249,7 @@ impl<C: CryptoProvider> TicketKeyRingWith<C> {
     #[must_use]
     pub fn with_intervals(
         now: UnixTimestamp,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         rotation_interval_secs: u32,
         ticket_lifetime_secs: u32,
     ) -> Self {
@@ -301,7 +301,7 @@ impl<C: CryptoProvider> TicketKeyRingWith<C> {
     ///
     /// If `now - current.created_at >= 2 * rotation_interval_secs`, both `previous` and `current`
     /// have aged past the 2-epoch forward-secrecy window, so `previous` is cleared and zeroized.
-    pub fn rotate_if_due(&mut self, now: UnixTimestamp, rng: &mut Rng) -> bool {
+    pub fn rotate_if_due(&mut self, now: UnixTimestamp, rng: &mut SecureRng) -> bool {
         let rot = i64::from(self.rotation_interval_secs);
         let elapsed = now.secs().saturating_sub(self.current.created_at.secs());
         let worn_out = self.current.next_counter >= AES_GCM_MAX_RECORDS;
@@ -337,7 +337,7 @@ impl<C: CryptoProvider> TicketKeyRingWith<C> {
         ticket_age_add: u32,
         sni: Option<&str>,
         peer_authenticated: bool,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         out: &mut [u8; STATELESS_TICKET_WIRE_LEN],
     ) -> Option<u32> {
         let _ = self.rotate_if_due(now, rng);

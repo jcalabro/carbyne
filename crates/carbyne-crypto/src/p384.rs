@@ -16,7 +16,7 @@ use core::fmt;
 use core::mem::MaybeUninit;
 
 use carbyne_bytes::ByteBuf;
-use carbyne_rand::Rng;
+use carbyne_rand::SecureRng;
 
 use crate::asn1::{
     DerError, DerReader, der_tlv_size, tag, write_der_positive_integer, write_der_tlv,
@@ -1531,7 +1531,7 @@ impl Drop for EcdsaP384SigningKey {
 impl EcdsaP384SigningKey {
     /// Generates a uniform random P-384 signing key (`1 <= d < n`) from `rng`.
     #[must_use]
-    pub fn generate(rng: &mut Rng) -> Self {
+    pub fn generate(rng: &mut SecureRng) -> Self {
         let mut raw = [0u8; 48];
         loop {
             rng.fill_bytes(&mut raw);
@@ -1578,14 +1578,14 @@ impl EcdsaP384SigningKey {
 
     /// Signs `message` (hashed with SHA-384) using hedged RFC 6979 (`HMAC-SHA384` + 32B `rng` entropy).
     #[must_use]
-    pub fn sign(&self, message: &[u8], rng: &mut Rng) -> EcdsaP384Signature {
+    pub fn sign(&self, message: &[u8], rng: &mut SecureRng) -> EcdsaP384Signature {
         let digest = sha384(message);
         self.sign_prehash(&digest, rng)
     }
 
     /// Signs a pre-computed 48-byte SHA-384 `digest` using hedged RFC 6979 (`HMAC-SHA384` + 32B `rng`).
     #[must_use]
-    pub fn sign_prehash(&self, digest: &[u8; 48], rng: &mut Rng) -> EcdsaP384Signature {
+    pub fn sign_prehash(&self, digest: &[u8; 48], rng: &mut SecureRng) -> EcdsaP384Signature {
         let mut hedge = [0u8; 32];
         rng.fill_bytes(&mut hedge);
         let sig = self.sign_rfc6979_inner(digest, Some(&hedge));
@@ -1948,7 +1948,7 @@ impl Drop for P384SecretKey {
 impl P384SecretKey {
     /// Generates a uniform random P-384 ECDHE secret key (`1 <= d < n`) from `rng`.
     #[must_use]
-    pub fn generate(rng: &mut Rng) -> Self {
+    pub fn generate(rng: &mut SecureRng) -> Self {
         let mut raw = [0u8; 48];
         loop {
             rng.fill_bytes(&mut raw);

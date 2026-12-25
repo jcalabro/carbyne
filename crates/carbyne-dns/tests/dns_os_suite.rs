@@ -43,7 +43,7 @@ mod os_reactor_tests {
     #[cfg(not(miri))]
     use carbyne_net::{DnsName, IpAddr, Ipv4Addr, ResolvConfig, SocketAddr, SocketAddrV4};
     #[cfg(not(miri))]
-    use carbyne_rand::{Rng, Seed};
+    use carbyne_rand::{SecureRng, Seed};
     #[cfg(not(miri))]
     use carbyne_runtime::{OsReactor, OsReactorConfig, RuntimeError, ShardConfig, TimerPrecision};
     #[cfg(not(miri))]
@@ -119,7 +119,7 @@ mod os_reactor_tests {
         let _ = resolv.nameservers.try_push(srv_addr);
         let mut rcfg = ResolverConfig::from_resolv(resolv);
         rcfg.per_attempt_timeout = Duration::from_secs_saturating(2);
-        let mut rng = Rng::from_seed(Seed::from_u64(0xE2E_D15));
+        let mut rng = SecureRng::from_seed(Seed::from_u64(0xE2E_D15));
         let resolver_val = arena.carve_dns_resolver(rcfg, b"", 8, &mut rng).unwrap();
         let resolver: &_ = arena.alloc_val(resolver_val).unwrap();
         let system = arena
@@ -241,7 +241,7 @@ mod os_reactor_tests {
         let ports: &RefCell<InlineVec<u16, 4>> =
             arena.alloc_val(RefCell::new(InlineVec::new())).unwrap();
         let finished: &_ = arena.alloc_val(Cell::new(0usize)).unwrap();
-        let mut rng = Rng::from_seed(Seed::from_u64(0xE2E_D16));
+        let mut rng = SecureRng::from_seed(Seed::from_u64(0xE2E_D16));
         let mut rcfg = ResolverConfig::nameservers(&[srv_addr]);
         rcfg.per_attempt_timeout = Duration::from_millis_saturating(500);
         let resolver = arena.carve_dns_resolver(rcfg, b"", 8, &mut rng).unwrap();
@@ -274,7 +274,7 @@ mod os_reactor_tests {
         .detach();
 
         for (host, last) in HOSTS.into_iter().zip(1u8..) {
-            let mut rng = rng.clone();
+            let mut rng = rng.fork();
             ctx.spawn(async move {
                 let io = DnsIo::new(ctx, &carbyne_dns::OsSocketFactory, pool);
                 let mut out: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
@@ -308,7 +308,7 @@ mod os_reactor_tests {
         rcfg.per_attempt_timeout = Duration::from_secs_saturating(30);
         let resolver = arena.carve_dns_resolver(rcfg, b"", 8, &mut rng).unwrap();
         let resolver: &_ = arena.alloc_val(resolver).unwrap();
-        let mut refused_rng = rng.clone();
+        let mut refused_rng = rng.fork();
         finished.set(0);
         ctx.spawn(async move {
             let io = DnsIo::new(ctx, &carbyne_dns::OsSocketFactory, pool);
@@ -335,7 +335,7 @@ mod os_reactor_tests {
             let rcfg = ResolverConfig::from_resolv(resolv);
             let resolver = arena.carve_dns_resolver(rcfg, b"", 8, &mut rng).unwrap();
             let resolver: &_ = arena.alloc_val(resolver).unwrap();
-            let mut rng = rng.clone();
+            let mut rng = rng.fork();
             for _ in 0..8 {
                 let _ = reactor.tick(false);
             }
@@ -436,7 +436,7 @@ mod os_reactor_tests {
 
         let mut rcfg = ResolverConfig::system();
         rcfg.per_attempt_timeout = Duration::from_secs_saturating(3);
-        let mut rng = Rng::from_seed(Seed::from_u64(0xD15_5758));
+        let mut rng = SecureRng::from_seed(Seed::from_u64(0xD15_5758));
         let resolver_val = arena.carve_dns_resolver(rcfg, b"", 16, &mut rng).unwrap();
         let resolver: &_ = arena.alloc_val(resolver_val).unwrap();
 
@@ -490,7 +490,7 @@ mod os_reactor_tests {
         // zero descriptor leaks and full IoPool conservation.
         let cancel_done: &_ = arena.alloc_val(Cell::new(false)).unwrap();
         let cancelled_count: &_ = arena.alloc_val(Cell::new(0u32)).unwrap();
-        let mut cancel_rng = Rng::from_seed(Seed::from_u64(0xCA1C_E100));
+        let mut cancel_rng = SecureRng::from_seed(Seed::from_u64(0xCA1C_E100));
         let _ = ctx.spawn(async move {
             let io = DnsIo::new(ctx, &carbyne_dns::OsSocketFactory, pool);
             for _ in 0..1_000u32 {
@@ -532,14 +532,14 @@ mod os_reactor_tests {
         check(pool.available() == pool.capacity(), 75);
 
         // Two overlapping lookups ask the system once for each record type.
-        let mut rng = Rng::from_seed(Seed::from_u64(0xD15_5759));
+        let mut rng = SecureRng::from_seed(Seed::from_u64(0xD15_5759));
         let resolver = arena
             .carve_dns_resolver(ResolverConfig::system(), b"", 16, &mut rng)
             .unwrap();
         let resolver: &_ = arena.alloc_val(resolver).unwrap();
         let answered: &_ = arena.alloc_val(Cell::new(0u32)).unwrap();
         for _ in 0..2 {
-            let mut rng = rng.clone();
+            let mut rng = rng.fork();
             ctx.spawn(async move {
                 let io = DnsIo::new(ctx, &carbyne_dns::OsSocketFactory, pool);
                 let mut out: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();

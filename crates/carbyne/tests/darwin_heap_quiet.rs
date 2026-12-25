@@ -21,7 +21,7 @@ mod darwin_audit {
         Aes256Gcm, Ed25519SigningKey, MlKem768, X25519SecretKey, blake3, sha256,
     };
     use carbyne::os::{self, fs, mem, time, topology, wait};
-    use carbyne::rand::{Rng, Seed};
+    use carbyne::rand::{SecureRng, Seed};
     use carbyne::runtime::thread::{DEFAULT_THREAD_STACK_BYTES, ThreadConfig, ThreadStack, spawn};
     use carbyne::sim::{SimConfig, SimEngine};
     use carbyne::time::Instant;
@@ -172,7 +172,7 @@ mod darwin_audit {
 
         // 4. Cryptography with hardware `PSTATE.DIT` active.
         reset_counts();
-        let mut rng = Rng::from_seed(Seed::from_u64(0xC0FF_EE01));
+        let mut rng = SecureRng::from_seed(Seed::from_u64(0xC0FF_EE01));
         let mut key = [0u8; 32];
         rng.fill_bytes(&mut key);
         let gcm = Aes256Gcm::new(&key);

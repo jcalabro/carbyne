@@ -6,7 +6,7 @@
 use core::fmt;
 
 use carbyne_bytes::ByteBuf;
-use carbyne_rand::RngCore;
+use carbyne_rand::SecureRng;
 use carbyne_sys::CpuFeatures;
 
 use crate::chacha20::{chacha20_block, chacha20_xor_in_place_with_features, hchacha20};
@@ -647,9 +647,9 @@ impl XChaCha20Poly1305 {
 
     /// Generates a fresh 192-bit random nonce from `rng`, encrypts `buffer` in-place, and returns
     /// `(nonce, tag)`.
-    pub fn encrypt_in_place_detached_random_nonce<R: RngCore + ?Sized>(
+    pub fn encrypt_in_place_detached_random_nonce(
         &self,
-        rng: &mut R,
+        rng: &mut SecureRng,
         aad: &[u8],
         buffer: &mut [u8],
     ) -> Result<([u8; 24], [u8; 16]), AeadError> {
@@ -661,9 +661,9 @@ impl XChaCha20Poly1305 {
 
     /// Generates a fresh 192-bit random nonce from `rng`, encrypts `buf` in-place, appends the
     /// 16-byte tag, and returns the generated 24-byte `nonce`.
-    pub fn encrypt_in_place_random_nonce<R: RngCore + ?Sized>(
+    pub fn encrypt_in_place_random_nonce(
         &self,
-        rng: &mut R,
+        rng: &mut SecureRng,
         aad: &[u8],
         buf: &mut ByteBuf<'_>,
     ) -> Result<[u8; 24], AeadError> {

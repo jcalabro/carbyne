@@ -22,7 +22,7 @@ mod os_reactor_tests {
     use carbyne_crypto::mldsa::MlDsa65SigningKey;
     use carbyne_io::{IoPool, IoPoolConfig, bind_tcp_listener, open_tcp_socket};
     use carbyne_net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-    use carbyne_rand::{Rng, Seed};
+    use carbyne_rand::{SecureRng, Seed};
     use carbyne_runtime::{OsReactor, OsReactorConfig, RuntimeError, ShardConfig, TimerPrecision};
     use carbyne_sys::{ProcessArgs, ShardId, invariant, invariant_eq, write_stdout_all};
     use carbyne_time::{OsClock, UnixTimestamp};
@@ -39,15 +39,15 @@ mod os_reactor_tests {
         UnixTimestamp::from_secs(NOW_UNIX)
     }
 
-    const fn rng_u64(s: u64) -> Rng {
-        Rng::from_seed(Seed::from_u64(s))
+    const fn rng_u64(s: u64) -> SecureRng {
+        SecureRng::from_seed(Seed::from_u64(s))
     }
 
     fn build_cert_into(
         params: &CertBuilderParams<'_>,
         subject_key: &TlsSigningKey,
         issuer_key: &TlsSigningKey,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         out: &mut [u8],
     ) -> usize {
         let mut backing = [MaybeUninit::<u8>::uninit(); 8192];

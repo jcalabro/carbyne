@@ -11,7 +11,7 @@ use carbyne_bytes::{ByteBuf, InlineStr};
 use carbyne_encoding::base64;
 use carbyne_io::{IoPool, StreamBuf, TcpConn};
 use carbyne_net::Authority;
-use carbyne_rand::Rng;
+use carbyne_rand::SecureRng;
 use carbyne_runtime::ShardCtx;
 use carbyne_time::Deadline;
 use carbyne_tls::TlsStream;
@@ -344,7 +344,7 @@ pub fn compute_ws_accept_key(client_key: &str) -> Option<InlineStr<28>> {
 
 /// Generates a random 16-byte Base64-encoded `Sec-WebSocket-Key` using explicit `rng`.
 #[must_use]
-pub fn generate_ws_key(rng: &mut Rng) -> InlineStr<24> {
+pub fn generate_ws_key(rng: &mut SecureRng) -> InlineStr<24> {
     let mut nonce = [0u8; 16];
     rng.fill_bytes(&mut nonce);
     let mut enc_raw = [MaybeUninit::<u8>::uninit(); 28];
@@ -900,7 +900,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
         path: &str,
         subprotocol: Option<&str>,
         limits: WsLimits,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         deadline: Option<Deadline>,
     ) -> Result<Self, WsError> {
         Self::connect_transport(
@@ -927,7 +927,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
         path: &str,
         subprotocol: Option<&str>,
         limits: WsLimits,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         deadline: Option<Deadline>,
     ) -> Result<Self, WsError> {
         Self::connect_transport(
@@ -953,7 +953,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
         path: &str,
         subprotocol: Option<&str>,
         limits: WsLimits,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         deadline: Option<Deadline>,
     ) -> Result<Self, WsError> {
         let key = generate_ws_key(rng);
@@ -1099,7 +1099,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
         self.transport.is_tls()
     }
 
-    fn next_mask(&self, rng: &mut Rng) -> Option<[u8; 4]> {
+    fn next_mask(&self, rng: &mut SecureRng) -> Option<[u8; 4]> {
         if self.role == WsRole::Client {
             let mut m = [0u8; 4];
             rng.fill_bytes(&mut m);
@@ -1118,7 +1118,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
         fin: bool,
         opcode: WsOpcode,
         payload: &[u8],
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         deadline: Option<Deadline>,
     ) -> Result<(), WsError> {
         if opcode.is_control() {
@@ -1212,7 +1212,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
         ctx: ShardCtx<'p>,
         io_pool: &'p IoPool<'p>,
         text: &str,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         deadline: Option<Deadline>,
     ) -> Result<(), WsError> {
         self.send_frame(
@@ -1233,7 +1233,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
         ctx: ShardCtx<'p>,
         io_pool: &'p IoPool<'p>,
         data: &[u8],
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         deadline: Option<Deadline>,
     ) -> Result<(), WsError> {
         self.send_frame(ctx, io_pool, true, WsOpcode::Binary, data, rng, deadline)
@@ -1246,7 +1246,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
         ctx: ShardCtx<'p>,
         io_pool: &'p IoPool<'p>,
         data: &[u8],
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         deadline: Option<Deadline>,
     ) -> Result<(), WsError> {
         self.send_frame(ctx, io_pool, true, WsOpcode::Ping, data, rng, deadline)
@@ -1259,7 +1259,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
         ctx: ShardCtx<'p>,
         io_pool: &'p IoPool<'p>,
         data: &[u8],
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         deadline: Option<Deadline>,
     ) -> Result<(), WsError> {
         self.send_frame(ctx, io_pool, true, WsOpcode::Pong, data, rng, deadline)
@@ -1273,7 +1273,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
         io_pool: &'p IoPool<'p>,
         code: WsCloseCode,
         reason: &str,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         deadline: Option<Deadline>,
     ) -> Result<(), WsError> {
         self.send_close_raw(ctx, io_pool, code as u16, reason, rng, deadline)
@@ -1286,7 +1286,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
         io_pool: &'p IoPool<'p>,
         code: u16,
         reason: &str,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         deadline: Option<Deadline>,
     ) -> Result<(), WsError> {
         if self.close_sent {
@@ -1336,7 +1336,7 @@ impl<'t, 'p> WsStream<'t, 'p> {
         ctx: ShardCtx<'p>,
         io_pool: &'p IoPool<'p>,
         out: &mut ByteBuf<'_>,
-        rng: &mut Rng,
+        rng: &mut SecureRng,
         deadline: Option<Deadline>,
     ) -> Result<(WsMessageKind, usize), WsError> {
         if self.close_received {
