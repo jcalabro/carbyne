@@ -9,7 +9,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(not(miri))]
-use carbyne_alloc::MemoryMap;
+use carbyne_alloc::{Arena, MemoryMap};
 use carbyne_bytes::ByteBuf;
 use carbyne_http::h2::{
     FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM, FLAG_PADDED, FRAME_CONTINUATION, FRAME_DATA,
@@ -1464,9 +1464,12 @@ fn encode_h2_mux_probe(tx: &mut carbyne_io::IoBuf<'_>) {
 }
 
 #[cfg(not(miri))]
-fn run_dst_seed(args: &ProcessArgs, seed_val: u64, chaotic_rst: bool) -> Result<(u32, u64), i32> {
-    let mut map = MemoryMap::new(34 * 1024 * 1024, args).map_err(|_| 500)?;
-    let mut arena = map.arena();
+fn run_dst_seed(
+    arena: &mut Arena<'_>,
+    seed_val: u64,
+    chaotic_rst: bool,
+) -> Result<(u32, u64), i32> {
+    let mut arena = arena.checkpoint();
     let mut srv_arena = arena
         .split(4 * 1024 * 1024, carbyne_alloc::Align::PAGE_4K)
         .map_err(|_| 500)?;
@@ -2111,12 +2114,12 @@ fn check_dst_metrics(page: &str, handled: u64, chaotic_rst: bool) -> Result<(), 
 }
 
 #[cfg(not(miri))]
-fn test_dst_swarm_and_determinism(args: &ProcessArgs) -> Result<(), i32> {
+fn test_dst_swarm_and_determinism(arena: &mut Arena<'_>) -> Result<(), i32> {
     // 1. Multi-seed swarm with aggressive TCP splitting/coalescing + short writes.
     let seeds = [0x4854_5450_0001u64, 0x4854_5450_0002, 0x4854_5450_0003];
     let mut first_res = (0u32, 0u64);
     for (idx, &seed) in seeds.iter().enumerate() {
-        let (mask, reqs) = run_dst_seed(args, seed, false)?;
+        let (mask, reqs) = run_dst_seed(arena, seed, false)?;
         if mask != 0x1FF {
             let mut m = carbyne_bytes::InlineStr::<64>::new();
             let _ = core::fmt::Write::write_fmt(
@@ -2134,11 +2137,11 @@ fn test_dst_swarm_and_determinism(args: &ProcessArgs) -> Result<(), i32> {
     }
 
     // 2. Bit-exact determinism check: re-running seed 0 must produce identical mask & request count.
-    let replay = run_dst_seed(args, seeds[0], false)?;
+    let replay = run_dst_seed(arena, seeds[0], false)?;
     check(replay == first_res, 551)?;
 
     // 3. Destructive nemesis chaos (25% random TCP RSTs mid-flight): must never panic or leak buffers!
-    let _ = run_dst_seed(args, 0xDEAD_BEEF_2026, true)?;
+    let _ = run_dst_seed(arena, 0xDEAD_BEEF_2026, true)?;
     Ok(())
 }
 
@@ -3832,7 +3835,7 @@ fn test_m6_audit_h2_regressions(limits: HttpLimits) -> Result<(), i32> {
 
 #[cfg(not(miri))]
 #[allow(clippy::too_many_lines)]
-fn test_m6_audit_async_ws_h2_and_server_dst(args: &ProcessArgs) -> Result<(), i32> {
+fn test_m6_audit_async_ws_h2_and_server_dst(arena: &mut Arena<'_>) -> Result<(), i32> {
     use carbyne_http::{
         ArenaHttpExt, ConnPoolConfig, Origin, PoolIo, WsCloseCode, WsError, WsLimits,
         WsMessageKind, WsStream,
@@ -3853,8 +3856,7 @@ fn test_m6_audit_async_ws_h2_and_server_dst(args: &ProcessArgs) -> Result<(), i3
         }
     }
 
-    let mut map = MemoryMap::new(24 * 1024 * 1024, args).map_err(|_| 950)?;
-    let mut arena = map.arena();
+    let mut arena = arena.checkpoint();
 
     // Small 4 KiB IoPool buffers to prove 32 KiB single WebSocket frames stream across chunks!
     let mut sim_cfg = SimConfig::new(Seed::from_u64(0x4854_5450_9999), 2, 1);
@@ -4741,14 +4743,13 @@ fn test_tls_sni_vhosts_and_421_misdirected_dst() -> Result<(), i32> {
 
 /// A metrics port and a route of an ordinary server both answer a scrape with the whole page.
 #[cfg(not(miri))]
-fn test_scrape_dst(args: &ProcessArgs) -> Result<(), i32> {
+fn test_scrape_dst(arena: &mut Arena<'_>) -> Result<(), i32> {
     const OPENMETRICS: &str = "application/openmetrics-text;version=1.0.0;q=0.5,text/plain;q=0.2";
     const TEXT: &str = "application/openmetrics-text;q=0.2,text/plain;q=0.5";
     const PAGE: usize = 64 * 1024;
     const SOCKETS: usize = 12;
 
-    let mut map = MemoryMap::new(16 * 1024 * 1024, args).map_err(|_| 1370)?;
-    let mut arena = map.arena();
+    let mut arena = arena.checkpoint();
     let mut own = arena
         .split(2 * 1024 * 1024, carbyne_alloc::Align::PAGE_4K)
         .map_err(|_| 1370)?;
@@ -4971,7 +4972,7 @@ fn test_scrape_dst(args: &ProcessArgs) -> Result<(), i32> {
 
 /// `ServerPools` capacities are used as given, and `arena_bytes` bounds what the server carves.
 #[cfg(not(miri))]
-fn test_server_pools_sizing(args: &ProcessArgs) -> Result<(), i32> {
+fn test_server_pools_sizing(arena: &mut Arena<'_>) -> Result<(), i32> {
     let plain = ServerPools::for_connections(9, false);
     check(plain.h2_sessions == 9 && plain.tls_sessions == 0, 1200)?;
     check(plain.buf_waiters == 9, 1200)?;
@@ -4984,8 +4985,7 @@ fn test_server_pools_sizing(args: &ProcessArgs) -> Result<(), i32> {
         1201,
     )?;
 
-    let mut map = MemoryMap::new(8 * 1024 * 1024, args).map_err(|_| 1202)?;
-    let mut arena = map.arena();
+    let mut arena = arena.checkpoint();
     let io_pool_val =
         carbyne_io::IoPool::new_in(&mut arena, carbyne_io::IoPoolConfig::page_4k(4, 4096))
             .map_err(|_| 1203)?;
@@ -5125,7 +5125,7 @@ async fn raw_exchange<'a>(
 /// bodies bigger than an I/O buffer are served through the large pool up to its size.
 #[cfg(not(miri))]
 fn run_buffer_economy(
-    args: &ProcessArgs,
+    arena: &mut Arena<'_>,
     hold_pct: u8,
     conns: usize,
     want_idle_bufs: usize,
@@ -5134,8 +5134,7 @@ fn run_buffer_economy(
     const CHUNKED: usize = 20_000;
     const H2_BODY: usize = 6_000;
 
-    let mut map = MemoryMap::new(32 * 1024 * 1024, args).map_err(|_| 1300)?;
-    let mut arena = map.arena();
+    let mut arena = arena.checkpoint();
     let mut sim_cfg = SimConfig::new(Seed::from_u64(0x4255_4653), 2, 1);
     sim_cfg.io_bufs_per_shard = 16;
     sim_cfg.io_buf_size = 4_096;
@@ -5330,12 +5329,11 @@ fn run_buffer_economy(
 /// in `admit_per_tick` admissions a tick. Returns how many admissions had to wait and the
 /// fewest I/O buffers in use while a request from the middle of the run was handled.
 #[cfg(not(miri))]
-fn run_admission(args: &ProcessArgs, admit_per_tick: u32) -> Result<(u64, usize), i32> {
+fn run_admission(arena: &mut Arena<'_>, admit_per_tick: u32) -> Result<(u64, usize), i32> {
     const CLIENTS: u32 = 6;
     const ROUNDS: u32 = 8;
 
-    let mut map = MemoryMap::new(32 * 1024 * 1024, args).map_err(|_| 1330)?;
-    let mut arena = map.arena();
+    let mut arena = arena.checkpoint();
     let mut sim_cfg = SimConfig::new(Seed::from_u64(0x4144_4d54), 3, 1);
     sim_cfg.io_bufs_per_shard = 64;
     sim_cfg.io_buf_size = 4_096;
@@ -5422,12 +5420,12 @@ fn run_admission(args: &ProcessArgs, admit_per_tick: u32) -> Result<(u64, usize)
 /// Every request is served though most ticks let no admission in. Connections wait their
 /// turn, and one that goes idle while others wait gives its buffer back.
 #[cfg(not(miri))]
-fn test_admission_dst(args: &ProcessArgs) -> Result<(), i32> {
+fn test_admission_dst(arena: &mut Arena<'_>) -> Result<(), i32> {
     // Nothing waits, so every connection keeps its read buffer between requests.
-    let (waited, bufs) = run_admission(args, 0)?;
+    let (waited, bufs) = run_admission(arena, 0)?;
     check(waited == 0 && bufs == 6, 1340)?;
 
-    let (waited, bufs) = run_admission(args, 1)?;
+    let (waited, bufs) = run_admission(arena, 1)?;
     check(waited >= 40, 1341)?;
     check(bufs < 6, 1342)
 }
@@ -5435,9 +5433,8 @@ fn test_admission_dst(args: &ProcessArgs) -> Result<(), i32> {
 /// Opens `conns` connections and keeps them open, to a server whose handler captures 256 bytes.
 /// Returns how many got an answer and how many the listener refused, and checks the metrics.
 #[cfg(not(miri))]
-fn run_capturing_handler(args: &ProcessArgs, conns: usize) -> Result<(usize, u64), i32> {
-    let mut map = MemoryMap::new(32 * 1024 * 1024, args).map_err(|_| 1350)?;
-    let mut arena = map.arena();
+fn run_capturing_handler(arena: &mut Arena<'_>, conns: usize) -> Result<(usize, u64), i32> {
+    let mut arena = arena.checkpoint();
     let mut own = arena
         .split(1024 * 1024, carbyne_alloc::Align::PAGE_4K)
         .map_err(|_| 1350)?;
@@ -5545,11 +5542,11 @@ fn run_capturing_handler(args: &ProcessArgs, conns: usize) -> Result<(usize, u64
 /// What a handler captures does not count against a connection's 1 KiB task slot. A simulated
 /// shard has sixteen of those and eight of 4 KiB.
 #[cfg(not(miri))]
-fn test_capturing_handler_dst(args: &ProcessArgs) -> Result<(), i32> {
-    check(run_capturing_handler(args, 14)? == (14, 0), 1360)?;
+fn test_capturing_handler_dst(arena: &mut Arena<'_>) -> Result<(), i32> {
+    check(run_capturing_handler(arena, 14)? == (14, 0), 1360)?;
 
     // Past every slot, each connection is either answered or counted as refused.
-    let (served, refused) = run_capturing_handler(args, 40)?;
+    let (served, refused) = run_capturing_handler(arena, 40)?;
     check(served >= 16 && refused >= 16, 1361)?;
     check(served as u64 + refused == 40, 1362)
 }
@@ -5557,7 +5554,7 @@ fn test_capturing_handler_dst(args: &ProcessArgs) -> Result<(), i32> {
 /// Requests that end without a response: an HTTP/2 stream the client resets, one it leaves
 /// open when it disconnects, and an HTTP/1.1 request whose connection the server drops.
 #[cfg(not(miri))]
-fn test_unfinished_requests_dst(args: &ProcessArgs) -> Result<(), i32> {
+fn test_unfinished_requests_dst(arena: &mut Arena<'_>) -> Result<(), i32> {
     fn put_headers(
         enc: &mut HpackEncoder,
         id: u32,
@@ -5582,8 +5579,7 @@ fn test_unfinished_requests_dst(args: &ProcessArgs) -> Result<(), i32> {
         let _ = out.put_slice(block.as_bytes());
     }
 
-    let mut map = MemoryMap::new(16 * 1024 * 1024, args).map_err(|_| 1390)?;
-    let mut arena = map.arena();
+    let mut arena = arena.checkpoint();
     let mut own = arena
         .split(2 * 1024 * 1024, carbyne_alloc::Align::PAGE_4K)
         .map_err(|_| 1390)?;
@@ -5735,13 +5731,12 @@ fn test_unfinished_requests_dst(args: &ProcessArgs) -> Result<(), i32> {
 /// Client requests that end in every way but a plain success, and requests on a connection that
 /// no pool opened.
 #[cfg(not(miri))]
-fn test_client_metrics_dst(args: &ProcessArgs) -> Result<(), i32> {
+fn test_client_metrics_dst(arena: &mut Arena<'_>) -> Result<(), i32> {
     use carbyne_http::{ConnPool, ConnPoolConfig, Origin, PoolIo};
     use carbyne_runtime::ArenaRuntimeExt;
     use carbyne_tls::{ClientConfig, TrustPolicy, TrustStore};
 
-    let mut map = MemoryMap::new(16 * 1024 * 1024, args).map_err(|_| 1400)?;
-    let mut arena = map.arena();
+    let mut arena = arena.checkpoint();
     let mut own = arena
         .split(4 * 1024 * 1024, carbyne_alloc::Align::PAGE_4K)
         .map_err(|_| 1400)?;
@@ -5978,11 +5973,10 @@ fn check_client_metrics(during: &str, after: &str) -> Result<(), i32> {
 
 /// A WebSocket that ends without a Close message says why, on both sides.
 #[cfg(not(miri))]
-fn test_websocket_ends_dst(args: &ProcessArgs) -> Result<(), i32> {
+fn test_websocket_ends_dst(arena: &mut Arena<'_>) -> Result<(), i32> {
     use carbyne_http::{HttpTransport, WsLimits, WsStream};
 
-    let mut map = MemoryMap::new(16 * 1024 * 1024, args).map_err(|_| 1430)?;
-    let mut arena = map.arena();
+    let mut arena = arena.checkpoint();
     let mut own = arena
         .split(2 * 1024 * 1024, carbyne_alloc::Align::PAGE_4K)
         .map_err(|_| 1430)?;
@@ -6072,16 +6066,21 @@ fn test_websocket_ends_dst(args: &ProcessArgs) -> Result<(), i32> {
 
 /// Idle connections give their buffers back under pressure and keep them otherwise.
 #[cfg(not(miri))]
-fn test_buffer_economy_dst(args: &ProcessArgs) -> Result<(), i32> {
+fn test_buffer_economy_dst(arena: &mut Arena<'_>) -> Result<(), i32> {
     // Always park: twelve idle connections on sixteen buffers hold none of them.
-    run_buffer_economy(args, 101, 12, 0)?;
+    run_buffer_economy(arena, 101, 12, 0)?;
     // Always hold: each idle connection keeps its read buffer and gives back its write buffer.
-    run_buffer_economy(args, 0, 4, 4)
+    run_buffer_economy(arena, 0, 4, 4)
 }
 
 fn run(args: &ProcessArgs) -> Result<(), i32> {
+    // One map for all simulations, because mapping memory takes longer than most of them.
     #[cfg(not(miri))]
-    test_server_pools_sizing(args)?;
+    let mut map = MemoryMap::new(34 * 1024 * 1024, args).map_err(|_| 500)?;
+    #[cfg(not(miri))]
+    let mut arena = map.arena();
+    #[cfg(not(miri))]
+    test_server_pools_sizing(&mut arena)?;
     test_h1_invariants()?;
     test_hpack_and_h2_invariants()?;
     test_semantics_invariants()?;
@@ -6108,33 +6107,33 @@ fn run(args: &ProcessArgs) -> Result<(), i32> {
     test_property_h1_hpack_and_router()?;
     test_fuzz_parsers()?;
     #[cfg(not(miri))]
-    test_dst_swarm_and_determinism(args)?;
+    test_dst_swarm_and_determinism(&mut arena)?;
     #[cfg(not(miri))]
     test_m6_ws_https_and_connpool_dst()?;
     #[cfg(not(miri))]
     test_m6_https_h1_stale_retry_and_plain_ws_dst()?;
     #[cfg(not(miri))]
-    test_m6_audit_async_ws_h2_and_server_dst(args)?;
+    test_m6_audit_async_ws_h2_and_server_dst(&mut arena)?;
     #[cfg(not(miri))]
-    test_buffer_economy_dst(args)?;
+    test_buffer_economy_dst(&mut arena)?;
     #[cfg(not(miri))]
-    test_admission_dst(args)?;
+    test_admission_dst(&mut arena)?;
     #[cfg(not(miri))]
-    test_capturing_handler_dst(args)?;
+    test_capturing_handler_dst(&mut arena)?;
     #[cfg(not(miri))]
-    test_scrape_dst(args)?;
+    test_scrape_dst(&mut arena)?;
     #[cfg(not(miri))]
-    test_unfinished_requests_dst(args)?;
+    test_unfinished_requests_dst(&mut arena)?;
     #[cfg(not(miri))]
-    test_client_metrics_dst(args)?;
+    test_client_metrics_dst(&mut arena)?;
     #[cfg(not(miri))]
-    test_websocket_ends_dst(args)?;
+    test_websocket_ends_dst(&mut arena)?;
     #[cfg(not(miri))]
-    http_trace::test_traced_requests_dst(args)?;
+    http_trace::test_traced_requests_dst(&mut arena)?;
     #[cfg(not(miri))]
-    http_otlp::test_otlp_exporter_dst(args)?;
+    http_otlp::test_otlp_exporter_dst(&mut arena)?;
     #[cfg(not(miri))]
-    http_otlp::test_otlp_outage_dst(args)?;
+    http_otlp::test_otlp_outage_dst(&mut arena)?;
     #[cfg(not(miri))]
     otel_env::test_otel_env(*args)?;
     #[cfg(not(miri))]

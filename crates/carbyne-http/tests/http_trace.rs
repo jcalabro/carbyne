@@ -2,7 +2,7 @@
 
 use core::cell::Cell;
 
-use carbyne_alloc::{Align, MemoryMap};
+use carbyne_alloc::{Align, Arena};
 use carbyne_bytes::ByteBuf;
 use carbyne_http::{
     ClientRequest, DEFAULT_MAX_HEADERS, H2Connection, H2Role, Headers, HttpLimits, HttpServer,
@@ -14,7 +14,6 @@ use carbyne_ops::{Registry, RegistryConfig};
 use carbyne_rand::Seed;
 use carbyne_runtime::ArenaRuntimeExt;
 use carbyne_sim::{SimConfig, SimEngine};
-use carbyne_sys::ProcessArgs;
 use carbyne_time::{Duration, ManualClock, UnixTimestamp};
 
 use crate::span_lines::{CALLER, all_slots_free, describe, same_lines, trace};
@@ -24,9 +23,8 @@ const QUIET: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00";
 
 /// Every request that reaches a traced server, over HTTP/1.1 and HTTP/2, with and without a
 /// caller that traces.
-pub(crate) fn test_traced_requests_dst(args: &ProcessArgs) -> Result<(), i32> {
-    let mut map = MemoryMap::new(16 * 1024 * 1024, args).map_err(|_| 1450)?;
-    let mut arena = map.arena();
+pub(crate) fn test_traced_requests_dst(arena: &mut Arena<'_>) -> Result<(), i32> {
+    let mut arena = arena.checkpoint();
     let mut own = arena
         .split(4 * 1024 * 1024, Align::PAGE_4K)
         .map_err(|_| 1450)?;

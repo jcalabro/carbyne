@@ -5,7 +5,7 @@ use core::fmt::Write;
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use carbyne_alloc::{Align, AllocError, Arena, MemoryMap};
+use carbyne_alloc::{Align, AllocError, Arena};
 use carbyne_bytes::{ByteBuf, InlineStr};
 use carbyne_collections::InlineVec;
 use carbyne_compress::deflate::gzip_decompress;
@@ -22,7 +22,6 @@ use carbyne_rand::{Rng, SecureRng, Seed};
 use carbyne_runtime::ShardCtx;
 use carbyne_runtime::trace::{Field, Level, OverflowPolicy, Tracer};
 use carbyne_sim::{SimConfig, SimEngine};
-use carbyne_sys::ProcessArgs;
 use carbyne_time::{Clock, Duration, Instant, UnixTimestamp};
 
 use crate::otlp_reader::{Msg, Value};
@@ -246,7 +245,7 @@ fn write_records<C: Clock>(log: &RefCell<Tracer<'_, C>>, lengths: Range<usize>) 
 
 /// Exporters of spans, metrics, and logs, for some simulated minutes.
 #[allow(clippy::cast_possible_truncation)]
-pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
+pub(crate) fn test_otlp_exporter_dst(arena: &mut Arena<'_>) -> Result<(), i32> {
     // How many spans finish before the collector gets a request, and what it answers.
     const SCRIPT: [(usize, Reply); 11] = [
         (4, OK),
@@ -280,8 +279,7 @@ pub(crate) fn test_otlp_exporter_dst(args: &ProcessArgs) -> Result<(), i32> {
     ];
     const JOBS: u64 = 1_500;
 
-    let mut map = MemoryMap::new(24 * 1024 * 1024, args).map_err(|_| 1470)?;
-    let mut arena = map.arena();
+    let mut arena = arena.checkpoint();
     let mut own = arena
         .split(8 * 1024 * 1024, Align::PAGE_4K)
         .map_err(|_| 1470)?;
@@ -515,7 +513,7 @@ struct Outage {
     gzip: Option<bool>,
 }
 
-pub(crate) fn test_otlp_outage_dst(args: &ProcessArgs) -> Result<(), i32> {
+pub(crate) fn test_otlp_outage_dst(arena: &mut Arena<'_>) -> Result<(), i32> {
     let busy = Reply::Head("503 No\r\nretry-after: 100\r\ncontent-length: 0\r\n\r\n");
     let outages = [
         // One batch is lost, and one more span for each time that it is given up.
@@ -570,15 +568,14 @@ pub(crate) fn test_otlp_outage_dst(args: &ProcessArgs) -> Result<(), i32> {
         },
     ];
     for (code, outage) in (1520..).step_by(10).zip(&outages) {
-        run_outage(args, outage).map_err(|step| code + step)?;
+        run_outage(arena, outage).map_err(|step| code + step)?;
     }
 
     Ok(())
 }
 
-fn run_outage(args: &ProcessArgs, outage: &Outage) -> Result<(), i32> {
-    let mut map = MemoryMap::new(16 * 1024 * 1024, args).map_err(|_| 0)?;
-    let mut arena = map.arena();
+fn run_outage(arena: &mut Arena<'_>, outage: &Outage) -> Result<(), i32> {
+    let mut arena = arena.checkpoint();
     let mut own = arena
         .split(6 * 1024 * 1024, Align::PAGE_4K)
         .map_err(|_| 0)?;
