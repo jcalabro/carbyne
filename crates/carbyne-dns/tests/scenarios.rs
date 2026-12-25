@@ -37,7 +37,10 @@ type Ips = InlineVec<IpAddr, MAX_CACHED_IPS>;
 
 const SERVERS: u16 = 2;
 const CLIENT: u16 = 2;
+/// Longest reply that scripted nameservers can send.
+const MAX_TCP_REPLY: usize = 8_192;
 const APP_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 77);
+const APP_IP6: Ipv6Addr = Ipv6Addr::new(0xFD00, 0, 0, 0, 0, 0, 0, 0x77);
 
 /// One query as a scripted nameserver sees it.
 struct Query<'q> {
@@ -110,6 +113,27 @@ impl Client<'_, '_> {
     fn stats(&self) -> DnsStatsSnapshot {
         self.resolver.stats()
     }
+}
+
+/// The application's address of the type `q` asks for.
+fn app_record(q: &Query<'_>, ttl: u32) -> DnsRecord<'static> {
+    let rdata = if q.question.qtype == DnsRecordType::Aaaa {
+        DnsRdata::Aaaa(APP_IP6)
+    } else {
+        DnsRdata::A(APP_IP)
+    };
+
+    record(q.question.name.as_str(), ttl, rdata)
+}
+
+fn reply_app(q: &Query<'_>, ttl: u32, out: &mut ByteBuf<'_>) {
+    reply(q, DnsRcode::NoError, &[app_record(q, ttl)], &[], out);
+}
+
+/// Whether `res` is the application's IPv4 address, then its IPv6 one.
+fn both_families(res: &Result<Ips, DnsError>) -> bool {
+    res.as_ref()
+        .is_ok_and(|ips| ips.as_slice() == [IpAddr::V4(APP_IP), IpAddr::V6(APP_IP6)])
 }
 
 const fn ensure(cond: bool, msg: &'static str) -> Outcome {
@@ -308,6 +332,9 @@ where
             let _ = ctx.close_raw(udp.into_raw(), None).await;
         });
 
+        let frame_mem = arena
+            .alloc_uninit::<u8>(2 + MAX_TCP_REPLY)
+            .map_err(|_| "arena")?;
         let _ = sim.spawn_on(server, ShardId::new(0), async move {
             while done.get().is_none() {
                 let dl = ctx.deadline_in(Duration::from_millis_saturating(10));
@@ -327,15 +354,21 @@ where
                 if let Ok(Some((frame, _))) = decode_dns_tcp_frame(stream.readable())
                     && let Some(q) = parse_query(frame, server, true)
                 {
-                    let mut raw = [MaybeUninit::<u8>::uninit(); 2_048];
-                    let mut body = ByteBuf::from_uninit_slice(&mut raw);
-                    respond(&q, &mut body);
-                    let mut tx = pool.acquire_one().unwrap();
-                    tx.clear();
-                    let _ = tx
-                        .write_with(|out| encode_dns_tcp_frame(body.as_bytes(), out))
-                        .unwrap();
-                    let _ = ctx.send_all(&conn, tx, dl).await;
+                    let mut frame = ByteBuf::from_uninit_slice(&mut *frame_mem);
+                    {
+                        let mut raw = [MaybeUninit::<u8>::uninit(); MAX_TCP_REPLY];
+                        let mut body = ByteBuf::from_uninit_slice(&mut raw);
+                        respond(&q, &mut body);
+                        let _ = encode_dns_tcp_frame(body.as_bytes(), &mut frame).unwrap();
+                    }
+
+                    for chunk in frame.as_bytes().chunks(pool.buf_size()) {
+                        let mut tx = pool.acquire_one().unwrap();
+                        tx.clear();
+                        tx.write_with(|out| out.put_slice(chunk).map(|_| ()))
+                            .unwrap();
+                        let _ = ctx.send_all(&conn, tx, dl).await;
+                    }
                 }
 
                 let _ = ctx.close_raw(conn.into_raw(), None).await;
@@ -933,7 +966,35 @@ fn total_timeout_bounds_lookups(prop: &mut PropRng) -> Outcome {
                 join2(lookup(starts[2]), lookup(starts[3])),
             )
             .await;
-            a.and(b).and(d).and(e)
+            a.and(b).and(d).and(e)?;
+            // In 300 ms, each lookup has time for two queries of up to 200 ms for each type.
+            ensure(c.stats().udp_queries <= 16, "queried after the deadline")
+        },
+    )
+}
+
+/// Every server is asked before any is asked again, after a random delay.
+fn rounds_are_spaced_out(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&[]),
+        |cfg| {
+            cfg.resolv.attempts = 3;
+            cfg.initial_backoff = Duration::from_millis_saturating(400);
+            cfg.max_backoff = Duration::from_millis_saturating(400);
+        },
+        |_, _| {},
+        async |c| {
+            let begin = c.io.ctx.now().as_nanos();
+            ensure(
+                c.a("app.test").await == Err(DnsError::Timeout),
+                "expected a timeout",
+            )?;
+            let took_ms = (c.io.ctx.now().as_nanos() - begin) / 1_000_000;
+            ensure(c.stats().udp_queries == 6, "wrong number of queries")?;
+            // Six queries take 200 ms each, with two delays of up to 400 ms between rounds.
+            ensure(took_ms > 1_200, "no delay between rounds")?;
+            ensure(took_ms <= 2_000, "delay is too long")
         },
     )
 }
@@ -979,7 +1040,7 @@ fn dropped_lookups_close_their_sockets(prop: &mut PropRng) -> Outcome {
         async move |c| {
             for us in waits {
                 let wait = c.io.ctx.sleep(Duration::from_micros_saturating(us));
-                let _ = race(c.a("silent.test"), wait).await;
+                let _ = race(c.both("silent.test"), wait).await;
             }
 
             ensure(only(&c.a("app.test").await, APP_IP), "sockets leaked")
@@ -1204,10 +1265,175 @@ fn stalled_leader_is_given_up_on(prop: &mut PropRng) -> Outcome {
     )
 }
 
+/// A and AAAA are asked for at once, unless `single_request` is set.
+fn both_families_are_asked_at_once(prop: &mut PropRng) -> Outcome {
+    let single_request = prop.next_u32().is_multiple_of(2);
+    run(
+        prop,
+        resolv(&[]),
+        move |cfg| {
+            cfg.resolv.attempts = 1;
+            cfg.resolv.single_request = single_request;
+        },
+        |_, _| {},
+        async move |c| {
+            let begin = c.io.ctx.now().as_nanos();
+            let res = c.both("app.test").await;
+            let took_ms = (c.io.ctx.now().as_nanos() - begin) / 1_000_000;
+            ensure(res == Err(DnsError::Timeout), "expected a timeout")?;
+            ensure(c.stats().udp_queries == 4, "wrong number of queries")?;
+            // Each type waits 200 ms for each of two servers.
+            let expected = if single_request { 800 } else { 400 };
+            ensure(took_ms == expected, "wrong overlap")
+        },
+    )
+}
+
+/// IPv4 addresses come first, whichever reply arrives first.
+fn ipv4_comes_first(prop: &mut PropRng) -> Outcome {
+    let late = if prop.next_u32().is_multiple_of(2) {
+        DnsRecordType::A
+    } else {
+        DnsRecordType::Aaaa
+    };
+    run(
+        prop,
+        resolv(&[]),
+        |_| {},
+        move |q, out| {
+            if q.question.qtype != late || q.server != 0 {
+                reply_app(q, 60, out);
+            }
+        },
+        async |c| {
+            let res = join2(c.both("app.test"), c.both("app.test")).await;
+            ensure(both_families(&res.0), "wrong addresses")?;
+            ensure(res.0 == res.1, "merged lookup got another answer")?;
+            ensure(c.stats().udp_queries == 3, "wrong number of queries")?;
+            ensure(both_families(&c.both("app.test").await), "wrong cache")
+        },
+    )
+}
+
+/// Both types are found even if there is only room to ask for one at a time.
+fn both_families_fit_one_slot(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&["corp.test"]),
+        |cfg| cfg.max_concurrent_queries = 1,
+        |q, out| {
+            if q.is("app.corp.test") {
+                reply(q, DnsRcode::NxDomain, &[], &[], out);
+            } else {
+                reply_app(q, 60, out);
+            }
+        },
+        async |c| {
+            ensure(both_families(&c.both("app").await), "an address is missing")?;
+            ensure(c.stats().retries == 0, "a query was sent twice")
+        },
+    )
+}
+
+/// Both replies are too large for one I/O buffer, and arrive at about the same time.
+fn both_families_in_large_replies(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&[]),
+        // Asks a different server for each type.
+        |cfg| cfg.resolv.rotate = true,
+        |q, out| {
+            if !q.tcp {
+                let mut truncated = header(q, DnsRcode::NoError);
+                truncated.truncated = true;
+                let _ = encode_dns_message(truncated, &[q.question], &[], &[], &[], out).unwrap();
+                return;
+            }
+
+            let answer = app_record(q, 60);
+            let padding = DnsRecord {
+                rtype: DnsRecordType::Txt,
+                rdata: DnsRdata::Txt(&[0; 7_000]),
+                ..answer
+            };
+            reply(q, DnsRcode::NoError, &[padding, answer], &[], out);
+        },
+        async |c| {
+            ensure(
+                both_families(&c.both("app.test").await),
+                "an address is missing",
+            )
+        },
+    )
+}
+
+/// An NXDOMAIN for A ends the lookup, even if nobody answers for AAAA.
+fn nxdomain_does_not_wait_for_aaaa(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&[]),
+        |_| {},
+        |q, out| {
+            if q.question.qtype == DnsRecordType::A {
+                reply(q, DnsRcode::NxDomain, &[], &[], out);
+            }
+        },
+        async |c| {
+            let begin = c.io.ctx.now().as_nanos();
+            let res = c.both("gone.test").await;
+            let took_ms = (c.io.ctx.now().as_nanos() - begin) / 1_000_000;
+            ensure(res == Err(DnsError::NxDomain), "expected NXDOMAIN")?;
+            ensure(took_ms < 200, "waited for the AAAA reply")
+        },
+    )
+}
+
+/// Both types resolve in the same search domain: the first where the name exists.
+fn both_families_share_a_search_domain(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&["one.test", "two.test"]),
+        |cfg| cfg.resolv.attempts = 1,
+        |q, out| {
+            let host = q.question.name.as_str();
+            let is_a = q.question.qtype == DnsRecordType::A;
+            match (host, is_a) {
+                ("gone.one.test", _)
+                // RFC 4074 §4.2: a broken server denies names that have no AAAA record.
+                | ("v4only.one.test" | "slow.one.test" | "empty.one.test", false) => {
+                    reply(q, DnsRcode::NxDomain, &[], &[soa("one.test", 60)], out);
+                }
+                ("slow.one.test", true) => {}
+                ("empty.one.test" | "failing.one.test", true) => {
+                    reply(q, DnsRcode::NoError, &[], &[soa("one.test", 60)], out);
+                }
+                ("failing.one.test", false) => reply(q, DnsRcode::ServFail, &[], &[], out),
+                _ => reply_app(q, 60, out),
+            }
+        },
+        async |c| {
+            ensure(both_families(&c.both("gone").await), "search stopped early")?;
+            ensure(
+                only(&c.both("v4only").await, APP_IP),
+                "search domains mixed",
+            )?;
+            for (host, err) in [
+                ("slow", DnsError::Timeout),
+                ("empty", DnsError::NoRecords),
+                ("failing", DnsError::ServerFailure(DnsRcode::ServFail)),
+            ] {
+                ensure(c.both(host).await == Err(err), "wrong error")?;
+            }
+
+            Ok(())
+        },
+    )
+}
+
 type Scenario = fn(&mut PropRng) -> Outcome;
 
 pub(crate) fn run_all(runner: &mut PropRunner) -> bool {
-    let scenarios: [(&str, Scenario); 27] = [
+    let scenarios: [(&str, Scenario); 34] = [
         ("concurrent_lookups", concurrent_lookups),
         ("cname_nodata_is_cached", cname_nodata_is_cached),
         (
@@ -1227,6 +1453,7 @@ pub(crate) fn run_all(runner: &mut PropRunner) -> bool {
         ("lame_referral_fails_over", lame_referral_fails_over),
         ("other_types_are_rejected", other_types_are_rejected),
         ("total_timeout_bounds_lookups", total_timeout_bounds_lookups),
+        ("rounds_are_spaced_out", rounds_are_spaced_out),
         ("empty_answer_is_believed", empty_answer_is_believed),
         ("search_list_order", search_list_order),
         ("alias_chains_end", alias_chains_end),
@@ -1264,6 +1491,24 @@ pub(crate) fn run_all(runner: &mut PropRunner) -> bool {
         (
             "stalled_leader_is_given_up_on",
             stalled_leader_is_given_up_on,
+        ),
+        (
+            "both_families_are_asked_at_once",
+            both_families_are_asked_at_once,
+        ),
+        ("ipv4_comes_first", ipv4_comes_first),
+        ("both_families_fit_one_slot", both_families_fit_one_slot),
+        (
+            "both_families_in_large_replies",
+            both_families_in_large_replies,
+        ),
+        (
+            "nxdomain_does_not_wait_for_aaaa",
+            nxdomain_does_not_wait_for_aaaa,
+        ),
+        (
+            "both_families_share_a_search_domain",
+            both_families_share_a_search_domain,
         ),
     ];
 

@@ -202,6 +202,7 @@ pub fn lookup_hosts_with<const N: usize>(
 
 /// Parsed `/etc/resolv.conf` stub resolver configuration (zero heap allocation).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ResolvConfig {
     pub nameservers: InlineVec<SocketAddr, MAX_RESOLV_NAMESERVERS>,
     pub search: InlineVec<InlineStr<MAX_DNS_TEXT_NAME_LEN>, MAX_RESOLV_SEARCH_DOMAINS>,
@@ -211,6 +212,9 @@ pub struct ResolvConfig {
     pub rotate: bool,
     pub use_vc: bool,
     pub edns0: bool,
+    /// Ask for A and AAAA records one after the other instead of at once, for servers and firewalls
+    /// that mishandle two queries at a time.
+    pub single_request: bool,
 }
 
 impl Default for ResolvConfig {
@@ -232,6 +236,7 @@ impl ResolvConfig {
             rotate: false,
             use_vc: false,
             edns0: false,
+            single_request: false,
         }
     }
 
@@ -311,6 +316,8 @@ impl ResolvConfig {
                             cfg.use_vc = true;
                         } else if opt == "edns0" {
                             cfg.edns0 = true;
+                        } else if opt == "single-request" {
+                            cfg.single_request = true;
                         } else if let Some(val) = opt.strip_prefix("ndots:") {
                             if let Some(n) = parse_u8_ascii(val) {
                                 cfg.ndots = n.min(15);

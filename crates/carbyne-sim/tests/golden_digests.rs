@@ -265,7 +265,7 @@ fn main(args: ProcessArgs) -> i32 {
     }
 
     if miri_part == 0 || miri_part == 4 {
-        check_net("net -n 1", 1, 0xbcb5_a737_5f4c_e105);
+        check_net("net -n 1", 1, 0xff29_020f_59ce_ed3e);
     }
 
     if miri_part == 0 || miri_part == 5 {
@@ -277,7 +277,7 @@ fn main(args: ProcessArgs) -> i32 {
     if miri_part == 0 && !quick_vm {
         check_cluster("cluster -n 200", 200, 3, 2, 50, 0x6a7d_94f6_2da5_3cdc);
         check_flagship("flagship -n 50", 50, 3, 2, 50, 0x07ad_aa85_e2fb_844c);
-        check_net("net -n 50", 50, 0x4c05_d9aa_3146_1ecd);
+        check_net("net -n 50", 50, 0x0ec4_505b_67d5_c0ce);
         check_storage("storage -n 50", 50, 0x9997_8a07_a686_f529);
         check_cluster(
             "cluster -n 20 --nodes 5 --shards 4 --chaos-ms 200",

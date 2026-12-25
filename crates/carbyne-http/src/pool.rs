@@ -11,7 +11,7 @@ use carbyne_bytes::{ByteBuf, InlineStr};
 use carbyne_collections::InlineVec;
 use carbyne_dns::{DnsIo, DnsResolver, DnsSocketFactory, MAX_CACHED_IPS};
 use carbyne_io::{IoPool, ShutdownHow, TcpConn};
-use carbyne_net::{DnsRecordType, IpAddr, SocketAddr};
+use carbyne_net::{IpAddr, SocketAddr};
 use carbyne_ops::Counter;
 use carbyne_rand::Rng;
 use carbyne_runtime::ShardCtx;
@@ -692,7 +692,10 @@ impl<'a> ConnPool<'a> {
                 return Err(ClientError::Io(OsError::invalid_input()));
             };
 
-            resolve_all_ips(resolver, dns_io, rng, unbracketed, &mut ips).await?;
+            let _ = resolver
+                .resolve_ips(dns_io, rng, unbracketed, &mut ips)
+                .await
+                .map_err(ClientError::Dns)?;
         }
 
         let mut last_err = ClientError::Io(OsError::from_carbyne(ErrorKind::HostUnreachable));
@@ -967,41 +970,6 @@ pub(crate) fn format_origin_host(origin: Origin<'_>) -> Result<InlineStr<264>, C
     }
 
     Ok(out)
-}
-
-async fn resolve_all_ips<F: DnsSocketFactory + ?Sized>(
-    resolver: &DnsResolver<'_>,
-    dns_io: &DnsIo<'_, '_, F>,
-    rng: &mut Rng,
-    host: &str,
-    out: &mut InlineVec<IpAddr, MAX_CACHED_IPS>,
-) -> Result<(), ClientError> {
-    out.clear();
-    let mut tmp: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
-    let mut last_err = ClientError::Io(OsError::from_carbyne(ErrorKind::HostUnreachable));
-
-    for qtype in [DnsRecordType::A, DnsRecordType::Aaaa] {
-        tmp.clear();
-        match resolver
-            .resolve_typed(dns_io, rng, host, qtype, &mut tmp)
-            .await
-        {
-            Ok(_) => {
-                for &ip in tmp.as_slice() {
-                    let _ = out.try_push(ip);
-                }
-            }
-            Err(e) => {
-                last_err = ClientError::Dns(e);
-            }
-        }
-    }
-
-    if out.is_empty() {
-        Err(last_err)
-    } else {
-        Ok(())
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

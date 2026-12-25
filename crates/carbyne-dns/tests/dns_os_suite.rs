@@ -38,6 +38,8 @@ mod os_reactor_tests {
     use carbyne_io::{
         IoPool, IoPoolConfig, RawIoHandle, ShardId, bind_tcp_listener, bind_udp_socket,
     };
+    #[cfg(all(not(miri), target_vendor = "apple"))]
+    use carbyne_net::Ipv6Addr;
     #[cfg(not(miri))]
     use carbyne_net::{DnsName, IpAddr, Ipv4Addr, ResolvConfig, SocketAddr, SocketAddrV4};
     #[cfg(not(miri))]
@@ -120,6 +122,10 @@ mod os_reactor_tests {
         let mut rng = Rng::from_seed(Seed::from_u64(0xE2E_D15));
         let resolver_val = arena.carve_dns_resolver(rcfg, b"", 8, &mut rng).unwrap();
         let resolver: &_ = arena.alloc_val(resolver_val).unwrap();
+        let system = arena
+            .carve_dns_resolver(ResolverConfig::system(), b"", 8, &mut rng)
+            .unwrap();
+        let system: &_ = arena.alloc_val(system).unwrap();
 
         let ctx = reactor.ctx();
         let _ = ctx.spawn(async move {
@@ -150,6 +156,14 @@ mod os_reactor_tests {
                 && resolver.stats().tcp_fallbacks == 1
             {
                 ok_flag.set(true);
+            }
+
+            // On Linux, system mode looks up names that are not in `/etc/hosts` by itself.
+            if cfg!(target_os = "linux") {
+                let res = system
+                    .resolve_ips(&io, &mut rng, "gone.invalid", &mut out)
+                    .await;
+                check(res == Err(DnsError::NxDomain), 66);
             }
 
             done.set(true);
@@ -517,7 +531,7 @@ mod os_reactor_tests {
         }
         check(pool.available() == pool.capacity(), 75);
 
-        // Two overlapping lookups ask the system once.
+        // Two overlapping lookups ask the system once for each record type.
         let mut rng = Rng::from_seed(Seed::from_u64(0xD15_5759));
         let resolver = arena
             .carve_dns_resolver(ResolverConfig::system(), b"", 16, &mut rng)
@@ -530,12 +544,13 @@ mod os_reactor_tests {
                 let io = DnsIo::new(ctx, &carbyne_dns::OsSocketFactory, pool);
                 let mut out: InlineVec<IpAddr, MAX_CACHED_IPS> = InlineVec::new();
                 let _ = resolver
-                    .resolve_a(&io, &mut rng, "localhost", &mut out)
+                    .resolve_ips(&io, &mut rng, "localhost", &mut out)
                     .await;
-                check(
-                    out.as_slice().contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)),
-                    76,
-                );
+                let loopback = [
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    IpAddr::V6(Ipv6Addr::LOCALHOST),
+                ];
+                check(out.as_slice() == loopback, 76);
                 answered.set(answered.get() + 1);
             })
             .map_err(|_| ())
@@ -548,7 +563,7 @@ mod os_reactor_tests {
         }
 
         let stats = resolver.stats();
-        check(stats.cache_misses == 1 && stats.merged_lookups == 1, 77);
+        check(stats.cache_misses == 2 && stats.merged_lookups == 2, 77);
     }
 
     fn main(args: ProcessArgs) -> i32 {

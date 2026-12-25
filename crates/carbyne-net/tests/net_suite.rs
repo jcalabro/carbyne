@@ -757,7 +757,7 @@ nameserver [2001:4860:4860::8888]:5353
 nameserver 2001:4860:4860::8844%7
 nameserver 10.0.0.54%eth0
 nameserver not-an-ip
-options ndots:3 timeout:2 attempts:4 rotate edns0 tcp
+options ndots:3 timeout:2 attempts:4 rotate edns0 tcp single-request
 ";
     let cfg = ResolvConfig::parse(resolv);
     check(cfg.nameservers.len() == 3, 76);
@@ -789,7 +789,10 @@ options ndots:3 timeout:2 attempts:4 rotate edns0 tcp
         83,
     );
 
-    check(cfg.rotate && cfg.edns0 && cfg.use_vc, 84);
+    check(
+        cfg.rotate && cfg.edns0 && cfg.use_vc && cfg.single_request,
+        84,
+    );
 
     let zoned = b"nameserver fe80::1%eth0\nnameserver fe80::1%9\nnameserver fe80::1%nope\n";
     let zone_index = |name: &str| (name == "eth0").then_some(3);
