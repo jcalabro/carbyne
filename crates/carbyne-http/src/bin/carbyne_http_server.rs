@@ -967,12 +967,7 @@ mod os_server {
 
         let traces = otel.is_some_and(|otel| otel.traces.is_some());
         let sampler = otel.and_then(|otel| otel.sampler);
-        let Ok(seed) = Seed::from_os() else {
-            let _ = carbyne_sys::write_stderr_all(b"the OS gave no random numbers\n");
-            return 1;
-        };
-        let mut trace_cfg =
-            TraceConfig::new(seed, sampler.unwrap_or(Sampler::parent_or_ratio(1.0)));
+        let mut trace_cfg = TraceConfig::new(sampler.unwrap_or(Sampler::parent_or_ratio(1.0)));
         if let Some(count) = otel.and_then(|otel| otel.max_spans) {
             trace_cfg.max_spans = count;
         }
@@ -1097,7 +1092,7 @@ mod os_server {
                     .ok_or_else(OsError::invalid_input)?;
                 if traces {
                     tel = tel
-                        .trace_in(shard.arena_mut(), &trace_cfg)
+                        .trace_in(shard.arena_mut(), &trace_cfg, &mut SecureRng::from_os()?)
                         .map_err(|_| OsError::out_of_memory())?;
                 }
 

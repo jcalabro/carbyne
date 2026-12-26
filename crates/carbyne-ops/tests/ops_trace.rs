@@ -13,7 +13,7 @@ use carbyne_ops::{
     TraceConfig, TraceContext, otlp,
 };
 use carbyne_prop::{PropRng, PropRunner};
-use carbyne_rand::Seed;
+use carbyne_rand::{SecureRng, Seed};
 use carbyne_sys::{ProcessArgs, ShardId};
 use carbyne_time::{Clock, Duration, Instant, ManualClock, UnixTimestamp};
 
@@ -198,7 +198,7 @@ fn shard<'a>(
     let tel = Registry::new_in(arena, cfg)
         .and_then(Registry::finish)
         .map_err(|_| 900)?;
-    let mut cfg = TraceConfig::new(Seed::from_u64(seed), sampler);
+    let mut cfg = TraceConfig::new(sampler);
     cfg.max_spans = max_spans;
     cfg.span_bytes = span_bytes;
     let shard = tel.claim(ShardId::ZERO).ok_or(901)?;
@@ -209,7 +209,8 @@ fn shard<'a>(
         return Err(902);
     }
 
-    let shard = shard.trace_in(arena, &cfg).map_err(|_| 903)?;
+    let mut rng = SecureRng::from_seed(Seed::from_u64(seed));
+    let shard = shard.trace_in(arena, &cfg, &mut rng).map_err(|_| 903)?;
     if shard.traces() { Ok(shard) } else { Err(904) }
 }
 

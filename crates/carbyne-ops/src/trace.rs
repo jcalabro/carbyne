@@ -11,7 +11,7 @@ use core::task::{Context, Poll, Waker};
 
 use carbyne_alloc::{AllocError, Arena};
 use carbyne_collections::CapError;
-use carbyne_rand::{Rng, Seed};
+use carbyne_rand::SecureRng;
 use carbyne_sys::invariant;
 use carbyne_sys::invariant::invariant_failed;
 use carbyne_time::Instant;
@@ -271,10 +271,6 @@ impl Sampler {
 /// How one shard traces, for [`crate::ShardTelemetry::trace_in`].
 #[derive(Debug, Clone, Copy)]
 pub struct TraceConfig {
-    /// Where trace and span IDs come from. Every process needs a different one, such as
-    /// [`Seed::from_os`], or its IDs repeat those of others. Shards may share it.
-    pub seed: Seed,
-
     pub sampler: Sampler,
 
     /// Spans kept at once, whether they are running or wait to be exported.
@@ -287,9 +283,8 @@ pub struct TraceConfig {
 impl TraceConfig {
     /// 2,048 spans of 1 KiB. A usual HTTP span takes 350 bytes.
     #[must_use]
-    pub const fn new(seed: Seed, sampler: Sampler) -> Self {
+    pub const fn new(sampler: Sampler) -> Self {
         Self {
-            seed,
             sampler,
             max_spans: 2_048,
             span_bytes: 1_024,
@@ -416,7 +411,7 @@ struct Slot<'a> {
 /// Memory for the spans of one shard.
 pub(crate) struct SpanStore<'a> {
     pub(crate) sampler: Sampler,
-    rng: RefCell<Rng>,
+    rng: RefCell<SecureRng>,
     lists: &'a SlotLists<'a>,
     slots: &'a [Slot<'a>],
     /// Counts the spans dropped because every slot was taken.
@@ -458,7 +453,7 @@ impl<'a> SpanStore<'a> {
     pub(crate) fn new_in(
         arena: &mut Arena<'a>,
         cfg: &TraceConfig,
-        shard: usize,
+        rng: &mut SecureRng,
         queue_full: Counter<'a>,
     ) -> Result<&'a Self, AllocError> {
         let count = cfg.max_spans.min(NIL - 1);
@@ -500,16 +495,19 @@ impl<'a> SpanStore<'a> {
         })?;
         Ok(arena.alloc_val(Self {
             sampler: cfg.sampler,
-            rng: RefCell::new(Rng::from_seed(cfg.seed.derive(b"trace", shard as u64))),
+            rng: RefCell::new(rng.fork()),
             lists,
             slots,
             queue_full,
         })?)
     }
 
+    /// Random IDs, none of them zero. Up to four cost no more than one.
     #[inline]
-    fn id(&self) -> u64 {
-        self.rng.borrow_mut().next_u64().max(1)
+    fn ids<const N: usize>(&self) -> [u64; N] {
+        let mut ids = [[0; 8]; N];
+        self.rng.borrow_mut().fill_bytes(ids.as_flattened_mut());
+        ids.map(|id| u64::from_le_bytes(id).max(1))
     }
 
     /// The place under which a new span continues a trace, and whether that is recorded. `None`
@@ -536,9 +534,10 @@ impl<'a> SpanStore<'a> {
             return parent;
         }
 
+        let [high, low, span_id] = self.ids();
         TraceContext {
-            trace_id: [self.id(), self.id()],
-            span_id: self.id(),
+            trace_id: [high, low],
+            span_id,
             state: "",
             sampled: false,
             remote: false,
@@ -556,8 +555,9 @@ impl<'a> SpanStore<'a> {
                 return (parent, None);
             }
 
+            let [span_id] = self.ids();
             let context = TraceContext {
-                span_id: self.id(),
+                span_id,
                 remote: false,
                 ..parent
             };
@@ -567,11 +567,11 @@ impl<'a> SpanStore<'a> {
                 .map_or((parent, None), |record| (context, Some(record)));
         }
 
-        let low = self.id();
+        let [high, low, span_id] = self.ids();
         if self.sampler.takes(low) {
             let context = TraceContext {
-                trace_id: [self.id(), low],
-                span_id: self.id(),
+                trace_id: [high, low],
+                span_id,
                 state: "",
                 sampled: true,
                 remote: false,

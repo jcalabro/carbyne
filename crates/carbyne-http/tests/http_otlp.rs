@@ -302,9 +302,10 @@ pub(crate) fn test_otlp_exporter_dst(arena: &mut Arena<'_>) -> Result<(), i32> {
         .map_err(|_| 1472)?;
     let telemetry = reg.finish().map_err(|_| 1472)?;
     let tel = telemetry.claim(ShardId::ZERO).ok_or(1472)?;
-    let mut cfg = TraceConfig::new(Seed::from_u64(1), Sampler::ratio(1.0));
+    let mut rng = SecureRng::from_seed(Seed::from_u64(3));
+    let mut cfg = TraceConfig::new(Sampler::ratio(1.0));
     cfg.max_spans = 16;
-    let tel = tel.trace_in(&mut own, &cfg).map_err(|_| 1472)?;
+    let tel = tel.trace_in(&mut own, &cfg, &mut rng).map_err(|_| 1472)?;
     for job in 1..=JOBS {
         tel.counter(jobs, [job]).add(job);
     }
@@ -378,7 +379,6 @@ pub(crate) fn test_otlp_exporter_dst(arena: &mut Arena<'_>) -> Result<(), i32> {
     let policy = OverflowPolicy::DropOldest;
     let log = Tracer::new_in(&mut own, 4_096, clock, Level::Info, policy).map_err(|_| 1474)?;
     let log: &_ = own.alloc_val(RefCell::new(log)).map_err(|_| 1474)?;
-    let mut rng = SecureRng::from_seed(Seed::from_u64(3));
     for i in 0..4 {
         let cfg = config(i).ok_or(1475)?;
         let exporter = match i {
@@ -591,8 +591,9 @@ fn run_outage(arena: &mut Arena<'_>, outage: &Outage) -> Result<(), i32> {
     let reg = Registry::new_in(&mut own, RegistryConfig::new("outage", 1)).map_err(|_| 2)?;
     let telemetry = reg.finish().map_err(|_| 2)?;
     let tel = telemetry.claim(ShardId::ZERO).ok_or(2)?;
-    let cfg = TraceConfig::new(Seed::from_u64(1), Sampler::ratio(1.0));
-    let tel = tel.trace_in(&mut own, &cfg).map_err(|_| 2)?;
+    let mut rng = SecureRng::from_seed(Seed::from_u64(3));
+    let cfg = TraceConfig::new(Sampler::ratio(1.0));
+    let tel = tel.trace_in(&mut own, &cfg, &mut rng).map_err(|_| 2)?;
 
     let log: &Log = own.alloc_val(Log::default()).map_err(|_| 3)?;
     let mut buffers = buffers_in(&mut own).map_err(|_| 3)?;
@@ -616,7 +617,6 @@ fn run_outage(arena: &mut Arena<'_>, outage: &Outage) -> Result<(), i32> {
         cfg.request_bytes = 0;
     }
 
-    let mut rng = SecureRng::from_seed(Seed::from_u64(3));
     let exporter = OtlpExporter::spans_in(&mut own, tel, cfg, &mut rng).map_err(|_| 4)?;
     let exporter = own.alloc_val(exporter).map_err(|_| 4)?;
     let clock: &_ = own.alloc_val(ShardClock(ctx1)).map_err(|_| 4)?;

@@ -5,7 +5,7 @@ use core::fmt::Write;
 use carbyne_alloc::Arena;
 use carbyne_bytes::{ByteBuf, FixedStr};
 use carbyne_ops::{Sampler, ShardTelemetry, SpanKind, TraceConfig, TraceContext};
-use carbyne_rand::Seed;
+use carbyne_rand::{SecureRng, Seed};
 use carbyne_time::{Instant, UnixTimestamp};
 
 use crate::otlp_reader::{Msg, Value};
@@ -23,9 +23,10 @@ pub(crate) fn trace<'a>(
     arena: &mut Arena<'a>,
     seed: u64,
 ) -> Option<ShardTelemetry<'a>> {
-    let mut cfg = TraceConfig::new(Seed::from_u64(seed), Sampler::parent_or_ratio(1.0));
+    let mut cfg = TraceConfig::new(Sampler::parent_or_ratio(1.0));
     cfg.max_spans = 32;
-    tel.trace_in(arena, &cfg).ok()
+    let mut rng = SecureRng::from_seed(Seed::from_u64(seed));
+    tel.trace_in(arena, &cfg, &mut rng).ok()
 }
 
 /// Whether every span has ended or was dropped, and none waits to be taken.

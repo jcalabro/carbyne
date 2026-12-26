@@ -13,6 +13,7 @@ use core::task::{Context, Poll};
 
 use carbyne_alloc::{Align, AllocError, Arena};
 use carbyne_bytes::FixedStr;
+use carbyne_rand::SecureRng;
 use carbyne_sys::ShardId;
 use carbyne_sys::invariant::invariant_failed;
 use carbyne_sys::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -900,16 +901,17 @@ impl<'a> ShardTelemetry<'a> {
     }
 
     /// Records traces as well, in memory from the shard's own `arena`. Whatever is told to
-    /// observe with the result makes spans; [`Self::take_spans`] gets them out.
-    pub fn trace_in(self, arena: &mut Arena<'a>, cfg: &TraceConfig) -> Result<Self, AllocError> {
+    /// observe with the result makes spans; [`Self::take_spans`] gets them out. Their IDs come
+    /// from a fork of `rng`.
+    pub fn trace_in(
+        self,
+        arena: &mut Arena<'a>,
+        cfg: &TraceConfig,
+        rng: &mut SecureRng,
+    ) -> Result<Self, AllocError> {
         let queue_full = self.counter(SPAN_PROCESSOR_PROCESSED, [0, ErrorType::QueueFull as u64]);
         Ok(Self {
-            spans: Some(SpanStore::new_in(
-                arena,
-                cfg,
-                self.shard.as_usize(),
-                queue_full,
-            )?),
+            spans: Some(SpanStore::new_in(arena, cfg, rng, queue_full)?),
             ..self
         })
     }
