@@ -216,8 +216,7 @@ pub(crate) mod linux_sys_dns {
         res
     }
 
-    /// Reads `/etc/resolv.conf`. Without a `nameserver` line it names the local host, as
-    /// resolv.conf(5) specifies.
+    /// Reads `/etc/resolv.conf`.
     pub(crate) fn load_system_resolv_config() -> ResolvConfig {
         let mut buf = [0u8; 8192];
         let mut len = 0usize;
@@ -234,7 +233,6 @@ pub(crate) mod linux_sys_dns {
         });
 
         ResolvConfig::parse_with_zones(buf.get(..len).unwrap_or(&[]), interface_index)
-            .with_default_nameserver()
     }
 
     /// Index of the network interface called `name`, which link-local nameservers need.

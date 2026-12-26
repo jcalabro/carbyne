@@ -1853,10 +1853,105 @@ fn holding_failures_can_be_turned_off(prop: &mut PropRng) -> Outcome {
     )
 }
 
+/// Configuration with only the nameserver on `node`.
+fn resolv_at(node: u16, search: &[&str]) -> ResolvConfig {
+    let mut cfg = resolv(search);
+    let _ = cfg.nameservers.try_push(SimNet::node_addr(node, 53));
+    cfg
+}
+
+/// Looks `host` up, and switches to `resolv` once the first query is on its way.
+async fn switch_midway(
+    c: &Client<'_, '_>,
+    host: &str,
+    resolv: &ResolvConfig,
+) -> Result<Ips, DnsError> {
+    let mut lookup = pin!(c.a(host));
+    let sent = poll_fn(|cx| Poll::Ready(lookup.as_mut().poll(cx).is_pending())).await;
+    assert!(sent);
+    c.resolver.set_resolv(resolv);
+    lookup.await
+}
+
+/// Lookups follow a change of nameservers, and nothing the old ones say outlives them.
+fn nameservers_can_change(prop: &mut PropRng) -> Outcome {
+    const IPS: [Ipv4Addr; 2] = [Ipv4Addr::new(10, 1, 1, 1), Ipv4Addr::new(10, 2, 2, 2)];
+    run(
+        prop,
+        resolv(&[]),
+        |cfg| {
+            cfg.resolv = resolv_at(0, &["old.test"]);
+            cfg.resolv.attempts = 5;
+        },
+        |q, out| match (q.question.name.as_str(), q.server) {
+            ("silent.test", 0) => {}
+            ("bad.test", 0) => reply(q, DnsRcode::ServFail, &[], &[], out),
+            ("host.old.test" | "gone.test", 0) | ("host", _) => {
+                reply(q, DnsRcode::NxDomain, &[], &[soa("test", 60)], out);
+            }
+            (host, server) => {
+                let answer = record(host, 60, DnsRdata::A(IPS[usize::from(server)]));
+                reply(q, DnsRcode::NoError, &[answer], &[], out);
+            }
+        },
+        async |c| {
+            let old = resolv_at(0, &["old.test"]);
+            let new = resolv_at(1, &["new.test"]);
+            let mut same = old.clone();
+            same.attempts = 5;
+            ensure(only(&c.a("app.test").await, IPS[0]), "wrong first answer")?;
+            c.resolver.set_resolv(&same);
+            ensure(counted(&c, "app.test").await.1 == 0, "forgot for no reason")?;
+            c.resolver.set_resolv(&new);
+            ensure(c.resolver.config().resolv == new, "config is out of date")?;
+            ensure(only(&c.a("app.test").await, IPS[1]), "believed the old one")?;
+
+            // An answer that is on its way still counts, but is not cached.
+            c.resolver.set_resolv(&old);
+            let res = switch_midway(&c, "late.test", &new).await;
+            ensure(only(&res, IPS[0]), "lost an answer")?;
+            ensure(
+                only(&c.a("late.test").await, IPS[1]),
+                "cached an old answer",
+            )?;
+
+            // A failure or a missing name does not count. The new search domains apply from the
+            // first.
+            for host in ["bad.test", "gone.test", "host"] {
+                c.resolver.set_resolv(&old);
+                let res = switch_midway(&c, host, &new).await;
+                ensure(only(&res, IPS[1]), "gave up with the old nameserver")?;
+            }
+
+            // Lookups that start after the change do not wait for one that started before it, which
+            // tries the old nameserver no more than once.
+            c.resolver.set_resolv(&old);
+            let begin = c.io.ctx.now();
+            let later = async {
+                c.sleep_ms(50).await;
+                let res = c.a("silent.test").await;
+                (res, c.io.ctx.now().saturating_duration_since(begin))
+            };
+            let (early, (late, late_took)) =
+                join2(switch_midway(&c, "silent.test", &new), later).await;
+            let early_took = c.io.ctx.now().saturating_duration_since(begin);
+            ensure(only(&early, IPS[1]) && only(&late, IPS[1]), "wrong answer")?;
+            ensure(
+                late_took.as_nanos() < 100_000_000,
+                "waited for an old lookup",
+            )?;
+            ensure(
+                early_took.as_nanos() < 250_000_000,
+                "kept asking the old one",
+            )
+        },
+    )
+}
+
 type Scenario = fn(&mut PropRng) -> Outcome;
 
 pub(crate) fn run_all(runner: &mut PropRunner) -> bool {
-    let scenarios: [(&str, Scenario); 41] = [
+    let scenarios: [(&str, Scenario); 42] = [
         ("concurrent_lookups", concurrent_lookups),
         ("cname_nodata_is_cached", cname_nodata_is_cached),
         (
@@ -1952,6 +2047,7 @@ pub(crate) fn run_all(runner: &mut PropRunner) -> bool {
             "holding_failures_can_be_turned_off",
             holding_failures_can_be_turned_off,
         ),
+        ("nameservers_can_change", nameservers_can_change),
     ];
 
     let mut ok = true;

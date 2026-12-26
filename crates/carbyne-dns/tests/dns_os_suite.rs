@@ -122,10 +122,25 @@ mod os_reactor_tests {
         let mut rng = SecureRng::from_seed(Seed::from_u64(0xE2E_D15));
         let resolver_val = arena.carve_dns_resolver(rcfg, b"", 8, &mut rng).unwrap();
         let resolver: &_ = arena.alloc_val(resolver_val).unwrap();
-        let system = arena
-            .carve_dns_resolver(ResolverConfig::system(), b"", 8, &mut rng)
-            .unwrap();
-        let system: &_ = arena.alloc_val(system).unwrap();
+        #[cfg(target_os = "linux")]
+        let (listed, system, fixed) = {
+            let listed = listed_nameservers();
+            let mut system = ResolverConfig::system();
+            check(
+                servers(&system.resolv) == servers(&listed.clone().with_default_nameserver()),
+                67,
+            );
+            // The first lookup finds that `/etc/resolv.conf` names others, unless told not to look.
+            system.resolv.nameservers.clear();
+            let _ = system.resolv.nameservers.try_push(srv_addr);
+            let mut fixed = system.clone();
+            fixed.reload_interval = None;
+            let system = arena.carve_dns_resolver(system, b"", 8, &mut rng).unwrap();
+            let fixed = arena.carve_dns_resolver(fixed, b"", 8, &mut rng).unwrap();
+            let system: &_ = arena.alloc_val(system).unwrap();
+            let fixed: &_ = arena.alloc_val(fixed).unwrap();
+            (listed, system, fixed)
+        };
 
         let ctx = reactor.ctx();
         let _ = ctx.spawn(async move {
@@ -159,13 +174,26 @@ mod os_reactor_tests {
             }
 
             // On Linux, system mode looks up names that are not in `/etc/hosts` by itself.
-            if cfg!(target_os = "linux") {
-                let res = system
-                    .resolve_ips(&io, &mut rng, "gone.invalid", &mut out)
-                    .await;
-                check(res == Err(DnsError::NxDomain), 66);
-            }
+            #[cfg(target_os = "linux")]
+            {
+                for resolver in [system, fixed] {
+                    let res = resolver
+                        .resolve_ips(&io, &mut rng, "gone.invalid", &mut out)
+                        .await;
+                    check(res == Err(DnsError::NxDomain), 66);
+                }
 
+                let ours = fixed.config().resolv;
+                check(ours.nameservers.as_slice() == [srv_addr], 68);
+                // A file without nameservers changes nothing.
+                let used = system.config().resolv;
+                let expected = if listed.nameservers.is_empty() {
+                    ours
+                } else {
+                    listed
+                };
+                check(servers(&used) == servers(&expected), 69);
+            }
             done.set(true);
         });
 
@@ -181,6 +209,34 @@ mod os_reactor_tests {
         let _ = SimNet::node_ip(0);
         let mut raw = [MaybeUninit::<u8>::uninit(); 16];
         let _ = ByteBuf::from_uninit_slice(&mut raw);
+    }
+
+    /// Addresses of the nameservers, without the zones of link-local ones.
+    #[cfg(all(not(miri), target_os = "linux"))]
+    fn servers(resolv: &ResolvConfig) -> InlineVec<IpAddr, 8> {
+        let mut ips = InlineVec::new();
+        for server in resolv.nameservers.as_slice() {
+            let _ = ips.try_push(server.ip()).unwrap();
+        }
+
+        ips
+    }
+
+    /// What `/etc/resolv.conf` says, read without the resolver's help.
+    #[cfg(all(not(miri), target_os = "linux"))]
+    fn listed_nameservers() -> ResolvConfig {
+        use carbyne_sys::os::fs;
+
+        let mut buf = [0u8; 8192];
+        let mut len = 0;
+        let flags = fs::OpenFlags::READ.union(fs::OpenFlags::CLOEXEC);
+        let path = c"/etc/resolv.conf";
+        if let Ok(fd) = fs::open_at(None, path, flags, fs::ResolveMode::NONE, 0) {
+            len = fs::read(fd, &mut buf).unwrap();
+            fs::close(fd).unwrap();
+        }
+
+        ResolvConfig::parse(&buf[..len])
     }
 
     /// Lowest free descriptor number, which rises when descriptors leak.

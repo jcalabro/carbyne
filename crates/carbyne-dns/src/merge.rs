@@ -29,8 +29,8 @@ enum Follower {
 }
 
 struct Table<'a> {
-    /// What each leader is looking up.
-    flights: &'a mut [Option<DnsCacheKey>],
+    /// What each leader is looking up, and in which generation of nameservers.
+    flights: &'a mut [Option<(DnsCacheKey, u32)>],
     followers: SlotMap<'a, Follower>,
 }
 
@@ -56,10 +56,15 @@ impl<'a> Flights<'a> {
         })
     }
 
-    /// Follows the lookup of `(name, qtype)` under way, if there is one and a follower slot is
-    /// free. Otherwise the caller leads.
-    pub(crate) fn join(&self, name: &DnsName, qtype: DnsRecordType) -> Role<'_, 'a> {
-        let key = DnsCacheKey::new(name, qtype);
+    /// Follows the lookup of `(name, qtype)` under way that asks the same `generation` of
+    /// nameservers, if there is one and a follower slot is free. Otherwise the caller leads.
+    pub(crate) fn join(
+        &self,
+        name: &DnsName,
+        qtype: DnsRecordType,
+        generation: u32,
+    ) -> Role<'_, 'a> {
+        let key = (DnsCacheKey::new(name, qtype), generation);
         let mut table = self.table.borrow_mut();
         let Table { flights, followers } = &mut *table;
         if let Some(flight) = flights.iter().position(|f| f.as_ref() == Some(&key)) {

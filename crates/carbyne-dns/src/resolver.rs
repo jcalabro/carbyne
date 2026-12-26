@@ -7,7 +7,7 @@
 // An `async fn` keeps its arguments twice, and a task that looks a name up must stay small.
 #![allow(clippy::manual_async_fn)]
 
-use core::cell::{Cell, OnceCell, RefCell};
+use core::cell::{Cell, OnceCell, Ref, RefCell};
 use core::fmt::{self, Write};
 use core::future::{Future, poll_fn};
 use core::mem::MaybeUninit;
@@ -254,6 +254,10 @@ pub struct ResolverConfig {
     /// Lookups that can wait at once for an identical one under way instead of sending their own
     /// queries. Zero turns merging off.
     pub max_merged_lookups: u32,
+    /// How often lookups in [`ResolverMode::System`] check `/etc/resolv.conf` for other nameservers
+    /// and search domains on Linux. `None` never does. Either way, the options in the file only
+    /// count when [`Self::system`] reads them, so callers can tune them after that.
+    pub reload_interval: Option<Duration>,
 }
 
 impl ResolverConfig {
@@ -282,6 +286,7 @@ impl ResolverConfig {
             max_tcp_response_bytes: MAX_TCP_DNS_RESPONSE_BYTES,
             max_concurrent_queries: 8,
             max_merged_lookups: 64,
+            reload_interval: Some(Duration::from_secs_saturating(5)),
         }
     }
 
@@ -297,10 +302,12 @@ impl ResolverConfig {
     }
 
     /// Explicit opt-in to OS system DNS resolution (`DNSServiceGetAddrInfo` on Darwin;
-    /// `/etc/resolv.conf` + `/etc/hosts` on Linux).
+    /// `/etc/resolv.conf` + `/etc/hosts` on Linux). Without a `nameserver` line, the first one names
+    /// the local host, as resolv.conf(5) specifies.
     #[must_use]
     pub fn system() -> Self {
-        let resolv = crate::platform::linux_sys_dns::load_system_resolv_config();
+        let resolv =
+            crate::platform::linux_sys_dns::load_system_resolv_config().with_default_nameserver();
         let mut cfg = Self::from_resolv(resolv);
         cfg.mode = ResolverMode::System;
         cfg
@@ -314,6 +321,8 @@ struct Request<'q, 'rt, 'c, F: DnsSocketFactory + ?Sized> {
     io: &'q DnsIo<'rt, 'c, F>,
     rng: RefCell<&'q mut SecureRng>,
     hostname: &'q str,
+    /// Which nameservers it asks: those that [`DnsResolver::generation`] counted this far.
+    generation: u32,
     /// Which name to try, counting the search domains and the name as given.
     candidate: usize,
     /// When the whole lookup must end.
@@ -599,7 +608,11 @@ impl Drop for TcpScratchGuard<'_, '_> {
 /// nameservers; cached and shared answers are not limited. Dropping a lookup midway releases its
 /// buffers and sockets.
 pub struct DnsResolver<'a> {
-    cfg: ResolverConfig,
+    cfg: RefCell<ResolverConfig>,
+    /// Counts changes of the nameservers.
+    generation: Cell<u32>,
+    /// When to read `/etc/resolv.conf` again, if ever.
+    reload_at: Cell<Option<Instant>>,
     hosts_bytes: &'a [u8],
     cache: RefCell<DnsCache<'a>>,
     tcp_scratch: RefCell<Option<&'a mut [u8]>>,
@@ -710,9 +723,14 @@ impl<'a> DnsResolver<'a> {
         let qpool_val = arena.carve_pool::<QueryScratch>(max_q)?;
         let query_pool: &'a Pool<'a, QueryScratch> = arena.alloc_val(qpool_val)?;
         let flights = Flights::new_in(arena, max_q, cfg.max_merged_lookups)?;
+        let reloads = cfg.mode == ResolverMode::System
+            && crate::platform::HAS_LINUX_SYSTEM_DNS
+            && cfg.reload_interval.is_some();
 
         Ok(Self {
-            cfg,
+            cfg: RefCell::new(cfg),
+            generation: Cell::new(0),
+            reload_at: Cell::new(reloads.then_some(Instant::from_nanos(0))),
             hosts_bytes,
             cache: RefCell::new(cache),
             tcp_scratch: RefCell::new(Some(tcp_scratch)),
@@ -749,10 +767,57 @@ impl<'a> DnsResolver<'a> {
         }
     }
 
+    /// The configuration in use, with the latest nameservers.
     #[must_use]
+    pub fn config(&self) -> ResolverConfig {
+        self.cfg.borrow().clone()
+    }
+
+    /// Switches to the nameservers, search domains, and options in `resolv`, and forgets what the
+    /// old nameservers answered. Does nothing if `resolv` is the same as before.
+    ///
+    /// Lookups under way finish the query they are waiting for. If that fails, they start over with
+    /// the new nameservers.
+    ///
+    /// In [`ResolverMode::System`], the next check of `/etc/resolv.conf` undoes this, unless
+    /// `ResolverConfig::reload_interval` is `None`.
+    pub fn set_resolv(&self, resolv: &ResolvConfig) {
+        {
+            let mut cfg = self.cfg.borrow_mut();
+            if cfg.resolv == *resolv {
+                return;
+            }
+
+            cfg.resolv.clone_from(resolv);
+        }
+
+        self.generation.set(self.generation.get().wrapping_add(1));
+        self.clear_cache();
+    }
+
+    /// Follows `/etc/resolv.conf` if it is time to check it.
     #[inline]
-    pub const fn config(&self) -> &ResolverConfig {
-        &self.cfg
+    fn follow_system(&self, now: Instant) {
+        if self.reload_at.get().is_some_and(|at| now >= at) {
+            self.reload(now);
+        }
+    }
+
+    #[inline(never)]
+    fn reload(&self, now: Instant) {
+        let interval = self.cfg.borrow().reload_interval;
+        self.reload_at.set(interval.map(|interval| {
+            Instant::from_nanos(now.as_nanos().saturating_add(interval.as_nanos()))
+        }));
+
+        // A file without nameservers may be one that is being rewritten.
+        let found = crate::platform::linux_sys_dns::load_system_resolv_config();
+        if !found.nameservers.is_empty() {
+            let mut resolv = self.cfg.borrow().resolv.clone();
+            resolv.nameservers = found.nameservers;
+            resolv.search = found.search;
+            self.set_resolv(&resolv);
+        }
     }
 
     #[must_use]
@@ -813,11 +878,7 @@ impl<'a> DnsResolver<'a> {
                 Some(res) => res,
                 None => loop {
                     match self.lookup_both(&req, out).await {
-                        Err(DnsError::NxDomain)
-                            if req.candidate + 1 < self.search_candidate_count(hostname) =>
-                        {
-                            req.candidate += 1;
-                        }
+                        Err(err) if self.goes_on(&mut req, err) => {}
                         res => break res,
                     }
                 },
@@ -846,11 +907,7 @@ impl<'a> DnsResolver<'a> {
                 Some(res) => res,
                 None => loop {
                     match self.lookup(&req, qtype, out).await {
-                        Err(DnsError::NxDomain)
-                            if req.candidate + 1 < self.search_candidate_count(hostname) =>
-                        {
-                            req.candidate += 1;
-                        }
+                        Err(err) if self.goes_on(&mut req, err) => {}
                         res => break res,
                     }
                 },
@@ -858,6 +915,31 @@ impl<'a> DnsResolver<'a> {
             req.error = error_type(res.err());
             res
         }
+    }
+
+    /// Whether a lookup that failed goes on: from the start if the nameservers changed meanwhile, or
+    /// with the next search domain if the name does not exist in this one.
+    fn goes_on<F: DnsSocketFactory + ?Sized>(
+        &self,
+        req: &mut Request<'_, '_, '_, F>,
+        err: DnsError,
+    ) -> bool {
+        self.follow_system(req.io.ctx.now());
+        if !self.is_current(req) {
+            req.generation = self.generation.get();
+            req.candidate = 0;
+            return true;
+        }
+
+        let more = err == DnsError::NxDomain
+            && req.candidate + 1 < self.search_candidate_count(req.hostname);
+        req.candidate += usize::from(more);
+        more
+    }
+
+    /// Whether the nameservers are still those that `req` started with.
+    const fn is_current<F: DnsSocketFactory + ?Sized>(&self, req: &Request<'_, '_, '_, F>) -> bool {
+        req.generation == self.generation.get()
     }
 
     /// Answers IP literals, names in a hosts file, and special-use names. Both families are wanted
@@ -880,7 +962,7 @@ impl<'a> DnsResolver<'a> {
             return Ok(Some(added));
         }
 
-        if self.cfg.mode == ResolverMode::System
+        if self.cfg.borrow().mode == ResolverMode::System
             && !crate::platform::HAS_ASYNC_SYSTEM_DNS
             && !crate::platform::HAS_LINUX_SYSTEM_DNS
         {
@@ -897,7 +979,7 @@ impl<'a> DnsResolver<'a> {
 
     /// Whether the OS looks names up, with its own search list and special-use names.
     fn asks_system(&self) -> bool {
-        crate::platform::HAS_ASYNC_SYSTEM_DNS && self.cfg.mode == ResolverMode::System
+        crate::platform::HAS_ASYNC_SYSTEM_DNS && self.cfg.borrow().mode == ResolverMode::System
     }
 
     fn request<'q, 'rt, 'c, F: DnsSocketFactory + ?Sized>(
@@ -906,11 +988,13 @@ impl<'a> DnsResolver<'a> {
         rng: &'q mut SecureRng,
         hostname: &'q str,
     ) -> Request<'q, 'rt, 'c, F> {
-        let limit = self.cfg.total_timeout;
+        self.follow_system(io.ctx.now());
+        let limit = self.cfg.borrow().total_timeout;
         Request {
             io,
             rng: RefCell::new(rng),
             hostname,
+            generation: self.generation.get(),
             candidate: 0,
             deadline: limit.map(|limit| io.ctx.deadline_in(limit)),
             // An IP address is no name to look up.
@@ -935,7 +1019,7 @@ impl<'a> DnsResolver<'a> {
         let mut found = IpList::new();
         if !self.hosts_bytes.is_empty() {
             let _ = lookup_hosts(self.hosts_bytes, hostname, &mut found);
-        } else if self.cfg.mode == ResolverMode::System {
+        } else if self.cfg.borrow().mode == ResolverMode::System {
             crate::platform::linux_sys_dns::lookup_system_hosts(hostname, &mut found);
         }
 
@@ -968,7 +1052,7 @@ impl<'a> DnsResolver<'a> {
 
             req.settled.set(false);
             let mut v6_ips = IpList::new();
-            let (v4, v6) = if self.cfg.resolv.single_request {
+            let (v4, v6) = if self.cfg.borrow().resolv.single_request {
                 (None, None)
             } else {
                 let mut a = pin!(self.lookup(req, A, out));
@@ -1046,10 +1130,7 @@ impl<'a> DnsResolver<'a> {
                 };
 
                 // Known answers need no query slot, so one is taken only when a query must be sent.
-                let lead = match self
-                    .share(req.io.ctx, &name, qtype, req.deadline, out)
-                    .await
-                {
+                let lead = match self.share(req, &name, qtype, out).await {
                     Shared::Answered(res) => return res,
                     Shared::Lead(lead) => lead,
                 };
@@ -1070,7 +1151,7 @@ impl<'a> DnsResolver<'a> {
                     .map(|()| scratch.answer_ips.clone())
             } else {
                 let ctx = req.io.ctx;
-                let limit = req.within(self.cfg.per_attempt_timeout);
+                let limit = req.within(self.cfg.borrow().per_attempt_timeout);
                 let res = resolve_system_record(ctx, req.hostname, qtype, limit).await;
                 self.record_system_answer(req.hostname, qtype, ctx.now(), res)
             };
@@ -1080,15 +1161,16 @@ impl<'a> DnsResolver<'a> {
     }
 
     /// Answers from the cache, or from an identical lookup already under way.
-    fn share(
+    fn share<F: DnsSocketFactory + ?Sized>(
         &self,
-        ctx: ShardCtx<'_>,
+        req: &Request<'_, '_, '_, F>,
         name: &DnsName,
         qtype: DnsRecordType,
-        deadline: Option<Deadline>,
         out: &mut IpList,
     ) -> impl Future<Output = Shared<'_, 'a>> {
         async move {
+            let ctx = req.io.ctx;
+            let deadline = req.deadline;
             // A failure only answers lookups that start after it. One that has been waiting may
             // still have time to do better.
             let mut take_failures = true;
@@ -1100,7 +1182,7 @@ impl<'a> DnsResolver<'a> {
 
                 take_failures = false;
 
-                let follow = match self.flights.join(name, qtype) {
+                let follow = match self.flights.join(name, qtype, req.generation) {
                     Role::Lead(lead) => return Shared::Lead(lead),
                     Role::Follow(follow) => follow,
                 };
@@ -1131,7 +1213,7 @@ impl<'a> DnsResolver<'a> {
     /// How long every attempt at every nameserver takes if none of them answers.
     fn query_time_limit(&self) -> Duration {
         let turns = u64::try_from(self.max_turns().max(1)).unwrap_or(u64::MAX);
-        self.cfg.per_attempt_timeout.saturating_mul(turns)
+        self.cfg.borrow().per_attempt_timeout.saturating_mul(turns)
     }
 
     /// Reports `answer` to the caller and to the lookups that followed it.
@@ -1192,12 +1274,12 @@ impl<'a> DnsResolver<'a> {
         res.map(|(ips, _)| ips)
     }
 
-    fn search_list(&self) -> &[InlineStr<MAX_DNS_TEXT_NAME_LEN>] {
-        if self.asks_system() {
-            &[]
-        } else {
-            self.cfg.resolv.search.as_slice()
-        }
+    fn search_list(&self) -> Ref<'_, [InlineStr<MAX_DNS_TEXT_NAME_LEN>]> {
+        let asks_system = self.asks_system();
+        Ref::map(self.cfg.borrow(), |cfg| {
+            let search = cfg.resolv.search.as_slice();
+            if asks_system { [].as_slice() } else { search }
+        })
     }
 
     fn search_candidate_count(&self, hostname: &str) -> usize {
@@ -1216,7 +1298,7 @@ impl<'a> DnsResolver<'a> {
         }
 
         let dot_count = hostname.bytes().filter(|&b| b == b'.').count();
-        let try_as_is_first = dot_count >= usize::from(self.cfg.resolv.ndots);
+        let try_as_is_first = dot_count >= usize::from(self.cfg.borrow().resolv.ndots);
         let suffix_idx = if try_as_is_first {
             if idx == 0 {
                 return Some(base);
@@ -1256,7 +1338,7 @@ impl<'a> DnsResolver<'a> {
             loop {
                 let parsed = self.exchange_across_nameservers(scratch, req).await?;
                 let Some(next_cname) = scratch.dangling_cname.take() else {
-                    return self.conclude(scratch, &parsed, req.io.ctx.now());
+                    return self.conclude(scratch, &parsed, req);
                 };
 
                 // The list is full once `MAX_CNAME_DEPTH` aliases were followed.
@@ -1265,8 +1347,7 @@ impl<'a> DnsResolver<'a> {
                 {
                     let err = DnsError::CnameLoop;
                     if let Some(first) = scratch.cname_visited.as_slice().first() {
-                        let mut cache = self.cache.borrow_mut();
-                        cache.put_failure(first, scratch.qtype, err, req.io.ctx.now());
+                        self.record_failure(first, scratch.qtype, err, req);
                     }
 
                     return Err(err);
@@ -1292,11 +1373,11 @@ impl<'a> DnsResolver<'a> {
 
     /// Caches and reports a final answer.
     #[inline(never)]
-    fn conclude(
+    fn conclude<F: DnsSocketFactory + ?Sized>(
         &self,
         scratch: &QueryScratch,
         parsed: &ParsedAnswer,
-        now: Instant,
+        req: &Request<'_, '_, '_, F>,
     ) -> Result<(), DnsError> {
         let (outcome, ttl, res) = if parsed.rcode == DnsRcode::NxDomain {
             let res = Err(DnsError::NxDomain);
@@ -1309,8 +1390,14 @@ impl<'a> DnsResolver<'a> {
             (CachedOutcome::Addresses(ips), Some(parsed.min_ttl), Ok(()))
         };
 
+        // The new nameservers may know better.
+        if !self.is_current(req) {
+            return res;
+        }
+
         // An answer that must not be cached still ends a run of failures.
         let ttl = ttl.unwrap_or(0);
+        let now = req.io.ctx.now();
         let mut cache = self.cache.borrow_mut();
         // After a chase, the name first asked for has the same answer while its aliases last.
         if let Some(first) = scratch.cname_visited.as_slice().first()
@@ -1324,33 +1411,35 @@ impl<'a> DnsResolver<'a> {
         res
     }
 
-    /// Caches that no nameserver could resolve the name being asked for, nor the alias that led to
-    /// it.
+    /// Caches that no nameserver could resolve `name`.
     #[inline(never)]
-    fn record_failure(&self, scratch: &QueryScratch, err: DnsError, now: Instant) {
-        let mut cache = self.cache.borrow_mut();
-        cache.put_failure(&scratch.cname_current, scratch.qtype, err, now);
-        if let Some(first) = scratch.cname_visited.as_slice().first()
-            && *first != scratch.cname_current
-        {
-            cache.put_failure(first, scratch.qtype, err, now);
+    fn record_failure<F: DnsSocketFactory + ?Sized>(
+        &self,
+        name: &DnsName,
+        qtype: DnsRecordType,
+        err: DnsError,
+        req: &Request<'_, '_, '_, F>,
+    ) {
+        if self.is_current(req) {
+            let mut cache = self.cache.borrow_mut();
+            cache.put_failure(name, qtype, err, req.io.ctx.now());
         }
     }
 
     /// Asks each nameserver in turn, for as many rounds as configured, until one gives a usable
-    /// answer.
+    /// answer. Stops early if the nameservers change.
     fn exchange_across_nameservers<F: DnsSocketFactory + ?Sized>(
         &self,
         scratch: &mut QueryScratch,
         req: &Request<'_, '_, '_, F>,
     ) -> impl Future<Output = Result<ParsedAnswer, DnsError>> {
         async move {
-            let ns_count = self.cfg.resolv.nameservers.len();
+            let ns_count = self.cfg.borrow().resolv.nameservers.len();
             if ns_count == 0 {
                 return Err(DnsError::NoNameservers);
             }
 
-            let start_ns = if self.cfg.resolv.rotate {
+            let start_ns = if self.cfg.borrow().resolv.rotate {
                 let cur = self.ns_cursor.get() % ns_count;
                 self.ns_cursor.set(self.ns_cursor.get().wrapping_add(1));
                 cur
@@ -1371,7 +1460,7 @@ impl<'a> DnsResolver<'a> {
                     }
                 }
 
-                if req.is_expired() {
+                if req.is_expired() || !self.is_current(req) {
                     break;
                 }
 
@@ -1379,9 +1468,8 @@ impl<'a> DnsResolver<'a> {
                     self.stats.borrow_mut().retries += 1;
                 }
 
-                let servers = self.cfg.resolv.nameservers.as_slice();
                 let place = (start_ns + turn) % ns_count;
-                let Some(&server) = servers.get(place) else {
+                let Some(server) = self.nameserver_at(place) else {
                     continue;
                 };
                 scratch.exchange.server = server;
@@ -1431,33 +1519,43 @@ impl<'a> DnsResolver<'a> {
             }
 
             if failed != 0 && (failed | unreachable).count_ones() as usize == ns_count {
-                self.record_failure(scratch, last_err, req.io.ctx.now());
+                self.record_failure(&scratch.cname_current, scratch.qtype, last_err, req);
+                // So does the alias that led to it.
+                if let Some(first) = scratch.cname_visited.as_slice().first() {
+                    self.record_failure(first, scratch.qtype, last_err, req);
+                }
             }
 
             Err(last_err)
         }
     }
 
+    fn nameserver_at(&self, place: usize) -> Option<SocketAddr> {
+        let cfg = self.cfg.borrow();
+        cfg.resolv.nameservers.as_slice().get(place).copied()
+    }
+
     /// How often a query can be sent, counting every nameserver.
     fn max_turns(&self) -> usize {
-        let resolv = &self.cfg.resolv;
+        let resolv = &self.cfg.borrow().resolv;
         resolv.nameservers.len() * usize::from(resolv.attempts.max(1))
     }
 
     fn edns_udp_size(&self, pool: &IoPool<'_>) -> Option<u16> {
-        let size = self.cfg.edns_udp_size?;
+        let size = self.cfg.borrow().edns_udp_size?;
         Some(size.min(udp_room(pool)).max(CLASSIC_UDP_PAYLOAD_SIZE))
     }
 
     fn is_tcp_only(&self, pool: &IoPool<'_>) -> bool {
         // Servers may send this much unasked, so smaller buffers would cut replies short.
-        self.cfg.resolv.use_vc || udp_room(pool) < CLASSIC_UDP_PAYLOAD_SIZE
+        self.cfg.borrow().resolv.use_vc || udp_room(pool) < CLASSIC_UDP_PAYLOAD_SIZE
     }
 
     fn new_backoff(&self) -> Backoff {
+        let cfg = self.cfg.borrow();
         Backoff::new(BackoffConfig {
-            initial: self.cfg.initial_backoff,
-            max: self.cfg.max_backoff,
+            initial: cfg.initial_backoff,
+            max: cfg.max_backoff,
             factor_num: 2,
             factor_den: 1,
             max_attempts: None,
@@ -1470,7 +1568,7 @@ impl<'a> DnsResolver<'a> {
         scratch: &mut QueryScratch,
         req: &Request<'_, '_, '_, F>,
     ) {
-        let limit = req.within(self.cfg.per_attempt_timeout);
+        let limit = req.within(self.cfg.borrow().per_attempt_timeout);
         scratch.exchange.deadline = req.io.ctx.deadline_in(limit);
         #[allow(clippy::cast_possible_truncation)]
         {
