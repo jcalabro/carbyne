@@ -2439,38 +2439,6 @@ pub fn __audit_mldsa_poly_ops(a: &mut [i32; N], b: &[i32; N]) -> u8 {
     h.unwrap_u8()
 }
 
-/// Dual-ISA NTT/INTT/MulNTT/RowDot equivalence self-test on caller-supplied polynomials in `[0, Q)`.
-#[doc(hidden)]
-#[must_use]
-pub fn __test_mldsa_poly_dual_isa(a: &[i32; N], b: &[i32; N]) -> bool {
-    let mut f_base = Poly(*a);
-    let mut f_simd = Poly(*a);
-    f_base.ntt_with_features(CpuFeatures::BASELINE);
-    f_simd.ntt_with_features(CpuFeatures::cached());
-    if f_base.0 != f_simd.0 {
-        return false;
-    }
-
-    let rhs = Poly(*b);
-    let m_base = f_base.mul_ntt_with_features(&rhs, CpuFeatures::BASELINE);
-    let m_simd = f_simd.mul_ntt_with_features(&rhs, CpuFeatures::cached());
-    if m_base.0 != m_simd.0 {
-        return false;
-    }
-
-    let row = [f_base, rhs];
-    let vec = [rhs, m_base];
-    let d_base = Poly::mul_ntt_row_dot_with_features(&row, &vec, CpuFeatures::BASELINE);
-    let d_simd = Poly::mul_ntt_row_dot_with_features(&row, &vec, CpuFeatures::cached());
-    if d_base.0 != d_simd.0 {
-        return false;
-    }
-
-    f_base.inv_ntt_with_features(CpuFeatures::BASELINE);
-    f_simd.inv_ntt_with_features(CpuFeatures::cached());
-    f_base.0 == f_simd.0 && f_base.0 == *a
-}
-
 define_mldsa_variant!(
     "NIST FIPS 204 ML-DSA-44 (NIST Security Category 2).",
     MlDsa44,

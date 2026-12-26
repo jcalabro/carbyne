@@ -1265,26 +1265,18 @@ pub fn __audit_mlkem_poly_ops(a: &mut [i16; N], b: &[i16; N]) {
 #[doc(hidden)]
 #[must_use]
 pub fn __test_mlkem_ntt_dual_isa(seed: &[u8; 32]) -> bool {
-    let p_base = sample_ntt(seed, 0, 1);
-    let q_base = sample_ntt(seed, 1, 2);
-    __test_mlkem_poly_dual_isa(&p_base.0, &q_base.0, &q_base.0)
-}
-
-/// Dual-ISA NTT/INTT/MulNTT equivalence self-test on caller-supplied polynomials in `[0, 3329)`.
-#[doc(hidden)]
-#[must_use]
-pub fn __test_mlkem_poly_dual_isa(a: &[i16; N], b: &[i16; N], init_acc: &[i16; N]) -> bool {
-    let mut f_base = Poly(*a);
-    let mut f_simd = Poly(*a);
+    let start = sample_ntt(seed, 0, 1);
+    let rhs = sample_ntt(seed, 1, 2);
+    let mut f_base = Poly(start.0);
+    let mut f_simd = Poly(start.0);
     f_base.ntt_with_features(CpuFeatures::BASELINE);
     f_simd.ntt_with_features(CpuFeatures::cached());
     if f_base.0 != f_simd.0 {
         return false;
     }
 
-    let rhs = Poly(*b);
-    let mut acc_base = Poly(*init_acc);
-    let mut acc_simd = Poly(*init_acc);
+    let mut acc_base = Poly(rhs.0);
+    let mut acc_simd = Poly(rhs.0);
     f_base.mul_ntt_acc_with_features(&rhs, &mut acc_base, CpuFeatures::BASELINE);
     f_simd.mul_ntt_acc_with_features(&rhs, &mut acc_simd, CpuFeatures::cached());
     if acc_base.0 != acc_simd.0 {
@@ -1293,7 +1285,7 @@ pub fn __test_mlkem_poly_dual_isa(a: &[i16; N], b: &[i16; N], init_acc: &[i16; N
 
     f_base.inv_ntt_with_features(CpuFeatures::BASELINE);
     f_simd.inv_ntt_with_features(CpuFeatures::cached());
-    f_base.0 == f_simd.0 && f_base.0 == *a
+    f_base.0 == f_simd.0 && f_base.0 == start.0
 }
 
 // =============================================================================
