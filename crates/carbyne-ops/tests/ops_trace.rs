@@ -344,11 +344,37 @@ fn test_sampling(arena: &mut Arena<'_>) -> Result<(), i32> {
             if span.is_some() && share < 1.0 && low_half >> 1 >= 1 << 61 {
                 return Err(10);
             }
+
+            // Nothing below a trace that is not recorded is, here or in a service that it calls.
+            if span.is_none() {
+                let sent = context.traceparent();
+                for parent in [context, TraceContext::parse(&sent, "")] {
+                    if tel.start_span(SpanKind::Client, parent, now).1.is_some() {
+                        return Err(18);
+                    }
+                }
+            }
         }
 
         let percent = taken * 100 / count;
         if !(low..=high).contains(&percent) {
             return Err(11);
+        }
+    }
+
+    // The same goes for a trace whose first span had no room, once there is some again, and for
+    // one that was skipped.
+    let tel = shard(&mut scope, Sampler::ratio(1.0), 1, 256, 6)?;
+    let (_, first) = tel.start_span(SpanKind::Server, TraceContext::NONE, now);
+    let (crowded, second) = tel.start_span(SpanKind::Server, TraceContext::NONE, now);
+    if first.is_none() || second.is_some() {
+        return Err(19);
+    }
+
+    drop(first);
+    for parent in [crowded, tel.skip_span(TraceContext::NONE)] {
+        if tel.start_span(SpanKind::Client, parent, now).1.is_some() {
+            return Err(20);
         }
     }
 

@@ -519,7 +519,7 @@ impl<'a> SpanStore<'a> {
 
         match self.sampler.callers {
             Callers::Nothing if parent.remote => None,
-            Callers::Trace => {
+            Callers::Trace if parent.remote => {
                 let [_, low] = parent.trace_id;
                 let sampled = self.sampler.takes(low);
                 Some(TraceContext { sampled, ..parent })
@@ -530,17 +530,16 @@ impl<'a> SpanStore<'a> {
 
     /// What to pass on from a place under `parent` that has no span.
     pub(crate) fn skip<'p>(&self, parent: TraceContext<'p>) -> TraceContext<'p> {
-        if let Some(parent) = self.continued(parent) {
-            return parent;
-        }
+        self.continued(parent).unwrap_or_else(|| self.unrecorded())
+    }
 
+    /// The first place in a new trace that is not recorded.
+    fn unrecorded(&self) -> TraceContext<'static> {
         let [high, low, span_id] = self.ids();
         TraceContext {
             trace_id: [high, low],
             span_id,
-            state: "",
-            sampled: false,
-            remote: false,
+            ..TraceContext::NONE
         }
     }
 
@@ -567,14 +566,14 @@ impl<'a> SpanStore<'a> {
                 .map_or((parent, None), |record| (context, Some(record)));
         }
 
-        let [high, low, span_id] = self.ids();
+        // Services with the same share agree on a trace by its ID, so it stays the same even if
+        // the trace is not recorded.
+        let unrecorded = self.unrecorded();
+        let [_, low] = unrecorded.trace_id;
         if self.sampler.takes(low) {
             let context = TraceContext {
-                trace_id: [high, low],
-                span_id,
-                state: "",
                 sampled: true,
-                remote: false,
+                ..unrecorded
             };
             if let Some(record) = self.open(kind, &context, &TraceContext::NONE, now) {
                 if !parent.is_none() {
@@ -585,7 +584,7 @@ impl<'a> SpanStore<'a> {
             }
         }
 
-        (self.skip(parent), None)
+        (unrecorded, None)
     }
 
     fn open(
