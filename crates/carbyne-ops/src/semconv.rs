@@ -150,9 +150,11 @@ pub const FILE_OPERATIONS: [&str; 5] = ["read", "write", "sync", "open", "_OTHER
 /// Values of `network.transport` for DNS queries, by index.
 pub const DNS_TRANSPORTS: [&str; 2] = ["udp", "tcp"];
 
-/// Values of `carbyne.dns.cache.result`, by index. A negative hit says that there is no such name
-/// or record, and a merged lookup waited for an identical one.
-pub const DNS_CACHE_RESULTS: [&str; 4] = ["miss", "hit", "negative_hit", "merged"];
+/// Values of `carbyne.dns.cache.result`, by index.
+///
+/// A negative hit says that there is no such name or record, a merged lookup waited for an
+/// identical one, and a failure hit says that every nameserver failed a moment ago.
+pub const DNS_CACHE_RESULTS: [&str; 5] = ["miss", "hit", "negative_hit", "merged", "failure_hit"];
 
 /// Values of `otel.component.type` for exporters, by index.
 pub const EXPORTERS: [&str; 3] = [

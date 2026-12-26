@@ -1,4 +1,4 @@
-//! Bounded HashDoS-resistant LRU DNS cache with RFC 2308 positive and negative TTL entries.
+//! Bounded HashDoS-resistant LRU DNS cache of answers (RFC 2308) and failures (RFC 9520).
 
 use core::fmt;
 use core::hash::{Hash, Hasher};
@@ -9,12 +9,17 @@ use carbyne_hash::SipBuildHasher13;
 use carbyne_net::{DnsName, DnsRecordType, IpAddr, MAX_DNS_TEXT_NAME_LEN};
 use carbyne_time::{Duration, Instant};
 
+use crate::resolver::DnsError;
+
 /// Maximum IP addresses cached per `(name, qtype)` entry.
 pub const MAX_CACHED_IPS: usize = 16;
 
 /// Type under which NXDOMAIN is stored, because it covers every type of a name (RFC 2308 §5).
 /// Type 0 is reserved, so no query uses it.
 const ANY_TYPE: DnsRecordType = DnsRecordType::Other(0);
+
+/// Longest time that RFC 9520 §3.2 allows a failure to be cached.
+const FAIL_TTL_LIMIT: Duration = Duration::from_secs_saturating(300);
 
 /// Canonical lowercased DNS cache key `(name, qtype)`.
 #[derive(Debug, Clone, Copy, Eq)]
@@ -139,20 +144,24 @@ pub enum DnsCacheHit {
     Addresses(usize),
     NxDomain,
     NoData,
+    Failed(DnsError),
 }
 
-/// Cached DNS resolution result (positive answers or RFC 2308 negative cache).
+/// Cached DNS resolution result: an answer, a negative answer (RFC 2308), or a failure to get
+/// either (RFC 9520).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum CachedOutcome {
     Addresses(InlineVec<IpAddr, MAX_CACHED_IPS>),
     NxDomain,
     NoData,
+    Failed(DnsError),
 }
 
 #[derive(Debug, Clone)]
 struct CacheEntry {
     outcome: CachedOutcome,
+    ttl: Duration,
     expires_at: Instant,
 }
 
@@ -162,6 +171,8 @@ pub struct DnsCache<'a> {
     min_ttl: Duration,
     max_ttl: Duration,
     neg_max_ttl: Duration,
+    fail_min_ttl: Duration,
+    fail_max_ttl: Duration,
 }
 
 impl fmt::Debug for DnsCache<'_> {
@@ -187,6 +198,8 @@ impl<'a> DnsCache<'a> {
             min_ttl: Duration::from_secs_saturating(1),
             max_ttl: Duration::from_secs_saturating(3_600),
             neg_max_ttl: Duration::from_secs_saturating(300),
+            fail_min_ttl: Duration::from_secs_saturating(1),
+            fail_max_ttl: Duration::from_secs_saturating(30),
         })
     }
 
@@ -222,12 +235,29 @@ impl<'a> DnsCache<'a> {
         self.neg_max_ttl = neg_max_ttl;
     }
 
+    /// Bounds how long failures live: `min_ttl` at first, then twice as long for each failure in a
+    /// row, up to `max_ttl` or five minutes. Zero turns the caching of failures off.
+    #[inline]
+    pub fn set_fail_ttl_bounds(&mut self, min_ttl: Duration, max_ttl: Duration) {
+        self.fail_min_ttl = min_ttl;
+        self.fail_max_ttl = max_ttl.min(FAIL_TTL_LIMIT);
+    }
+
     #[inline]
     pub fn clear(&mut self) {
         self.lru.clear();
     }
 
-    /// Reads the entry stored under exactly `(name, qtype)`, evicting it if it has expired.
+    /// The entry stored under exactly `(name, qtype)`, expired or not.
+    #[inline]
+    fn entry(&mut self, name: &DnsName, qtype: DnsRecordType) -> Option<&CacheEntry> {
+        let hash = compute_dns_key_hash(self.lru.hasher(), name, qtype);
+        self.lru
+            .get_by_hash(hash, |k| k.qtype == qtype && k.name == *name)
+    }
+
+    /// Reads the live entry stored under exactly `(name, qtype)`. Evicts an expired one, unless it
+    /// is a failure, whose TTL decides that of the next one.
     #[inline]
     fn read<R>(
         &mut self,
@@ -236,15 +266,15 @@ impl<'a> DnsCache<'a> {
         now: Instant,
         read: impl FnOnce(&CachedOutcome) -> R,
     ) -> Option<R> {
-        let hash = compute_dns_key_hash(self.lru.hasher(), name, qtype);
-        let is_key = |k: &DnsCacheKey| k.qtype == qtype && k.name == *name;
-        match self.lru.get_by_hash(hash, is_key) {
-            Some(entry) if now < entry.expires_at => return Some(read(&entry.outcome)),
-            Some(_) => {}
-            None => return None,
+        let entry = self.entry(name, qtype)?;
+        if now < entry.expires_at {
+            return Some(read(&entry.outcome));
         }
 
-        let _ = self.lru.remove_by_hash(hash, is_key);
+        if !matches!(entry.outcome, CachedOutcome::Failed(_)) {
+            self.remove(name, qtype);
+        }
+
         None
     }
 
@@ -284,13 +314,15 @@ impl<'a> DnsCache<'a> {
             }
             CachedOutcome::NxDomain => DnsCacheHit::NxDomain,
             CachedOutcome::NoData => DnsCacheHit::NoData,
+            CachedOutcome::Failed(err) => DnsCacheHit::Failed(*err),
         });
-        if hit.is_some() {
-            return hit;
+        match hit {
+            // NXDOMAIN, learned while asking for another type, says more than a failure.
+            None | Some(DnsCacheHit::Failed(_)) if self.covering_nxdomain(name, now) => {
+                Some(DnsCacheHit::NxDomain)
+            }
+            _ => hit,
         }
-
-        self.covering_nxdomain(name, now)
-            .then_some(DnsCacheHit::NxDomain)
     }
 
     /// Looks up `(name, qtype)` at explicit monotonic time `now`. Expired entries are evicted.
@@ -301,19 +333,20 @@ impl<'a> DnsCache<'a> {
         now: Instant,
     ) -> Option<CachedOutcome> {
         let hit = self.read(name, qtype, now, CachedOutcome::clone);
-        if hit.is_some() {
-            return hit;
+        match hit {
+            None | Some(CachedOutcome::Failed(_)) if self.covering_nxdomain(name, now) => {
+                Some(CachedOutcome::NxDomain)
+            }
+            _ => hit,
         }
-
-        self.covering_nxdomain(name, now)
-            .then_some(CachedOutcome::NxDomain)
     }
 
     /// Inserts a positive or negative DNS entry with explicit monotonic time `now` and wire TTL
     /// seconds, replacing what was known about `(name, qtype)`. NXDOMAIN answers for every type
     /// that has no live entry of its own (RFC 2308 §5).
     ///
-    /// Per RFC 1035 §3.2.1, RFC 2181 §8, and RFC 2308 §5, `ttl_secs == 0` is never cached.
+    /// Per RFC 1035 §3.2.1, RFC 2181 §8, and RFC 2308 §5, `ttl_secs == 0` is never cached. A
+    /// failure has no TTL, so [`Self::put_failure`] stores it instead.
     pub fn put(
         &mut self,
         name: &DnsName,
@@ -330,6 +363,7 @@ impl<'a> DnsCache<'a> {
             CachedOutcome::Addresses(_) => (qtype, ANY_TYPE, self.max_ttl),
             CachedOutcome::NoData => (qtype, ANY_TYPE, self.neg_max_ttl),
             CachedOutcome::NxDomain => (ANY_TYPE, qtype, self.neg_max_ttl),
+            CachedOutcome::Failed(err) => return self.put_failure(name, qtype, err, now),
         };
 
         self.remove(name, replaced_type);
@@ -341,11 +375,45 @@ impl<'a> DnsCache<'a> {
             return;
         }
 
+        self.insert(name, stored_type, outcome, ttl, now);
+    }
+
+    /// Stores that `(name, qtype)` could not be resolved, unless a live entry says more. Each
+    /// failure since the last answer lives twice as long as the one before it (RFC 9520 §3.2).
+    pub fn put_failure(
+        &mut self,
+        name: &DnsName,
+        qtype: DnsRecordType,
+        err: DnsError,
+        now: Instant,
+    ) {
+        if self.read(name, qtype, now, |_| ()).is_some() || self.covering_nxdomain(name, now) {
+            return;
+        }
+
+        let twice = self
+            .entry(name, qtype)
+            .map(|last| last.ttl.saturating_mul(2));
+        let ttl = twice.unwrap_or(self.fail_min_ttl).min(self.fail_max_ttl);
+        if !ttl.is_zero() {
+            self.insert(name, qtype, CachedOutcome::Failed(err), ttl, now);
+        }
+    }
+
+    fn insert(
+        &mut self,
+        name: &DnsName,
+        qtype: DnsRecordType,
+        outcome: CachedOutcome,
+        ttl: Duration,
+        now: Instant,
+    ) {
         let expires_at = Instant::from_nanos(now.as_nanos().saturating_add(ttl.as_nanos()));
         let _ = self.lru.put(
-            DnsCacheKey::new(name, stored_type),
+            DnsCacheKey::new(name, qtype),
             CacheEntry {
                 outcome,
+                ttl,
                 expires_at,
             },
         );

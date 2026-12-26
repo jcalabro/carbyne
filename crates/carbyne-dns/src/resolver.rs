@@ -110,6 +110,39 @@ impl DnsError {
             }
         }
     }
+
+    /// Whether a nameserver failed, rather than this host.
+    const fn is_server_fault(self) -> bool {
+        match self {
+            Self::ServerFailure(_)
+            | Self::MismatchedResponse
+            | Self::NoRecords
+            | Self::CnameLoop
+            | Self::Timeout
+            | Self::Wire(_) => true,
+            Self::Io(err) => matches!(
+                err.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+            ),
+            _ => false,
+        }
+    }
+
+    /// Whether this host has no route to the nameserver, so nothing was sent.
+    const fn is_unreachable(self) -> bool {
+        match self {
+            Self::Io(err) => matches!(
+                err.kind(),
+                ErrorKind::NetworkUnreachable
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::AddrNotAvailable
+            ),
+            _ => false,
+        }
+    }
 }
 
 /// Events counted by a [`DnsResolver`].
@@ -118,6 +151,8 @@ pub struct DnsStats {
     pub hosts_hits: u64,
     pub cache_hits: u64,
     pub cache_neg_hits: u64,
+    /// Lookups that failed at once because every nameserver had just failed.
+    pub cache_fail_hits: u64,
     pub cache_misses: u64,
     /// Lookups answered by an identical one that was already under way.
     pub merged_lookups: u64,
@@ -134,6 +169,7 @@ enum CacheResult {
     Hit,
     NegativeHit,
     Merged,
+    FailureHit,
 }
 
 /// Opens the sockets that lookups need.
@@ -202,6 +238,16 @@ pub struct ResolverConfig {
     pub min_ttl: Duration,
     pub max_ttl: Duration,
     pub neg_max_ttl: Duration,
+    /// How long to hold back queries for a name after every nameserver failed to resolve it. This
+    /// doubles with each failure in a row, up to `fail_max_ttl`. Zero turns it off, but RFC 9520
+    /// §3.2 asks for at least one second.
+    ///
+    /// A lookup cut short by `total_timeout` counts if every nameserver had a full attempt. Trouble
+    /// on this host, such as a missing route or a lack of buffers, does not count. On Darwin,
+    /// [`ResolverMode::System`] leaves this to `mDNSResponder`.
+    pub fail_min_ttl: Duration,
+    /// RFC 9520 §3.2 allows at most five minutes, so a longer time means that.
+    pub fail_max_ttl: Duration,
     pub max_tcp_response_bytes: usize,
     /// Names that nameservers can be asked about at once, counting A and AAAA separately.
     pub max_concurrent_queries: u32,
@@ -231,6 +277,8 @@ impl ResolverConfig {
             min_ttl: Duration::from_secs_saturating(1),
             max_ttl: Duration::from_secs_saturating(3_600),
             neg_max_ttl: Duration::from_secs_saturating(300),
+            fail_min_ttl: Duration::from_secs_saturating(1),
+            fail_max_ttl: Duration::from_secs_saturating(30),
             max_tcp_response_bytes: MAX_TCP_DNS_RESPONSE_BYTES,
             max_concurrent_queries: 8,
             max_merged_lookups: 64,
@@ -657,6 +705,7 @@ impl<'a> DnsResolver<'a> {
         let k1 = rng.next_u64();
         let mut cache = DnsCache::new_in(arena, cache_cap, k0, k1)?;
         cache.set_ttl_bounds(cfg.min_ttl, cfg.max_ttl, cfg.neg_max_ttl);
+        cache.set_fail_ttl_bounds(cfg.fail_min_ttl, cfg.fail_max_ttl);
         let tcp_scratch = arena.alloc_zeroed::<u8>(tcp_cap)?;
         let qpool_val = arena.carve_pool::<QueryScratch>(max_q)?;
         let query_pool: &'a Pool<'a, QueryScratch> = arena.alloc_val(qpool_val)?;
@@ -692,6 +741,7 @@ impl<'a> DnsResolver<'a> {
             CacheResult::Hit => &mut stats.cache_hits,
             CacheResult::NegativeHit => &mut stats.cache_neg_hits,
             CacheResult::Merged => &mut stats.merged_lookups,
+            CacheResult::FailureHit => &mut stats.cache_fail_hits,
         };
         *count += 1;
         if let Some(tel) = self.tel.get() {
@@ -1039,10 +1089,16 @@ impl<'a> DnsResolver<'a> {
         out: &mut IpList,
     ) -> impl Future<Output = Shared<'_, 'a>> {
         async move {
+            // A failure only answers lookups that start after it. One that has been waiting may
+            // still have time to do better.
+            let mut take_failures = true;
             loop {
-                if let Some(res) = self.take_cached(name, qtype, ctx.now(), out) {
+                let known = self.take_cached(name, qtype, ctx.now(), take_failures, out);
+                if let Some(res) = known {
                     return Shared::Answered(res);
                 }
+
+                take_failures = false;
 
                 let follow = match self.flights.join(name, qtype) {
                     Role::Lead(lead) => return Shared::Lead(lead),
@@ -1101,6 +1157,7 @@ impl<'a> DnsResolver<'a> {
         name: &DnsName,
         qtype: DnsRecordType,
         now: Instant,
+        take_failures: bool,
         out: &mut IpList,
     ) -> Option<Result<usize, DnsError>> {
         let hit = self.cache.borrow_mut().lookup_into(name, qtype, now, out)?;
@@ -1108,6 +1165,8 @@ impl<'a> DnsResolver<'a> {
             DnsCacheHit::Addresses(added) => (CacheResult::Hit, Ok(added)),
             DnsCacheHit::NxDomain => (CacheResult::NegativeHit, Err(DnsError::NxDomain)),
             DnsCacheHit::NoData => (CacheResult::NegativeHit, Err(DnsError::NoRecords)),
+            DnsCacheHit::Failed(_) if !take_failures => return None,
+            DnsCacheHit::Failed(err) => (CacheResult::FailureHit, Err(err)),
         };
         self.count_search(result);
         Some(answer)
@@ -1204,7 +1263,13 @@ impl<'a> DnsResolver<'a> {
                 if scratch.cname_visited.as_slice().contains(&next_cname)
                     || scratch.cname_visited.try_push(next_cname).is_err()
                 {
-                    return Err(DnsError::CnameLoop);
+                    let err = DnsError::CnameLoop;
+                    if let Some(first) = scratch.cname_visited.as_slice().first() {
+                        let mut cache = self.cache.borrow_mut();
+                        cache.put_failure(first, scratch.qtype, err, req.io.ctx.now());
+                    }
+
+                    return Err(err);
                 }
 
                 scratch.alias_ttl = scratch.alias_ttl.min(parsed.cname_ttl);
@@ -1218,7 +1283,7 @@ impl<'a> DnsResolver<'a> {
                 } = scratch;
                 answer_ips.clear();
                 let now = req.io.ctx.now();
-                if let Some(res) = self.take_cached(cname_current, *qtype, now, answer_ips) {
+                if let Some(res) = self.take_cached(cname_current, *qtype, now, true, answer_ips) {
                     return res.map(|_| ());
                 }
             }
@@ -1233,39 +1298,43 @@ impl<'a> DnsResolver<'a> {
         parsed: &ParsedAnswer,
         now: Instant,
     ) -> Result<(), DnsError> {
-        let (outcome, ttl) = if parsed.rcode == DnsRcode::NxDomain {
-            (CachedOutcome::NxDomain, parsed.neg_ttl)
+        let (outcome, ttl, res) = if parsed.rcode == DnsRcode::NxDomain {
+            let res = Err(DnsError::NxDomain);
+            (CachedOutcome::NxDomain, parsed.neg_ttl, res)
         } else if scratch.answer_ips.is_empty() {
-            (CachedOutcome::NoData, parsed.neg_ttl)
+            let res = Err(DnsError::NoRecords);
+            (CachedOutcome::NoData, parsed.neg_ttl, res)
         } else {
             let ips = scratch.answer_ips.clone();
-            (CachedOutcome::Addresses(ips), Some(parsed.min_ttl))
+            (CachedOutcome::Addresses(ips), Some(parsed.min_ttl), Ok(()))
         };
 
-        let res = match outcome {
-            CachedOutcome::Addresses(_) => Ok(()),
-            CachedOutcome::NxDomain => Err(DnsError::NxDomain),
-            CachedOutcome::NoData => Err(DnsError::NoRecords),
-        };
-        if let Some(ttl) = ttl {
-            let mut cache = self.cache.borrow_mut();
-            // After a chase, the name first asked for has the same answer while its aliases last.
-            if let Some(first) = scratch.cname_visited.as_slice().first()
-                && *first != scratch.cname_current
-            {
-                cache.put(
-                    first,
-                    scratch.qtype,
-                    outcome.clone(),
-                    ttl.min(scratch.alias_ttl),
-                    now,
-                );
-            }
-
-            cache.put(&scratch.cname_current, scratch.qtype, outcome, ttl, now);
+        // An answer that must not be cached still ends a run of failures.
+        let ttl = ttl.unwrap_or(0);
+        let mut cache = self.cache.borrow_mut();
+        // After a chase, the name first asked for has the same answer while its aliases last.
+        if let Some(first) = scratch.cname_visited.as_slice().first()
+            && *first != scratch.cname_current
+        {
+            let ttl = ttl.min(scratch.alias_ttl);
+            cache.put(first, scratch.qtype, outcome.clone(), ttl, now);
         }
 
+        cache.put(&scratch.cname_current, scratch.qtype, outcome, ttl, now);
         res
+    }
+
+    /// Caches that no nameserver could resolve the name being asked for, nor the alias that led to
+    /// it.
+    #[inline(never)]
+    fn record_failure(&self, scratch: &QueryScratch, err: DnsError, now: Instant) {
+        let mut cache = self.cache.borrow_mut();
+        cache.put_failure(&scratch.cname_current, scratch.qtype, err, now);
+        if let Some(first) = scratch.cname_visited.as_slice().first()
+            && *first != scratch.cname_current
+        {
+            cache.put_failure(first, scratch.qtype, err, now);
+        }
     }
 
     /// Asks each nameserver in turn, for as many rounds as configured, until one gives a usable
@@ -1291,6 +1360,8 @@ impl<'a> DnsResolver<'a> {
 
             scratch.backoff = self.new_backoff();
             let mut last_err = DnsError::Timeout;
+            // One bit for each nameserver that had a full attempt, or that cannot be reached.
+            let (mut failed, mut unreachable) = (0u32, 0u32);
             for turn in 0..self.max_turns() {
                 if turn > 0 && turn.is_multiple_of(ns_count) {
                     let delay = scratch.backoff.next_delay(&mut **req.rng.borrow_mut());
@@ -1309,7 +1380,8 @@ impl<'a> DnsResolver<'a> {
                 }
 
                 let servers = self.cfg.resolv.nameservers.as_slice();
-                let Some(&server) = servers.get((start_ns + turn) % ns_count) else {
+                let place = (start_ns + turn) % ns_count;
+                let Some(&server) = servers.get(place) else {
                     continue;
                 };
                 scratch.exchange.server = server;
@@ -1351,6 +1423,15 @@ impl<'a> DnsResolver<'a> {
                         Err(err) => break err,
                     }
                 };
+                if last_err.is_unreachable() {
+                    unreachable |= 1 << place;
+                } else if last_err.is_server_fault() && !req.is_expired() {
+                    failed |= 1 << place;
+                }
+            }
+
+            if failed != 0 && (failed | unreachable).count_ones() as usize == ns_count {
+                self.record_failure(scratch, last_err, req.io.ctx.now());
             }
 
             Err(last_err)

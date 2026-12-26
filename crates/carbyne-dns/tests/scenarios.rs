@@ -19,14 +19,14 @@ use core::task::Poll;
 use carbyne_bytes::{ByteBuf, InlineStr};
 use carbyne_collections::InlineVec;
 use carbyne_dns::{
-    ArenaDnsExt, DnsError, DnsIo, DnsResolver, DnsStats, MAX_CACHED_IPS, MAX_CNAME_DEPTH,
-    ResolverConfig,
+    ArenaDnsExt, DnsError, DnsIo, DnsResolver, DnsSocketFactory, DnsStats, MAX_CACHED_IPS,
+    MAX_CNAME_DEPTH, ResolverConfig,
 };
-use carbyne_io::ShardId;
+use carbyne_io::{ShardId, TcpConn, UdpSock};
 use carbyne_net::{
     DnsClass, DnsHeader, DnsMessage, DnsName, DnsOpcode, DnsQuestion, DnsRcode, DnsRdata,
-    DnsRecord, DnsRecordType, IpAddr, Ipv4Addr, Ipv6Addr, ResolvConfig, decode_dns_tcp_frame,
-    encode_dns_message, encode_dns_tcp_frame,
+    DnsRecord, DnsRecordType, IpAddr, IpVersion, Ipv4Addr, Ipv6Addr, ResolvConfig, SocketAddr,
+    decode_dns_tcp_frame, encode_dns_message, encode_dns_tcp_frame,
 };
 use carbyne_ops::semconv::{DNS_CACHE_LOOKUPS, DNS_DROPPED_REPLIES};
 use carbyne_ops::{Registry, RegistryConfig, Telemetry, TextFormat};
@@ -34,6 +34,7 @@ use carbyne_prop::{PropRng, PropRunner};
 use carbyne_rand::{SecureRng, Seed};
 use carbyne_runtime::{ArenaRuntimeExt, Either, race};
 use carbyne_sim::{SimConfig, SimEngine, SimNet, SimSocketFactory, SwarmProfile, map_sim_memory};
+use carbyne_sys::{ErrorKind, OsError};
 use carbyne_time::{Duration, Instant};
 
 type Outcome = Result<(), &'static str>;
@@ -445,9 +446,10 @@ where
         stats.cache_hits,
         stats.cache_neg_hits,
         stats.merged_lookups,
+        stats.cache_fail_hits,
     ];
     ensure(
-        [0, 1, 2, 3].map(|result| telemetry.total(DNS_CACHE_LOOKUPS, [result])) == results
+        [0, 1, 2, 3, 4].map(|result| telemetry.total(DNS_CACHE_LOOKUPS, [result])) == results
             && telemetry.total(DNS_DROPPED_REPLIES, []) == stats.spoofed_or_corrupt_dropped,
         "metrics differ from the resolver's own counts",
     )?;
@@ -1587,10 +1589,274 @@ fn lookups_and_queries_are_reported(prop: &mut PropRng) -> Outcome {
     )
 }
 
+/// Looks `host` up, and counts the queries that takes.
+async fn counted(c: &Client<'_, '_>, host: &str) -> (Result<Ips, DnsError>, u64) {
+    let before = c.stats().udp_queries;
+    let res = c.a(host).await;
+    (res, c.stats().udp_queries - before)
+}
+
+/// RFC 9520 §3.2: a name that no nameserver can resolve is not asked about again for a while, and
+/// for twice as long each time it fails again.
+fn failures_are_held(prop: &mut PropRng) -> Outcome {
+    for failure in [
+        DnsError::ServerFailure(DnsRcode::ServFail),
+        DnsError::ServerFailure(DnsRcode::Refused),
+        DnsError::Timeout,
+        DnsError::CnameLoop,
+    ] {
+        let healthy = Cell::new(false);
+        run(
+            prop,
+            resolv(&[]),
+            |cfg| {
+                cfg.resolv.attempts = 1;
+                cfg.fail_max_ttl = Duration::from_secs_saturating(3);
+            },
+            move |q, out| {
+                healthy.set(healthy.get() || q.is("heal.test"));
+                if healthy.get() || q.question.qtype == DnsRecordType::Aaaa {
+                    // A TTL of zero, so that every lookup shows whether it may send queries.
+                    return reply_app(q, 0, out);
+                }
+
+                match failure {
+                    DnsError::ServerFailure(rcode) => reply(q, rcode, &[], &[], out),
+                    DnsError::CnameLoop => {
+                        let owner = q.question.name.as_str();
+                        let alias = record(owner, 60, DnsRdata::Cname(name(owner)));
+                        reply(q, DnsRcode::NoError, &[alias], &[], out);
+                    }
+                    _ => {}
+                }
+            },
+            async move |c| {
+                for hold_ms in [1_000, 2_000, 3_000, 3_000] {
+                    ensure(
+                        counted(&c, "app.test").await == (Err(failure), 2),
+                        "expected a failure",
+                    )?;
+                    c.sleep_ms(hold_ms - 10).await;
+                    ensure(
+                        counted(&c, "App.Test").await == (Err(failure), 0),
+                        "asked again too soon",
+                    )?;
+                    c.sleep_ms(10).await;
+                }
+
+                ensure(c.aaaa("app.test").await.is_ok(), "AAAA was held back")?;
+                ensure(c.a("heal.test").await.is_ok(), "another name was held back")?;
+                let (res, sent) = counted(&c, "app.test").await;
+                ensure(only(&res, APP_IP) && sent == 1, "held for too long")?;
+                ensure(
+                    c.stats().cache_fail_hits == 4,
+                    "wrong count of held failures",
+                )
+            },
+        )?;
+    }
+
+    Ok(())
+}
+
+/// A lookup that runs out of time says nothing about nameservers that it did not wait for.
+fn hurried_lookups_blame_nobody(prop: &mut PropRng) -> Outcome {
+    // Each nameserver gets 200 ms, so the first limit cuts the second one short.
+    for (limit_ms, held) in [(390, false), (500, true)] {
+        run(
+            prop,
+            resolv(&[]),
+            |cfg| {
+                cfg.total_timeout = Some(Duration::from_millis_saturating(limit_ms));
+                cfg.max_backoff = Duration::ZERO;
+                cfg.resolv.attempts = 5;
+            },
+            |_, _| {},
+            async move |c| {
+                let (res, sent) = counted(&c, "app.test").await;
+                ensure(res == Err(DnsError::Timeout), "expected a timeout")?;
+                ensure(sent == if held { 3 } else { 2 }, "wrong number of queries")?;
+                let (res, sent) = counted(&c, "app.test").await;
+                ensure(res == Err(DnsError::Timeout), "expected a timeout again")?;
+                ensure((sent == 0) == held, "blamed the wrong lookup")
+            },
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Fails to open the sockets of some nameservers.
+struct FaultySockets<'r, 'a> {
+    real: &'r SimSocketFactory<'a>,
+    faults: [Option<ErrorKind>; SERVERS as usize],
+}
+
+impl DnsSocketFactory for FaultySockets<'_, '_> {
+    fn open_tcp(&self, version: IpVersion) -> Result<TcpConn, OsError> {
+        self.real.open_tcp(version)
+    }
+
+    fn open_udp(&self, server: SocketAddr) -> Result<UdpSock, OsError> {
+        for (node, fault) in (0..).zip(self.faults) {
+            if let Some(kind) = fault
+                && server == SimNet::node_addr(node, 53)
+            {
+                return Err(OsError::from_carbyne(kind));
+            }
+        }
+
+        self.real.open_udp(server)
+    }
+}
+
+/// Trouble on this host is no failure of the nameservers, and is over as soon as it ends.
+fn local_trouble_is_not_held(prop: &mut PropRng) -> Outcome {
+    const NO_ROUTE: Option<ErrorKind> = Some(ErrorKind::NetworkUnreachable);
+    const NO_FD: Option<ErrorKind> = Some(ErrorKind::TooManyOpenFiles);
+    const REFUSED: Option<ErrorKind> = Some(ErrorKind::ConnectionRefused);
+    // Unless a fault keeps the query from being sent, both nameservers fail.
+    for (faults, held) in [
+        ([NO_ROUTE, None], true),
+        ([None, NO_ROUTE], true),
+        ([NO_ROUTE, NO_ROUTE], false),
+        ([NO_FD, None], false),
+        ([None, NO_FD], false),
+        ([REFUSED, REFUSED], true),
+    ] {
+        run(
+            prop,
+            resolv(&[]),
+            |cfg| cfg.resolv.attempts = 1,
+            |q, out| reply(q, DnsRcode::ServFail, &[], &[], out),
+            async move |c| {
+                let real = c.io.sockets;
+                let sockets = FaultySockets { real, faults };
+                let io = DnsIo::new(c.io.ctx, &sockets, c.io.pool);
+                let mut rng = c.rng.borrow_mut().fork();
+                let mut out = Ips::new();
+                let lookup = c.resolver.resolve_a(&io, &mut rng, "app.test", &mut out);
+                ensure(lookup.await.is_err(), "expected a failure")?;
+                let sent = counted(&c, "app.test").await.1;
+                ensure(sent == if held { 0 } else { 2 }, "blamed the wrong host")
+            },
+        )?;
+    }
+
+    Ok(())
+}
+
+/// An alias of a name that fails is held back too, but not the last name of a chain that is only
+/// too long for this resolver.
+fn failures_behind_aliases_are_held(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&[]),
+        |cfg| cfg.resolv.attempts = 1,
+        |q, out| {
+            let host = q.question.name.as_str();
+            let hop = host.strip_prefix('n').and_then(|s| s.strip_suffix(".test"));
+            match (host, hop.and_then(|s| s.parse::<u32>().ok())) {
+                ("bad.test", _) => reply(q, DnsRcode::ServFail, &[], &[], out),
+                ("www.test", _) => {
+                    let alias = record(host, 60, DnsRdata::Cname(name("bad.test")));
+                    reply(q, DnsRcode::NoError, &[alias], &[], out);
+                }
+                (_, Some(hop)) if hop < 9 => {
+                    let mut next = InlineStr::<16>::new();
+                    write!(next, "n{}.test", hop + 1).unwrap();
+                    let alias = record(host, 60, DnsRdata::Cname(name(next.as_str())));
+                    reply(q, DnsRcode::NoError, &[alias], &[], out);
+                }
+                _ => reply_app(q, 60, out),
+            }
+        },
+        async |c| {
+            let failure = Err(DnsError::ServerFailure(DnsRcode::ServFail));
+            for (host, failure, queries) in [
+                ("www.test", failure.clone(), 3),
+                ("n0.test", Err(DnsError::CnameLoop), 9),
+            ] {
+                ensure(
+                    counted(&c, host).await == (failure.clone(), queries),
+                    "expected a failure",
+                )?;
+                ensure(
+                    counted(&c, host).await == (failure, 0),
+                    "alias was not held",
+                )?;
+            }
+
+            ensure(
+                counted(&c, "bad.test").await == (failure, 0),
+                "target was not held",
+            )?;
+            ensure(
+                only(&c.a("n8.test").await, APP_IP),
+                "a good name was held back",
+            )
+        },
+    )
+}
+
+/// Lookups that fail side by side count as one failure, and one that fails late does not hide an
+/// answer that another got.
+fn overlapping_failures_count_once(prop: &mut PropRng) -> Outcome {
+    let seen = Cell::new(0u32);
+    run(
+        prop,
+        resolv(&[]),
+        |cfg| {
+            cfg.resolv.attempts = 1;
+            cfg.max_merged_lookups = 0;
+        },
+        move |q, out| {
+            if q.is("bad.test") {
+                reply(q, DnsRcode::ServFail, &[], &[], out);
+            } else if seen.replace(seen.get() + 1) == 0 {
+                // Only the first query for the other name is answered.
+                reply_app(q, 60, out);
+            }
+        },
+        async |c| {
+            let got = join8(async |_| c.a("bad.test").await).await;
+            ensure(got.iter().all(Result::is_err), "expected failures")?;
+            c.sleep_ms(1_000).await;
+            ensure(counted(&c, "bad.test").await.1 == 2, "held for too long")?;
+
+            let got = join8(async |_| c.a("app.test").await).await;
+            let answered = got.iter().filter(|res| res.is_ok()).count();
+            ensure(answered == 1, "expected one answer")?;
+            let (res, sent) = counted(&c, "app.test").await;
+            ensure(only(&res, APP_IP) && sent == 0, "a failure hid an answer")
+        },
+    )
+}
+
+/// With `fail_min_ttl` at zero, every lookup asks.
+fn holding_failures_can_be_turned_off(prop: &mut PropRng) -> Outcome {
+    run(
+        prop,
+        resolv(&[]),
+        |cfg| {
+            cfg.resolv.attempts = 1;
+            cfg.fail_min_ttl = Duration::ZERO;
+        },
+        |q, out| reply(q, DnsRcode::ServFail, &[], &[], out),
+        async |c| {
+            for _ in 0..3 {
+                ensure(counted(&c, "app.test").await.1 == 2, "a failure was held")?;
+            }
+
+            Ok(())
+        },
+    )
+}
+
 type Scenario = fn(&mut PropRng) -> Outcome;
 
 pub(crate) fn run_all(runner: &mut PropRunner) -> bool {
-    let scenarios: [(&str, Scenario); 35] = [
+    let scenarios: [(&str, Scenario); 41] = [
         ("concurrent_lookups", concurrent_lookups),
         ("cname_nodata_is_cached", cname_nodata_is_cached),
         (
@@ -1670,6 +1936,21 @@ pub(crate) fn run_all(runner: &mut PropRunner) -> bool {
         (
             "lookups_and_queries_are_reported",
             lookups_and_queries_are_reported,
+        ),
+        ("failures_are_held", failures_are_held),
+        ("hurried_lookups_blame_nobody", hurried_lookups_blame_nobody),
+        ("local_trouble_is_not_held", local_trouble_is_not_held),
+        (
+            "failures_behind_aliases_are_held",
+            failures_behind_aliases_are_held,
+        ),
+        (
+            "overlapping_failures_count_once",
+            overlapping_failures_count_once,
+        ),
+        (
+            "holding_failures_can_be_turned_off",
+            holding_failures_can_be_turned_off,
         ),
     ];
 

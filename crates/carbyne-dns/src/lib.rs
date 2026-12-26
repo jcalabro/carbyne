@@ -24,6 +24,8 @@
 //!   reply is truncated, and failover across nameservers with jittered backoff.
 //! - Cache: a bounded SipHash-1-3 LRU. Negative answers need an SOA, and an NXDOMAIN covers every
 //!   type of its name (RFC 2308). Identical lookups that overlap share one query.
+//! - Failures: a name that no nameserver could resolve is not asked about again for 1 to 30 seconds,
+//!   longer with each failure in a row (RFC 9520).
 //! - System configuration: `/etc/resolv.conf` and `/etc/hosts` on Linux, `mDNSResponder` on Darwin.
 //! - `localhost`, `.invalid`, and `.onion` never reach a nameserver (RFC 6761, RFC 7686).
 //! - Metrics: [`DnsResolver::observe`] reports lookups, queries per nameserver, and the cache.
