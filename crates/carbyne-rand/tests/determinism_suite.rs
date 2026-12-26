@@ -696,8 +696,8 @@ fn test_timer_wheel_differential_swarm(args: ProcessArgs) -> Result<(), i32> {
     Ok(())
 }
 
-fn test_rand_determinism_and_os_entropy(args: ProcessArgs) -> Result<(), i32> {
-    // 1. Raw getrandom + Seed::from_os + Seed::from_aux_random.
+fn test_rand_determinism_and_os_entropy() -> Result<(), i32> {
+    // 1. Raw getrandom + Seed::from_os.
     let mut empty = [];
     check(os::entropy::read(&mut empty) == Ok(0), 300)?;
 
@@ -705,12 +705,6 @@ fn test_rand_determinism_and_os_entropy(args: ProcessArgs) -> Result<(), i32> {
     let s2 = Seed::from_os().map_err(|_| 302)?;
     check(s1 != s2, 303)?;
     check(s1.as_bytes() != &[0u8; 32], 304)?;
-
-    if args.startup_random().is_some() {
-        let aux1 = Seed::from_aux_random(args).ok_or(305)?;
-        let aux2 = Seed::from_aux_random(args).ok_or(306)?;
-        check(aux1 == aux2, 307)?;
-    }
 
     // 2. Zero seed must never degenerate to an all-zero stream.
     let mut zero_rng = Rng::from_seed(Seed::from_bytes([0u8; 32]));
@@ -984,7 +978,7 @@ fn main(args: ProcessArgs) -> i32 {
         .and_then(|()| test_timer_wheel_all_levels_and_overflow(args))
         .and_then(|()| test_timer_wheel_regressions_and_fastdiv(args))
         .and_then(|()| test_timer_wheel_differential_swarm(args))
-        .and_then(|()| test_rand_determinism_and_os_entropy(args))
+        .and_then(|()| test_rand_determinism_and_os_entropy())
         .and_then(|()| test_secure_rng())
         .and_then(|()| test_rand_statistics_and_distributions())
         .and_then(|()| test_zipf_continuity_and_extremes())

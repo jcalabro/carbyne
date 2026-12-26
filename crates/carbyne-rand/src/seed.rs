@@ -1,6 +1,6 @@
 use core::fmt;
 
-use carbyne_sys::{OsError, ProcessArgs};
+use carbyne_sys::OsError;
 
 use super::rng::chacha_block;
 
@@ -65,51 +65,6 @@ impl Seed {
         let mut bytes = [0u8; 32];
         carbyne_sys::os::entropy::fill(&mut bytes)?;
         Ok(Self(bytes))
-    }
-
-    /// Bootstraps a seed from the kernel's 16-byte `AT_RANDOM` auxiliary vector entry without
-    /// issuing a syscall, expanding it through `ChaCha8` to 32 bytes.
-    #[must_use]
-    pub fn from_aux_random(args: ProcessArgs) -> Option<Self> {
-        let &[
-            b0,
-            b1,
-            b2,
-            b3,
-            b4,
-            b5,
-            b6,
-            b7,
-            b8,
-            b9,
-            b10,
-            b11,
-            b12,
-            b13,
-            b14,
-            b15,
-        ] = args.startup_random()?;
-
-        let w0 = u32::from_le_bytes([b0, b1, b2, b3]);
-        let w1 = u32::from_le_bytes([b4, b5, b6, b7]);
-        let w2 = u32::from_le_bytes([b8, b9, b10, b11]);
-        let w3 = u32::from_le_bytes([b12, b13, b14, b15]);
-
-        let key = [
-            w0,
-            w1,
-            w2,
-            w3,
-            w0 ^ 0x9e37_79b9,
-            w1 ^ 0x9e37_79b9,
-            w2 ^ 0x9e37_79b9,
-            w3 ^ 0x9e37_79b9,
-        ];
-
-        let block = chacha_block::<4>(&key, 0, 0x5243_4f52_455f_4155);
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&block[..32]);
-        Some(Self(out))
     }
 
     /// Deterministically derives an independent child `Seed` for a subsystem, virtual node,
