@@ -75,7 +75,9 @@ SYSTEM_TRUST_BINARIES: Final[frozenset[str]] = frozenset(
     {
         "tls_os_suite",
         "tls_interop",
+        "http_suite",
         "http_interop",
+        "carbyne_http_server",
     }
 )
 ALLOWED_SECURITY_SYMBOLS: Final[frozenset[str]] = frozenset(

@@ -79,7 +79,7 @@ IOS_SIM_SUITES: Final[tuple[str, ...]] = (
     "e2e_flagship_suite",
 )
 
-SYSTEM_TRUST_IOS_SUITES: Final[frozenset[str]] = frozenset({"tls_os_suite"})
+SYSTEM_TRUST_IOS_SUITES: Final[frozenset[str]] = frozenset({"tls_os_suite", "http_suite"})
 
 
 def _xcode_env() -> dict[str, str]:
