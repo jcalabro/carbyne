@@ -55,6 +55,8 @@ struct Query<'q> {
     question: DnsQuestion,
     /// How many times to send the UDP reply.
     copies: Cell<u32>,
+    /// How long to pause after the first part of a TCP reply.
+    pause_ms: Cell<u64>,
 }
 
 impl Query<'_> {
@@ -296,6 +298,7 @@ fn parse_query(packet: &[u8], server: u16, tcp: bool) -> Option<Query<'_>> {
         msg,
         question,
         copies: Cell::new(1),
+        pause_ms: Cell::new(0),
     })
 }
 
@@ -307,6 +310,21 @@ fn run<R, C>(
     tune: impl FnOnce(&mut ResolverConfig),
     respond: R,
     client: C,
+) -> Outcome
+where
+    R: Fn(&Query<'_>, &mut ByteBuf<'_>) + 'static,
+    C: for<'r, 'a> AsyncFnOnce(Client<'r, 'a>) -> Outcome + 'static,
+{
+    run_tasks(prop, resolv, tune, respond, [client])
+}
+
+/// [`run`] for several clients that share a resolver, each in a task of its own.
+fn run_tasks<R, C, const N: usize>(
+    prop: &mut PropRng,
+    resolv: ResolvConfig,
+    tune: impl FnOnce(&mut ResolverConfig),
+    respond: R,
+    clients: [C; N],
 ) -> Outcome
 where
     R: Fn(&Query<'_>, &mut ByteBuf<'_>) + 'static,
@@ -392,6 +410,8 @@ where
                         tx.write_with(|out| out.put_slice(chunk).map(|_| ()))
                             .unwrap();
                         let _ = ctx.send_all(&conn, tx, dl).await;
+                        let pause = Duration::from_millis_saturating(q.pause_ms.take());
+                        let _ = ctx.sleep(pause).await;
                     }
                 }
 
@@ -415,26 +435,37 @@ where
         .and_then(Registry::finish)
         .map_err(|_| "registry")?;
     resolver.observe(telemetry.claim(ShardId::new(0)).ok_or("claim")?);
-    let sockets = sim.socket_factory(CLIENT);
     let (ctx, pool) = sim
         .shard_handles(CLIENT, ShardId::new(0))
         .ok_or("handles")?;
     // Scenarios that run several lookups at once outgrow the inline task slab.
-    let tasks = arena.carve_task_pool(1).map_err(|_| "arena")?;
-    let task = async move {
-        let io = DnsIo::new(ctx, &sockets, pool);
-        let res = client(Client {
-            resolver,
-            io: &io,
-            rng: RefCell::new(rng),
-            telemetry,
-        })
-        .await;
-        done.set(Some(res));
-    };
-    ctx.spawn_from_pool(&tasks, task)
-        .map_err(|_| "spawn")?
-        .detach();
+    let tasks = arena
+        .carve_task_pool(u32::try_from(N).unwrap())
+        .map_err(|_| "arena")?;
+    let running = arena.alloc_val(Cell::new(N)).map_err(|_| "arena")?;
+    let running: &Cell<usize> = running;
+    for client in clients {
+        let sockets = sim.socket_factory(CLIENT);
+        let rng = RefCell::new(rng.fork());
+        let task = async move {
+            let io = DnsIo::new(ctx, &sockets, pool);
+            let res = client(Client {
+                resolver,
+                io: &io,
+                rng,
+                telemetry,
+            })
+            .await;
+            running.set(running.get() - 1);
+            if res.is_err() || (running.get() == 0 && done.get().is_none()) {
+                done.set(Some(res));
+            }
+        };
+        ctx.spawn_from_pool(&tasks, task)
+            .map_err(|_| "spawn")?
+            .detach();
+    }
+
     // `spawn_on` is what schedules the shard's first poll.
     let _ = sim.spawn_on(CLIENT, ShardId::new(0), async {});
 
@@ -1379,6 +1410,129 @@ fn both_families_fit_one_slot(prop: &mut PropRng) -> Outcome {
     )
 }
 
+/// Answers over TCP only, with a reply that is too large for one I/O buffer.
+fn reply_large(q: &Query<'_>, ttl: u32, out: &mut ByteBuf<'_>) {
+    if !q.tcp {
+        let mut truncated = header(q, DnsRcode::NoError);
+        truncated.truncated = true;
+        let _ = encode_dns_message(truncated, &[q.question], &[], &[], &[], out).unwrap();
+        return;
+    }
+
+    let answer = app_record(q, ttl);
+    let padding = DnsRecord {
+        rtype: DnsRecordType::Txt,
+        rdata: DnsRdata::Txt(&[0; 7_000]),
+        ..answer
+    };
+    reply(q, DnsRcode::NoError, &[padding, answer], &[], out);
+}
+
+/// Large replies that arrive together are put together one after the other, and none is asked for
+/// again. Lookups that are dropped give up their turn.
+fn large_replies_take_turns(prop: &mut PropRng) -> Outcome {
+    // Pairs of tasks that need the buffer at the same time, one pair after the other.
+    let clients = [0, 1, 2, 3, 4, 5, 6, 7].map(|client: u64| {
+        async move |c: Client<'_, '_>| {
+            c.sleep_ms(client / 2 * 1_000).await;
+            let begin = c.io.ctx.now();
+            if client.is_multiple_of(2) {
+                let hold = c.a("hold.test");
+                if client == 2 {
+                    let _ = race(hold, c.sleep_ms(80)).await;
+                } else {
+                    ensure(only(&hold.await, APP_IP), "a lookup failed")?;
+                }
+            } else {
+                // This asks the nameserver that is not busy with `hold.test`.
+                c.sleep_ms(20).await;
+                let _ = race(c.a("wait.test"), c.sleep_ms(20)).await;
+                ensure(
+                    only(&c.a("small.test").await, APP_IP),
+                    "a small reply had to wait",
+                )?;
+                ensure(only(&c.a("wait.test").await, APP_IP), "a lookup failed")?;
+                let took = c.io.ctx.now().saturating_duration_since(begin);
+                ensure(took.as_nanos() >= 80_000_000, "did not have to wait")?;
+            }
+
+            ensure(c.stats().retries == 0, "a reply was thrown away")
+        }
+    });
+    run_tasks(
+        prop,
+        resolv(&[]),
+        |cfg| {
+            cfg.resolv.rotate = true;
+            cfg.per_attempt_timeout = Duration::from_secs_saturating(5);
+            cfg.max_concurrent_queries = 2;
+        },
+        |q, out| {
+            if q.is("small.test") {
+                return reply_app(q, 0, out);
+            }
+
+            reply_large(q, 0, out);
+            if q.is("hold.test") {
+                q.pause_ms.set(100);
+            }
+        },
+        clients,
+    )
+}
+
+/// A nameserver that stops halfway through a large reply holds up other lookups only until its own
+/// time is up. If the lookup that waits for it is not even polled, the others give up in time, and
+/// do not blame their nameservers.
+fn stalled_large_reply_is_given_up_on(prop: &mut PropRng) -> Outcome {
+    for polled in [true, false] {
+        run(
+            prop,
+            resolv(&[]),
+            |cfg| {
+                cfg.resolv.rotate = true;
+                cfg.resolv.attempts = 1;
+            },
+            |q, out| {
+                reply_large(q, 0, out);
+                if q.is("stuck.test") && q.server == 0 {
+                    q.pause_ms.set(1_000);
+                }
+            },
+            async move |c| {
+                let mut stuck = pin!(c.a("stuck.test"));
+                for _ in 0..50 {
+                    let _ = race(stuck.as_mut(), c.sleep_ms(1)).await;
+                }
+
+                let begin = c.io.ctx.now();
+                let took_ms = || {
+                    let took = c.io.ctx.now().saturating_duration_since(begin);
+                    took.as_nanos() / 1_000_000
+                };
+                if polled {
+                    let app = async { (c.a("app.test").await, took_ms()) };
+                    let (stuck, (app, app_took)) = join2(stuck, app).await;
+                    ensure(
+                        only(&stuck, APP_IP) && only(&app, APP_IP),
+                        "a lookup failed",
+                    )?;
+                    ensure(app_took >= 100, "did not have to wait")?;
+                    return ensure(c.stats().retries == 1, "a reply was thrown away");
+                }
+
+                ensure(c.a("app.test").await.is_err(), "two lookups had the buffer")?;
+                // Two queries over TCP take 200 ms each, after a round trip over UDP.
+                ensure((400..450).contains(&took_ms()), "waited too long")?;
+                stuck.set(c.a("app.test"));
+                ensure(only(&stuck.await, APP_IP), "blamed the nameserver")
+            },
+        )?;
+    }
+
+    Ok(())
+}
+
 /// Both replies are too large for one I/O buffer, and arrive at about the same time.
 fn both_families_in_large_replies(prop: &mut PropRng) -> Outcome {
     run(
@@ -1386,22 +1540,7 @@ fn both_families_in_large_replies(prop: &mut PropRng) -> Outcome {
         resolv(&[]),
         // Asks a different server for each type.
         |cfg| cfg.resolv.rotate = true,
-        |q, out| {
-            if !q.tcp {
-                let mut truncated = header(q, DnsRcode::NoError);
-                truncated.truncated = true;
-                let _ = encode_dns_message(truncated, &[q.question], &[], &[], &[], out).unwrap();
-                return;
-            }
-
-            let answer = app_record(q, 60);
-            let padding = DnsRecord {
-                rtype: DnsRecordType::Txt,
-                rdata: DnsRdata::Txt(&[0; 7_000]),
-                ..answer
-            };
-            reply(q, DnsRcode::NoError, &[padding, answer], &[], out);
-        },
+        |q, out| reply_large(q, 60, out),
         async |c| {
             ensure(
                 both_families(&c.both("app.test").await),
@@ -1951,7 +2090,7 @@ fn nameservers_can_change(prop: &mut PropRng) -> Outcome {
 type Scenario = fn(&mut PropRng) -> Outcome;
 
 pub(crate) fn run_all(runner: &mut PropRunner) -> bool {
-    let scenarios: [(&str, Scenario); 42] = [
+    let scenarios: [(&str, Scenario); 44] = [
         ("concurrent_lookups", concurrent_lookups),
         ("cname_nodata_is_cached", cname_nodata_is_cached),
         (
@@ -2048,6 +2187,11 @@ pub(crate) fn run_all(runner: &mut PropRunner) -> bool {
             holding_failures_can_be_turned_off,
         ),
         ("nameservers_can_change", nameservers_can_change),
+        ("large_replies_take_turns", large_replies_take_turns),
+        (
+            "stalled_large_reply_is_given_up_on",
+            stalled_large_reply_is_given_up_on,
+        ),
     ];
 
     let mut ok = true;

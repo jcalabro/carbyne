@@ -11,12 +11,12 @@ use core::cell::{Cell, OnceCell, Ref, RefCell};
 use core::fmt::{self, Write};
 use core::future::{Future, poll_fn};
 use core::mem::MaybeUninit;
-use core::pin::pin;
-use core::task::Poll;
+use core::pin::{Pin, pin};
+use core::task::{Context, Poll, Waker};
 
 use carbyne_alloc::{AllocError, Arena, Pool};
 use carbyne_bytes::{ByteBuf, InlineStr};
-use carbyne_collections::InlineVec;
+use carbyne_collections::{InlineVec, SlotKey, SlotMap};
 use carbyne_io::{IoBuf, IoPool, RawIoHandle, StreamBuf, TcpConn, UdpSock};
 use carbyne_net::{
     CLASSIC_UDP_PAYLOAD_SIZE, DEFAULT_EDNS_UDP_SIZE, DNS_HEADER_LEN, DnsClass, DnsMessage, DnsName,
@@ -248,6 +248,7 @@ pub struct ResolverConfig {
     pub fail_min_ttl: Duration,
     /// RFC 9520 §3.2 allows at most five minutes, so a longer time means that.
     pub fail_max_ttl: Duration,
+    /// Size of the one buffer in which large TCP replies are put together, in turn.
     pub max_tcp_response_bytes: usize,
     /// Names that nameservers can be asked about at once, counting A and AAAA separately.
     pub max_concurrent_queries: u32,
@@ -570,20 +571,71 @@ impl<S> Drop for ExchangeSock<'_, S> {
     }
 }
 
-struct TcpScratchGuard<'s, 'a> {
-    slot: &'s RefCell<Option<&'a mut [u8]>>,
-    buf: Option<&'a mut [u8]>,
+/// The buffer in which TCP replies are put together that do not fit in an [`IoBuf`]. One lookup
+/// has it at a time, and others wait.
+struct TcpScratch<'a> {
+    buf: RefCell<Option<&'a mut [u8]>>,
+    waiters: RefCell<SlotMap<'a, Waker>>,
 }
 
-impl<'s, 'a> TcpScratchGuard<'s, 'a> {
-    fn acquire(slot: &'s RefCell<Option<&'a mut [u8]>>) -> Option<Self> {
-        let buf = slot.borrow_mut().take()?;
-        Some(Self {
-            slot,
-            buf: Some(buf),
+impl<'a> TcpScratch<'a> {
+    fn new_in(arena: &mut Arena<'a>, len: usize, max_waiters: u32) -> Result<Self, AllocError> {
+        let buf = arena.alloc_zeroed::<u8>(len)?;
+        Ok(Self {
+            buf: RefCell::new(Some(buf)),
+            waiters: RefCell::new(SlotMap::new_in(arena, max_waiters)?),
         })
     }
 
+    const fn acquire(&self) -> TcpScratchWait<'_, 'a> {
+        TcpScratchWait {
+            scratch: self,
+            slot: None,
+        }
+    }
+}
+
+struct TcpScratchWait<'s, 'a> {
+    scratch: &'s TcpScratch<'a>,
+    slot: Option<SlotKey>,
+}
+
+impl<'s, 'a> Future for TcpScratchWait<'s, 'a> {
+    type Output = TcpScratchGuard<'s, 'a>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let scratch = self.scratch;
+        let buf = scratch.buf.borrow_mut().take();
+        if buf.is_some() {
+            return Poll::Ready(TcpScratchGuard { scratch, buf });
+        }
+
+        let mut waiters = scratch.waiters.borrow_mut();
+        if let Some(waker) = self.slot.and_then(|slot| waiters.get_mut(slot)) {
+            waker.clone_from(cx.waker());
+        } else {
+            // There is room for every lookup that holds a query slot.
+            self.slot = waiters.try_insert(cx.waker().clone()).ok();
+        }
+
+        Poll::Pending
+    }
+}
+
+impl Drop for TcpScratchWait<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot {
+            let _ = self.scratch.waiters.borrow_mut().remove(slot);
+        }
+    }
+}
+
+struct TcpScratchGuard<'s, 'a> {
+    scratch: &'s TcpScratch<'a>,
+    buf: Option<&'a mut [u8]>,
+}
+
+impl TcpScratchGuard<'_, '_> {
     fn as_slice(&self) -> &[u8] {
         self.buf.as_deref().unwrap_or(&[])
     }
@@ -595,8 +647,10 @@ impl<'s, 'a> TcpScratchGuard<'s, 'a> {
 
 impl Drop for TcpScratchGuard<'_, '_> {
     fn drop(&mut self) {
-        if let Some(buf) = self.buf.take() {
-            *self.slot.borrow_mut() = Some(buf);
+        *self.scratch.buf.borrow_mut() = self.buf.take();
+        // Wakes them all, because the next in line may be dropped before it runs.
+        for (_, waker) in &*self.scratch.waiters.borrow() {
+            waker.wake_by_ref();
         }
     }
 }
@@ -615,7 +669,7 @@ pub struct DnsResolver<'a> {
     reload_at: Cell<Option<Instant>>,
     hosts_bytes: &'a [u8],
     cache: RefCell<DnsCache<'a>>,
-    tcp_scratch: RefCell<Option<&'a mut [u8]>>,
+    tcp_scratch: TcpScratch<'a>,
     query_pool: &'a Pool<'a, QueryScratch>,
     flights: Flights<'a>,
     stats: RefCell<DnsStats>,
@@ -719,7 +773,7 @@ impl<'a> DnsResolver<'a> {
         let mut cache = DnsCache::new_in(arena, cache_cap, k0, k1)?;
         cache.set_ttl_bounds(cfg.min_ttl, cfg.max_ttl, cfg.neg_max_ttl);
         cache.set_fail_ttl_bounds(cfg.fail_min_ttl, cfg.fail_max_ttl);
-        let tcp_scratch = arena.alloc_zeroed::<u8>(tcp_cap)?;
+        let tcp_scratch = TcpScratch::new_in(arena, tcp_cap, max_q)?;
         let qpool_val = arena.carve_pool::<QueryScratch>(max_q)?;
         let query_pool: &'a Pool<'a, QueryScratch> = arena.alloc_val(qpool_val)?;
         let flights = Flights::new_in(arena, max_q, cfg.max_merged_lookups)?;
@@ -733,7 +787,7 @@ impl<'a> DnsResolver<'a> {
             reload_at: Cell::new(reloads.then_some(Instant::from_nanos(0))),
             hosts_bytes,
             cache: RefCell::new(cache),
-            tcp_scratch: RefCell::new(Some(tcp_scratch)),
+            tcp_scratch,
             query_pool,
             flights,
             stats: RefCell::new(DnsStats::default()),
@@ -1696,8 +1750,8 @@ impl<'a> DnsResolver<'a> {
 
             // Large TCP DNS message (`> IoBuf` capacity, up to `max_tcp_response_bytes`):
             // stream across multiple `recv` chunks into the pre-allocated arena `tcp_scratch`.
-            let mut tcp_buf =
-                TcpScratchGuard::acquire(&self.tcp_scratch).ok_or(DnsError::PoolExhausted)?;
+            let wait = with_deadline(io.ctx, Some(deadline), self.tcp_scratch.acquire());
+            let mut tcp_buf = wait.await.map_err(|_| DnsError::PoolExhausted)?;
             if frame_len > tcp_buf.as_slice().len() {
                 return Err(DnsError::Wire(DnsWireError::BufferTooSmall));
             }
