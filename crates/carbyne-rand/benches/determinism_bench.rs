@@ -7,15 +7,14 @@
 //! Modes:
 //! - Default (`cargo test --tests`): fast smoke benchmark pass (~10 ms).
 //! - Full (`CARBYNE_BENCH=full` or `--full`): multi-trial latency (`min`, `p50`, `p99`, `p99.9`, `max`)
-//!   and throughput benchmarks for `OsClock` (vDSO vs syscall), `TimerWheel`, `Rng`, `ChaCha8Rng`,
-//!   and `Zipf`.
+//!   and throughput benchmarks for `OsClock` (vDSO vs syscall), `TimerWheel`, `Rng`, and `Zipf`.
 
 use core::hint::black_box;
 use core::mem::MaybeUninit;
 
 use carbyne_alloc::MemoryMap;
 use carbyne_bytes::ByteBuf;
-use carbyne_rand::{ChaCha8Rng, Rng, Zipf};
+use carbyne_rand::{Rng, Zipf};
 use carbyne_sys::ProcessArgs;
 use carbyne_time::ArenaTimeExt;
 use carbyne_time::{Clock, Duration, Instant, OsClock, TimerToken};
@@ -231,28 +230,7 @@ fn main(args: ProcessArgs) -> i32 {
         );
     }
 
-    // 5. ChaCha8Rng::fill_bytes (4 KiB)
-    let mut cc = ChaCha8Rng::from_u64(0xfeed_face_dead_beef);
-    for s in samples.iter_mut().take(trials) {
-        let t0 = clock.now();
-        for _ in 0..fill_rounds {
-            cc.fill_bytes(&mut buf);
-            let _ = black_box(buf[0]);
-        }
-
-        *s = clock.now().saturating_duration_since(t0).as_nanos();
-    }
-
-    if full {
-        out.print_hist(
-            b"ChaCha8Rng::fill (4 KiB)   ",
-            &mut samples[..trials],
-            fill_rounds,
-            b"ns",
-        );
-    }
-
-    // 6. Zipf(n=1_000_000, s=1.0) sample
+    // 5. Zipf(n=1_000_000, s=1.0) sample
     let Ok(zipf) = Zipf::new(1_000_000, 1.0) else {
         return 13;
     };

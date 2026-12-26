@@ -1061,7 +1061,7 @@
             <div class="crate-badges"><span class="badge badge-cyan">RING 3</span><span class="badge badge-done">M2 ID DONE</span></div>
           </div>
           <p class="crate-desc">
-            Existing explicit <code>Seed</code>, <code>Rng</code> (Xoshiro256++), <code>ChaCha8Rng</code> (SIMD), <code>Zipf</code>,
+            Existing explicit <code>Seed</code>, <code>Rng</code> (Xoshiro256++), <code>SecureRng</code> (ChaCha20), <code>Zipf</code>,
             <code>swarm_weights</code> + <strong>NEW:</strong> <code>id</code> module with <strong><code>Uuid</code></strong> (v4, v5, v7)
             and <strong><code>Ulid</code></strong> constructed strictly from an explicit timestamp and <code>&amp;mut SecureRng</code>. <code>SecureRng</code> (ChaCha20 that replaces its key on every call) is the only generator that key generation, TLS, DNS, WebSocket, and ID code accepts.
           </p>

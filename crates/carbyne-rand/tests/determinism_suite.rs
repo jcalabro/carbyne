@@ -6,9 +6,7 @@ use core::num::NonZeroU64;
 
 use carbyne_alloc::{Align, AllocError, Lease, MemoryMap};
 use carbyne_collections::CapError;
-use carbyne_rand::{
-    ChaCha8Rng, Rng, RngCore, SecureRng, Seed, Zipf, ZipfError, swarm_weights, weighted_index,
-};
+use carbyne_rand::{Rng, RngCore, SecureRng, Seed, Zipf, ZipfError, swarm_weights, weighted_index};
 use carbyne_sys::os;
 use carbyne_sys::{PageFaults, ProcessArgs};
 use carbyne_time::{
@@ -743,36 +741,6 @@ fn test_rand_determinism_and_os_entropy(args: ProcessArgs) -> Result<(), i32> {
 
     check(same_count == 0, 313)?;
 
-    // 5. ChaCha8Rng chunk-invariance, seekability, and stream separation.
-    let mut c_one_shot = ChaCha8Rng::from_seed(root);
-    let mut full = [0u8; 256];
-    c_one_shot.fill_bytes(&mut full);
-
-    let mut c_chunked = ChaCha8Rng::from_seed(root);
-    let mut chunked = [0u8; 256];
-    let sizes = [1usize, 3, 7, 15, 38, 64, 65, 63];
-    let mut off = 0usize;
-
-    for sz in sizes {
-        c_chunked.fill_bytes(&mut chunked[off..off + sz]);
-        off += sz;
-    }
-
-    check(off == 256 && full == chunked, 314)?;
-
-    // Seek directly to block 2 (byte offset 128) and verify exact match.
-    let mut c_seek = ChaCha8Rng::from_seed(root);
-    c_seek.set_block_counter(2);
-    let mut tail = [0u8; 64];
-    c_seek.fill_bytes(&mut tail);
-    check(tail == full[128..192], 315)?;
-
-    // Different stream IDs produce different keystreams.
-    let mut c_s1 = ChaCha8Rng::with_stream(root, 1);
-    let mut other = [0u8; 64];
-    c_s1.fill_bytes(&mut other);
-    check(other != full[..64], 316)?;
-
     // RngCore trait dispatch.
     let r_trait: &mut dyn RngCore = &mut parent;
     let v = r_trait.next_u64();
@@ -780,43 +748,45 @@ fn test_rand_determinism_and_os_entropy(args: ProcessArgs) -> Result<(), i32> {
     r_trait.fill_bytes(&mut b);
     check(v != 0 || b != [0u8; 16], 317)?;
 
+    // 5. `fill_u64` draws the same words as `next_u64`.
+    let mut filled = Rng::from_u64(99);
+    let mut stepped = Rng::from_u64(99);
+    let mut words = [0u64; 37];
+    filled.fill_u64(&mut words);
+    for &w in &words {
+        check(w == stepped.next_u64(), 509)?;
+    }
+
     Ok(())
 }
 
 fn test_rand_statistics_and_distributions() -> Result<(), i32> {
     let mut rng = Rng::from_u64(0x1234_5678_9abc_def0);
-    let mut cc = ChaCha8Rng::from_u64(0x1234_5678_9abc_def0);
 
-    // 1. Bit-balance across all 64 bit positions for both Rng and ChaCha8Rng.
+    // 1. Bit-balance across all 64 bit positions.
     // `rand::rng` and `rand::dist` are `#[forbid(unsafe_code)]`; run full Monte-Carlo histograms
     // natively while exercising functional invariants cleanly under Miri.
     let bit_samples = if cfg!(miri) { 32usize } else { 40_000usize };
     let mut rng_or = 0u64;
-    let mut cc_or = 0u64;
     let mut rng_bits = [0usize; 64];
-    let mut cc_bits = [0usize; 64];
 
     for _ in 0..bit_samples {
         let a = rng.next_u64();
-        let b = cc.next_u64();
         rng_or |= a;
-        cc_or |= b;
 
         if !cfg!(miri) {
-            for bit in 0..64 {
-                rng_bits[bit] += usize::from((a >> bit) & 1 != 0);
-                cc_bits[bit] += usize::from((b >> bit) & 1 != 0);
+            for (bit, count) in rng_bits.iter_mut().enumerate() {
+                *count += usize::from((a >> bit) & 1 != 0);
             }
         }
     }
 
-    check(rng_or == u64::MAX && cc_or == u64::MAX, 329)?;
+    check(rng_or == u64::MAX, 329)?;
     if !cfg!(miri) {
         let lo = (bit_samples * 45) / 100;
         let hi = (bit_samples * 55) / 100;
-        for bit in 0..64 {
-            check(rng_bits[bit] >= lo && rng_bits[bit] <= hi, 330)?;
-            check(cc_bits[bit] >= lo && cc_bits[bit] <= hi, 331)?;
+        for count in rng_bits {
+            check(count >= lo && count <= hi, 330)?;
         }
     }
 
@@ -1015,7 +985,6 @@ fn main(args: ProcessArgs) -> i32 {
         .and_then(|()| test_timer_wheel_regressions_and_fastdiv(args))
         .and_then(|()| test_timer_wheel_differential_swarm(args))
         .and_then(|()| test_rand_determinism_and_os_entropy(args))
-        .and_then(|()| test_chacha8_vectors_and_counter_wrap())
         .and_then(|()| test_secure_rng())
         .and_then(|()| test_rand_statistics_and_distributions())
         .and_then(|()| test_zipf_continuity_and_extremes())
@@ -1284,112 +1253,6 @@ fn test_secure_rng() -> Result<(), i32> {
     let mut os_a = SecureRng::from_os().map_err(|_| 527)?;
     let mut os_b = SecureRng::from_os().map_err(|_| 527)?;
     check(os_a.next_u64() != os_b.next_u64(), 528)
-}
-
-fn test_chacha8_vectors_and_counter_wrap() -> Result<(), i32> {
-    // 1. Canonical DJB ChaCha8 all-zero test vector (`key = [0; 32], counter = 0, stream = 0`).
-    let mut zero_cc = ChaCha8Rng::from_seed(Seed::from_bytes([0u8; 32]));
-    let expected_zero_u64: [u64; 8] = [
-        0xd640_5f89_2fef_003e,
-        0xa1a5_091f_e8b8_5b7f,
-        0x3b7f_9ace_c30e_842c,
-        0x1e1a_71ef_88e1_1b18,
-        0x416f_21b9_72e1_4c98,
-        0x1956_6d45_6753_449f,
-        0x01b0_86da_a342_4a31,
-        0x42fe_0c0e_b8fd_7b38,
-    ];
-
-    for &want in &expected_zero_u64 {
-        check(zero_cc.next_u64() == want, 500)?;
-    }
-
-    // 2. Sequential key `[0..32]`, `counter = 1`, `stream = 0x0102_0304_0506_0708` across both
-    // single-block and 4-block SIMD paths.
-    let mut seq_key = [0u8; 32];
-    for (i, b) in seq_key.iter_mut().enumerate() {
-        *b = u8::try_from(i).unwrap_or(0);
-    }
-
-    let mut seq_cc = ChaCha8Rng::with_stream(Seed::from_bytes(seq_key), 0x0102_0304_0506_0708);
-    seq_cc.set_block_counter(1);
-    let mut big_out = [0u8; 320]; // exercises 4-block SIMD (256B) + 1-block SIMD (64B)
-    seq_cc.fill_bytes(&mut big_out);
-
-    let expected_seq_u64: [u64; 8] = [
-        0x8ab0_5f1f_0117_91f9,
-        0x62c8_59ce_f0e0_79d5,
-        0x330e_40dd_de86_d15b,
-        0xdbc6_97c2_7a28_997c,
-        0x3abb_5594_6f66_4e43,
-        0xff6b_47d5_e88b_8152,
-        0xea23_e9b3_4b57_f800,
-        0xfa92_42fe_13b2_e855,
-    ];
-
-    for (idx, &want) in expected_seq_u64.iter().enumerate() {
-        let got = u64::from_le_bytes(big_out[idx * 8..(idx + 1) * 8].try_into().unwrap_or([0; 8]));
-        check(got == want, 501)?;
-    }
-
-    // 3. Regression: `ChaCha8Rng::block_counter()` must equal `initial + bytes_consumed / 64`
-    // at every partial byte offset, and `set_block_counter` must round-trip cleanly.
-    let seed = Seed::from_u64(0x55aa_1234_9876_fedc);
-    let mut reader = ChaCha8Rng::from_seed(seed);
-    check(reader.block_counter() == 0, 502)?;
-    let _ = reader.next_u64();
-    check(reader.block_counter() == 0, 503)?;
-    let _ = reader.next_u32();
-    check(reader.block_counter() == 0, 504)?;
-
-    let mut step_rng = ChaCha8Rng::from_seed(seed);
-    let mut consumed = 0usize;
-    let mut scratch = [0u8; 300];
-
-    for &step in &[1usize, 7, 16, 39, 1, 63, 2, 127, 256, 13, 64] {
-        step_rng.fill_bytes(&mut scratch[..step]);
-        consumed += step;
-        check(step_rng.block_counter() == (consumed / 64) as u64, 505)?;
-    }
-
-    // 4. `u32::MAX -> u32::MAX + 1` carry and `u64::MAX -> 0` wraparound equivalence between
-    // 4-block SIMD (`fill_bytes(&mut [0; 512])`) and 1-byte incremental reads.
-    for &start_ctr in &[u64::from(u32::MAX) - 1, u64::MAX - 2] {
-        let mut bulk = ChaCha8Rng::with_stream(seed, 0xcafe_f00d_1234_5678);
-        bulk.set_block_counter(start_ctr);
-        let mut bulk_bytes = [0u8; 512];
-        bulk.fill_bytes(&mut bulk_bytes);
-
-        let mut single = ChaCha8Rng::with_stream(seed, 0xcafe_f00d_1234_5678);
-        single.set_block_counter(start_ctr);
-        let mut single_bytes = [0u8; 512];
-        for chunk in single_bytes.chunks_mut(17) {
-            single.fill_bytes(chunk);
-        }
-
-        check(bulk_bytes == single_bytes, 506)?;
-        check(bulk.block_counter() == start_ctr.wrapping_add(8), 507)?;
-        check(single.block_counter() == start_ctr.wrapping_add(8), 508)?;
-    }
-
-    // 5. `fill_u64` equivalence with `next_u64` for both `Rng` and `ChaCha8Rng`.
-    let mut r_a = Rng::from_u64(99);
-    let mut r_b = Rng::from_u64(99);
-    let mut r_words = [0u64; 37];
-    r_a.fill_u64(&mut r_words);
-    for &w in &r_words {
-        check(w == r_b.next_u64(), 509)?;
-    }
-
-    let mut c_a = ChaCha8Rng::from_u64(99);
-    let mut c_b = ChaCha8Rng::from_u64(99);
-    let mut c_words = [0u64; 69];
-    c_a.fill_u64(&mut c_words);
-    for &w in &c_words {
-        check(w == c_b.next_u64(), 510)?;
-    }
-
-    Ok(())
 }
 
 #[allow(clippy::cast_precision_loss)]

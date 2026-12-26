@@ -17,8 +17,6 @@
 //! No function in this module reads ambient entropy except [`SecureRng::from_os`] and
 //! [`Seed::from_os`], which explicitly ask the operating system at process bootstrap.
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-mod chacha_simd;
 #[forbid(unsafe_code)]
 mod dist;
 #[forbid(unsafe_code)]
@@ -32,7 +30,7 @@ mod seed;
 
 pub use dist::{Zipf, ZipfError, range_inclusive_u64, swarm_weights, weighted_index};
 pub use id::{IdParseError, Ulid, Uuid};
-pub use rng::{ChaCha8Rng, Rng, RngCore};
+pub use rng::{Rng, RngCore};
 pub use secure::SecureRng;
 pub use seed::Seed;
 
